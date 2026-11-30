@@ -241,6 +241,27 @@ def command_parser(command: str) -> argparse.ArgumentParser:
     result.set_defaults(workspace=".", message=None, command=command)
     if command == "mcp":
         result.add_argument(
+            "action",
+            nargs="?",
+            choices=["install"],
+            default=None,
+            help=(
+                "install: register the server with Claude Code (claude mcp add --scope "
+                "user) and log in to CopperPilot; omit to serve MCP on stdio"
+            ),
+        )
+        result.add_argument(
+            "--scope",
+            choices=["user", "project", "local"],
+            default="user",
+            help="install: Claude Code config scope (default: user, every project)",
+        )
+        result.add_argument(
+            "--no-login",
+            action="store_true",
+            help="install: only register the server; log in later",
+        )
+        result.add_argument(
             "--conductor",
             action="store_true",
             help=(
@@ -310,6 +331,7 @@ def command_parser(command: str) -> argparse.ArgumentParser:
             action="store_true",
             help="login: start a new login even when already logged in",
         )
+        result.add_argument("--wait-flow", action="store_true", help=argparse.SUPPRESS)
         return result
     thread_sub = result.add_subparsers(dest="thread_action", required=True)
     listing = thread_sub.add_parser("list", help="List threads for this workspace")
@@ -916,6 +938,17 @@ def cli_main() -> None:
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         return
+    if args.command == "auth" and getattr(args, "wait_flow", False):
+        from copper_pilot_cli.agents.install import wait_flow_from_env
+
+        raise SystemExit(asyncio.run(wait_flow_from_env()))
+    if args.command == "mcp" and getattr(args, "action", None) == "install":
+        from copper_pilot_cli.agents.install import run_install
+
+        try:
+            raise SystemExit(run_install(args))
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
     if args.command == "mcp":
         if not getattr(args, "conductor", False):
             from copper_pilot_cli.agents.cli import run_tools_session

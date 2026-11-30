@@ -5,7 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "copper-pilot-cli"
 dynamic = ["version"]
-description = "CopperPilot hosted agent for the terminal and LangChain"
+description = "CopperPilot, the AI for PCB design: terminal agent, MCP server for Claude Code / Cursor / Codex, and LangChain"
+keywords = ["mcp", "mcp-server", "claude-code", "kicad", "altium", "pcb", "electronics", "eda", "copperpilot"]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]

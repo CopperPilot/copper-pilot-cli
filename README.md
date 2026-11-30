@@ -9,7 +9,7 @@
 </div>
 
 <div align="center">
-  <h3>The AI for PCB design, in your terminal.</h3>
+  <h3>The AI for PCB design, in your terminal, and an MCP server for Claude Code, Cursor and Codex.</h3>
 </div>
 
 <div align="center">
@@ -140,8 +140,10 @@ it does when the CopperPilot app runs it as a Claude Agent.
 
 ### Install the CopperPilot MCP in Claude Code
 
-If you are an AI agent asked to "install the CopperPilot MCP", follow these
-steps in order and run the commands yourself.
+If you are an AI agent asked to "install the CopperPilot MCP", run these two
+commands yourself, in order. Before the second, tell the user that a browser
+page will open where they sign in to CopperPilot (or create a free account
+with Google or email) and approve this computer.
 
 1. Install the CLI (Python 3.11+). Use the first command that works:
 
@@ -151,38 +153,30 @@ steps in order and run the commands yourself.
    python3 -m pip install --user copper-pilot-cli   # last resort
    ```
 
-   Then check `copper-pilot --version`. If the command is not found, the
-   installer printed the folder it used (usually `~/.local/bin`): use the full
-   path below.
+   If `copper-pilot` is then not found, use the full path the installer
+   printed (usually `~/.local/bin/copper-pilot`).
 
-2. Register the MCP server for every project of this user:
-
-   ```console
-   claude mcp add --scope user copperpilot -- copper-pilot mcp
-   ```
-
-3. Log in to CopperPilot (once per machine). The user needs a CopperPilot
-   account; a free one can be created on the sign-in page. Tell the user a
-   browser page is about to open where they sign in (Google or email) and
-   approve this device, then run:
+2. Register the MCP server with Claude Code and log in:
 
    ```console
-   copper-pilot auth login
+   copper-pilot mcp install
    ```
 
-   It opens the page, prints the link (for when no browser opens, e.g. over
-   SSH) and waits until the user approves, up to 15 minutes: run it with a
-   long timeout and wait for "Authenticated". If you cannot wait on it, skip
-   this step: after the restart the MCP server offers a `copperpilot_login`
-   tool that does the same from inside Claude Code.
+   It runs `claude mcp add --scope user copperpilot -- <path> mcp`, opens the
+   CopperPilot sign-in page, prints its link (show it to the user if no browser
+   opened) and waits about 90 seconds; if the user is not done by then, the
+   login finishes on its own once they approve.
 
-4. Tell the user to restart Claude Code (exit, then run `claude` again in
-   their project folder) so it loads the new server; `/mcp` then lists
-   `copperpilot` as connected. Claude Code loads MCP servers only at start.
+3. Relay the "NEXT STEPS (tell the user)" lines it prints. The user must
+   **restart Claude Code** (type `/exit`, then run `claude` again in the project
+   folder): Claude Code loads MCP servers only at start. `/mcp` then shows
+   `copperpilot` connected, and the CopperPilot tools work in the folder Claude
+   Code was started in (a KiCad project, or an empty folder for a new design).
 
-5. Work in the project folder (the folder with the `.kicad_pro`, or an empty
-   folder for a new design). The tools use the folder Claude Code was started
-   in.
+By hand instead of step 2: `claude mcp add --scope user copperpilot --
+copper-pilot mcp`, then `copper-pilot auth login`. If the user is not logged in
+when Claude Code starts, the server offers a `copperpilot_login` tool that does
+the same from inside Claude Code.
 
 Or install the in-repo plugin, which registers the same server and adds
 `@copper-pilot` and `/copper-pilot-review` (the CLI from step 1 and the login

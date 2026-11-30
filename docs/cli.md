@@ -297,8 +297,17 @@ Flags, config, the default graph and the fix loop: [validate.md](validate.md).
 
 ```console
 copper-pilot mcp [--workspace DIR] [--approval auto|yolo] [--provider NAME]
+copper-pilot mcp install [--scope user|project|local] [--no-login]
 copper-pilot mcp --conductor
 ```
+
+`copper-pilot mcp install` registers the server with Claude Code (`claude mcp
+add --scope user copperpilot -- <this install's path> mcp`, replacing an older
+`copperpilot` entry), then logs in unless a valid login exists: it prints the
+sign-in link, opens the browser and waits about 90 seconds (under an agent's
+shell timeout); if the user is not done, a detached helper keeps waiting on the
+same link until it expires and stores the login. It ends with the next steps
+for the user, chief among them restarting Claude Code.
 
 Serves CopperPilot's design tools over stdio MCP for Claude Code, Cursor,
 Codex and any other MCP host: the same tools a Claude Agent or Codex chat gets
