@@ -303,7 +303,11 @@ def test_mcp_tools_session_flags() -> None:
         ["--tools-session", "--workspace", "/tmp", "--approval", "yolo"]  # noqa: S108
     )
     assert args.tools_session and args.approval == "yolo" and args.workspace == "/tmp"  # noqa: S108
-    assert command_parser("mcp").parse_args([]).tools_session is False
+    defaults = command_parser("mcp").parse_args([])
+    # The design tools are the default; --tools-session is kept for old configs.
+    assert defaults.tools_session is False and defaults.conductor is False
+    assert defaults.workspace is None
+    assert command_parser("mcp").parse_args(["--conductor"]).conductor is True
 
 
 def test_saved_agent_selection_round_trip() -> None:

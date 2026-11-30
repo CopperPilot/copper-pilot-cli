@@ -1,15 +1,16 @@
 # Use CopperPilot from Claude Code, Cursor, or Codex
 
-CopperPilot stays the electronics agent. The outer tool (Claude Code, Cursor,
-Codex, or a script) only **delegates**. Do not hand-edit KiCad files while a
-CopperPilot run is in flight.
+Two ways in:
 
-Install the CLI and log in once from a terminal:
+- **MCP (recommended):** `copper-pilot mcp` gives the outer agent
+  CopperPilot's design tools, guide and playbook; the outer agent does the
+  design work (Option 2).
+- **Delegation:** the outer agent hands whole tasks to the hosted CopperPilot
+  agent, through the CLI (Option 1) or `copper-pilot mcp --conductor`.
 
-```console
-pip install copper-pilot-cli
-copper-pilot auth login
-```
+Install the CLI once (`uv tool install copper-pilot-cli`, or `pipx` / `pip`).
+Log in from a terminal with `copper-pilot auth login`, or let the MCP host
+call the `copperpilot_login` tool.
 
 ## Option 1: shell out to the CLI
 
@@ -55,22 +56,24 @@ copper-pilot --provider codex
 
 Your agent uses its own login and settings; CopperPilot never handles its
 credentials or bills its tokens. To give another MCP host the same tools
-without the CopperPilot UI, point it at `copper-pilot mcp --tools-session`
-(the design tools including edits, the optional `copperpilot_subagent`, and the
-`copperpilot://guide` resource). See [cli.md](cli.md#bring-your-own-agent).
+without the CopperPilot UI, point it at `copper-pilot mcp` (Option 2). See [cli.md](cli.md#bring-your-own-agent).
 
-## Option 2: MCP conductor (`copper-pilot mcp`)
+## Option 2: MCP (`copper-pilot mcp`)
 
 The same process as the CLI, same stored credential. Stdio JSON-RPC; do not
-write logs to stdout.
+write logs to stdout. What it serves (tools, login, guide, approvals) is in
+[cli.md](cli.md#mcp).
 
 ### Claude Code
 
 ```console
-claude mcp add copper-pilot -- copper-pilot mcp
+copper-pilot mcp install
 ```
 
-Or install the in-repo plugin (starts the same server automatically):
+It registers the server (the same as `claude mcp add --scope user copperpilot
+-- copper-pilot mcp`, with this installation's full path) and logs in. Restart
+Claude Code to load it. Or install the in-repo plugin (starts the
+same server automatically):
 
 ```text
 /plugin marketplace add CopperPilot/copper-pilot-cli
@@ -92,7 +95,7 @@ Add a stdio server in `.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "copper-pilot": {
+    "copperpilot": {
       "command": "copper-pilot",
       "args": ["mcp"]
     }
@@ -102,18 +105,10 @@ Add a stdio server in `.cursor/mcp.json`:
 
 ### Codex and other MCP hosts
 
-Point the host at `copper-pilot mcp` on stdio. Tools:
-
-| Tool | Role |
-|------|------|
-| `status` | Login state and discovered schematic/PCB paths |
-| `models` | Intelligence model catalog for the `model` argument; no hosted turn |
-| `ask` | Read-oriented specialist (`--mode ask`); optional `effort`, `model` |
-| `plan` | Plan without applying (`--mode plan`); optional `effort`, `model` |
-| `run` | Mutating agent turn (`--mode agent`); optional `effort`, `model` |
-| `resume` | Continue `thread_id` (`mode` defaults to `agent`; optional `effort`, `model`) |
-| `threads_list` | List threads for this workspace |
-| `validate` | Read-only stage-gated review graph (`copper-pilot validate`); returns `next_actions` |
+Point the host at `copper-pilot mcp` on stdio. For the delegating tools
+(`status`, `models`, `ask`, `plan`, `run`, `resume`, `threads_list`,
+`validate`), use `copper-pilot mcp --conductor`; they are listed in
+[cli.md](cli.md#mcp).
 
 Workspace is the tool `workspace` argument, else `CLAUDE_PROJECT_DIR`, else the
 process current directory.

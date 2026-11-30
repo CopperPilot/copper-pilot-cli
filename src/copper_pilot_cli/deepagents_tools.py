@@ -148,6 +148,7 @@ KICAD_DESIGN_SUFFIXES = frozenset(
         ".kicad_sym",
         ".kicad_mod",
         ".kicad_pro",
+        ".kicad_dru",
         ".schdoc",
         ".pcbdoc",
         ".schlib",
@@ -176,6 +177,8 @@ _DEPENDENCY_FILES = frozenset(
         "yarn.lock",
     }
 )
+# KiCad project files without a suffix (written by register_*_library).
+KICAD_DESIGN_NAMES = frozenset({"sym-lib-table", "fp-lib-table"})
 # CopperPilot work folders whose files are routine for tool-socket writes
 # (``kicad_writes``); ``.copperpilot/skills`` holds code and is not one.
 _COPPERPILOT_WORK_DIRS = frozenset({"tmp", "scratch", "notes", "plans", "references"})
@@ -263,12 +266,25 @@ def _is_within(root: Path, path: Path) -> bool:
 
 
 def _routine_write_allowed(
-    root: Path, arguments: dict[str, Any], *, kicad_writes: bool = False
+    root: Path,
+    arguments: dict[str, Any],
+    *,
+    kicad_writes: bool = False,
+    skill_writes: bool = False,
 ) -> bool:
     path = _resolve_path(root, arguments.get("file_path"))
     if path is None or not _is_within(root, path):
         return False
     relative_parts = tuple(part.lower() for part in path.relative_to(root).parts)
+    if (
+        skill_writes
+        and len(relative_parts) > 2
+        and relative_parts[:2] == (".copperpilot", "skills")
+        and not any(part in _SENSITIVE_PARTS for part in relative_parts[2:])
+    ):
+        # CopperPilot's skill installers (autorouter, library search, fab
+        # order) write their own code here; the host approved that tool call.
+        return True
     if (
         kicad_writes
         and len(relative_parts) > 2
@@ -283,7 +299,9 @@ def _routine_write_allowed(
         return False
     if path.name.lower() in _SENSITIVE_NAMES | _DEPENDENCY_FILES:
         return False
-    if kicad_writes and path.suffix.lower() in KICAD_DESIGN_SUFFIXES:
+    if kicad_writes and (
+        path.suffix.lower() in KICAD_DESIGN_SUFFIXES or path.name.lower() in KICAD_DESIGN_NAMES
+    ):
         return True
     return path.suffix.lower() in _ROUTINE_WRITE_SUFFIXES - _SCRIPT_SUFFIXES
 
@@ -357,11 +375,14 @@ def routine_action(
     workspace: Path | None = None,
     *,
     kicad_writes: bool = False,
+    skill_writes: bool = False,
 ) -> bool:
     """Pinned dcode deterministic Auto policy for locally supported tools.
 
-    ``kicad_writes`` also counts KiCad design files as routine writes; only a
-    ``copperpilot_subagent`` turn's broker sets it.
+    ``kicad_writes`` also counts KiCad design files as routine writes (tool-socket
+    and ``copperpilot_subagent`` brokers). ``skill_writes`` also counts files under
+    ``.copperpilot/skills/`` (the standalone MCP server, whose host approves each
+    CopperPilot tool call, including the skill installers).
     """
 
     root = (workspace or Path.cwd()).resolve()
@@ -369,7 +390,9 @@ def routine_action(
     if canonical in _READ_TOOLS:
         return True
     if canonical in {"write_file", "edit_file"}:
-        return _routine_write_allowed(root, arguments, kicad_writes=kicad_writes)
+        return _routine_write_allowed(
+            root, arguments, kicad_writes=kicad_writes, skill_writes=skill_writes
+        )
     if canonical == "delete" and kicad_writes:
         # Tool-socket tools (kicad_copy, staging cleanup) delete their own
         # scratch files; only CopperPilot's tmp and scratch folders qualify.
@@ -392,11 +415,14 @@ class LocalToolBroker:
         always_allow_shell_commands: bool = True,
         always_allow_dangerous_shell_commands: bool = False,
         routine_kicad_writes: bool = False,
+        routine_skill_writes: bool = False,
         cas_writes: bool = True,
     ) -> None:
         self.workspace = workspace.resolve()
         # See ``routine_action``: KiCad design writes from a delegated subagent turn.
         self.routine_kicad_writes = routine_kicad_writes
+        # See ``routine_action``: skill installs (standalone MCP server only).
+        self.routine_skill_writes = routine_skill_writes
         # ``cas_writes_v1``: reads return ``content_sha256``; writes honour ``if_match``.
         self.cas_writes = cas_writes
         self.mode = mode
@@ -543,6 +569,7 @@ class LocalToolBroker:
                 request.arguments,
                 self.workspace,
                 kicad_writes=self.routine_kicad_writes,
+                skill_writes=self.routine_skill_writes,
             ):
                 return
         async with self._prompt_lock:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import importlib.metadata
 import importlib.util
 import json
@@ -34,6 +35,7 @@ from copper_pilot_cli.copper_auth import (
     load_credential,
     validate_credential,
 )
+from copper_pilot_cli.copper_config import api_base_url
 from copper_pilot_cli.copper_graph import (
     CAPACITY_WAIT_EVENT,
     PROVIDER_BUSY_PAUSED_MESSAGE,
@@ -214,7 +216,10 @@ def command_parser(command: str) -> argparse.ArgumentParser:
     descriptions = {
         "auth": "Device login for the hosted CopperPilot agent.",
         "threads": "List, delete or compact CopperPilot chat threads.",
-        "mcp": "Run a stdio MCP server that delegates to the hosted agent.",
+        "mcp": (
+            "Run a stdio MCP server with CopperPilot's design tools for Claude Code, "
+            "Cursor, Codex or any MCP host (login included: copperpilot_login)."
+        ),
         "acp": "Run a stdio ACP (Agent Client Protocol) server for editors such as Zed.",
         "update": "Check for or install the latest CopperPilot CLI release.",
     }
@@ -236,30 +241,59 @@ def command_parser(command: str) -> argparse.ArgumentParser:
     result.set_defaults(workspace=".", message=None, command=command)
     if command == "mcp":
         result.add_argument(
-            "--tools-session",
+            "action",
+            nargs="?",
+            choices=["install"],
+            default=None,
+            help=(
+                "install: register the server with Claude Code (claude mcp add --scope "
+                "user) and log in to CopperPilot; omit to serve MCP on stdio"
+            ),
+        )
+        result.add_argument(
+            "--scope",
+            choices=["user", "project", "local"],
+            default="user",
+            help="install: Claude Code config scope (default: user, every project)",
+        )
+        result.add_argument(
+            "--no-login",
+            action="store_true",
+            help="install: only register the server; log in later",
+        )
+        result.add_argument(
+            "--conductor",
             action="store_true",
             help=(
-                "Serve CopperPilot's tools (design edits included, plus the optional "
-                "copperpilot_subagent) "
-                "for your own agent instead of the delegating conductor"
+                "Serve the older delegating tools (ask, plan, run, resume, validate, "
+                "threads_list) that hand whole tasks to the hosted CopperPilot agent, "
+                "instead of the design tools"
             ),
+        )
+        result.add_argument(
+            "--tools-session",
+            action="store_true",
+            help=argparse.SUPPRESS,  # the default since 1.0.6; kept for old configs
         )
         result.add_argument(
             "--workspace",
             dest="workspace",
-            default=".",
-            help="Workspace directory for --tools-session (default: current directory)",
+            default=None,
+            help=("Workspace directory (default: $CLAUDE_PROJECT_DIR, else the current directory)"),
         )
         result.add_argument(
             "--conversation-id",
             default=None,
-            help="Conversation id for --tools-session (default: a new one)",
+            help="Conversation id for the tool session (default: a new one)",
         )
         result.add_argument(
             "--approval",
             choices=["auto", "yolo"],
             default="auto",
-            help="Approval for local writes and shell in --tools-session (default: auto)",
+            help=(
+                "Approval for local writes and shell (default: auto; nobody can answer "
+                "a prompt over MCP, so Auto refuses what it would ask about)"
+            ),
         )
         result.add_argument(
             "--provider",
@@ -292,6 +326,12 @@ def command_parser(command: str) -> argparse.ArgumentParser:
             default="status",
             help="login opens a browser; logout clears credentials; status is default",
         )
+        result.add_argument(
+            "--force",
+            action="store_true",
+            help="login: start a new login even when already logged in",
+        )
+        result.add_argument("--wait-flow", action="store_true", help=argparse.SUPPRESS)
         return result
     thread_sub = result.add_subparsers(dest="thread_action", required=True)
     listing = thread_sub.add_parser("list", help="List threads for this workspace")
@@ -332,7 +372,7 @@ def command_parser(command: str) -> argparse.ArgumentParser:
     return result
 
 
-async def _auth_command(action: str) -> int:
+async def _auth_command(action: str, *, force: bool = False) -> int:
     if action == "logout":
         console.print(
             "Logged out." if clear_credential() else "Already logged out.",
@@ -348,8 +388,36 @@ async def _auth_command(action: str) -> int:
             markup=False,
         )
         return 0 if credential else 1
+    existing = None
+    with contextlib.suppress(AuthenticationError):
+        existing = load_credential()
+    same_server = existing is not None and existing.base_url.rstrip("/") == api_base_url().rstrip(
+        "/"
+    )
+    if existing is not None and same_server and not force:
+        try:
+            valid = await validate_credential(existing)
+        except httpx.HTTPError:
+            valid = True  # offline: keep the stored login rather than replace it
+        if valid:
+            console.print(
+                f"Already logged in to {existing.base_url}. "
+                "Run `copper-pilot auth login --force` to log in again.",
+                markup=False,
+            )
+            return 0
     console.print("Opening CopperPilot login in your browser…", markup=False)
-    credential = await DeviceLogin(client_version=__version__).login()
+
+    def show_url(url: str) -> None:
+        console.print(
+            f"If the browser did not open, visit:\n  {url}\n"
+            "Sign in or create a free account there and approve this device; "
+            "this command waits until you do.",
+            markup=False,
+            soft_wrap=True,
+        )
+
+    credential = await DeviceLogin(client_version=__version__).login(on_url=show_url)
     console.print(f"Authenticated to {credential.base_url}.", markup=False)
     return 0
 
@@ -760,7 +828,7 @@ async def async_main(args: argparse.Namespace) -> int:
         return await _update_command(args)
     workspace = canonical_workspace(args.workspace)
     if args.command == "auth":
-        return await _auth_command(args.action)
+        return await _auth_command(args.action, force=getattr(args, "force", False))
     if args.command == "threads":
         return await _threads_command(args, workspace)
     credential = await _credential()
@@ -870,8 +938,19 @@ def cli_main() -> None:
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         return
+    if args.command == "auth" and getattr(args, "wait_flow", False):
+        from copper_pilot_cli.agents.install import wait_flow_from_env
+
+        raise SystemExit(asyncio.run(wait_flow_from_env()))
+    if args.command == "mcp" and getattr(args, "action", None) == "install":
+        from copper_pilot_cli.agents.install import run_install
+
+        try:
+            raise SystemExit(run_install(args))
+        except KeyboardInterrupt:
+            raise SystemExit(130) from None
     if args.command == "mcp":
-        if getattr(args, "tools_session", False):
+        if not getattr(args, "conductor", False):
             from copper_pilot_cli.agents.cli import run_tools_session
 
             try:

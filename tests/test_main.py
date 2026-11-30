@@ -93,7 +93,7 @@ def test_thread_delete_requires_explicit_yes_flag() -> None:
 def test_mcp_subcommand_has_no_positional_workspace() -> None:
     args = command_parser("mcp").parse_args([])
     assert args.command == "mcp"
-    assert args.workspace == "."
+    assert args.workspace is None  # resolved from CLAUDE_PROJECT_DIR, else cwd
 
 
 def test_mcp_help_describes_stdio_server() -> None:
