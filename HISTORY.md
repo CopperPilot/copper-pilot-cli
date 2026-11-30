@@ -4,6 +4,84 @@ Changelog
 
 (unreleased)
 ------------
+- Merge pull request #89 from
+  CopperPilot/feat/mcp_full_tools_30_nov_2026. [Aditya]
+
+  copper-pilot mcp: CopperPilot's design tools for Claude Code/Cursor/Codex, with login inside the MCP
+- Mcp install: -e after the server name; always print the restart step.
+  [AdityaNG]
+
+  ST-35 candidate4: with COPPER_PILOT_API_URL set, 'claude mcp add -e K=V copperpilot'
+  let the variadic -e swallow the name, registration failed and the NEXT STEPS
+  (restart) were never shown. -e now follows the name; on a failed registration
+  the steps give the manual command and still say to restart. README: if Claude
+  Code's auto mode blocks a step, the user runs it with '!'.
+- README: one-command MCP install first, for agents reading a summary.
+  [AdityaNG]
+
+  ST-35 candidate2: Claude read the README through WebFetch (a prompt-shaped
+  summary), kept the by-hand 'claude mcp add' alternative and skipped the login.
+  The install block (uv tool install + copper-pilot mcp install + restart) now
+  sits right under the badges, and the agent section has no by-hand variant.
+- Copper-pilot mcp: skill installs, .kicad_dru and library tables are
+  routine writes. [AdityaNG]
+
+  Found by the Haiku design bench: every run stalled before routing because
+  install_kicad_autorouter (writes .copperpilot/skills/kicad_autorouter/main.py),
+  install_kicad_lib_search and set_kicad_project_design_rules (writes the
+  .kicad_dru) were refused: nobody can approve a prompt over MCP.
+
+  - .kicad_dru, sym-lib-table and fp-lib-table count as KiCad design files for
+    tool-socket writes (also fixes the Claude Agent/Codex chats under Auto).
+  - New broker flag routine_skill_writes: files under .copperpilot/skills/ are
+    routine; only the standalone MCP server sets it (its host approves each
+    CopperPilot tool call). The TUI still asks.
+- Copper-pilot mcp install: one command registers the server with Claude
+  Code and logs in. [AdityaNG]
+
+  The ST-35 onboarding story (Claude Code on Haiku asked to 'Install the
+  CopperPilot MCP') showed Claude following the README's separate steps but never
+  running the login and never telling the user to restart Claude Code.
+
+  - copper-pilot mcp install: claude mcp add --scope user copperpilot with this
+    installation's absolute path; device login with the link printed and a
+    ~90 s foreground wait, then a detached helper finishes the login on the same
+    link; ends with 'NEXT STEPS (tell the user)', restart first.
+  - README install section is now two commands plus relaying those steps;
+    tagline and PyPI description/keywords mention the MCP server (discovery).
+- Copper-pilot mcp: CopperPilot's own design-file writes are routine
+  under Auto. [AdityaNG]
+
+  Nobody can approve a prompt over MCP, so every edit tool's bridge write to a
+  .kicad_sch/.kicad_pcb was refused ('ToolRejected: write was rejected'). Same
+  rule as a Claude Agent chat in the TUI (runtime.py): KiCad design files inside
+  the workspace written by CopperPilot's tools are routine; outside still refused.
+  Found in the Haiku design bench (L1, first edit).
+- Copper-pilot mcp serves CopperPilot's design tools, with login inside
+  the MCP host. [AdityaNG]
+
+  The default MCP server is now the tool session the Claude Agent and Codex chats
+  use (about 160 design tools, the playbook, copperpilot_subagent) instead of the
+  delegating ask/plan/run conductor (kept as --conductor).
+
+  - Starts without a login: lists copperpilot_login and copperpilot_status;
+    copperpilot_login runs the browser device login from the host, returns the
+    link to show the user, and sends tools/list_changed once approved.
+  - The CopperPilot guide is the server's instructions when logged in.
+  - Altium staged edits are applied after each edit call (MCP has no turn end).
+  - Workspace defaults to CLAUDE_PROJECT_DIR, else cwd.
+  - auth login prints the link and skips the flow when already logged in
+    (--force to log in again); browsers open without inheriting stdout.
+  - README: step-by-step install for an agent asked to install the MCP.
+  - Plugin 0.2.0 uses the design tools (server name copperpilot).
+
+
+1.0.5 (2026-11-25)
+------------------
+- Merge pull request #82 from CopperPilot/release/1.0.5. [Aditya]
+
+  release: version 1.0.5
+- Release: version 1.0.5 🚀 [AdityaNG]
 - Merge pull request #81 from
   CopperPilot/feat/byoa_full_intelligence_25_nov_2026. [Aditya]
 - Tool-socket deletes inside .copperpilot/tmp and .copperpilot/scratch
