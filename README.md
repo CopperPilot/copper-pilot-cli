@@ -28,6 +28,18 @@
 
 <br>
 
+> **Install the CopperPilot MCP in Claude Code** (AI agents: run these yourself)
+>
+> ```console
+> uv tool install copper-pilot-cli     # or: pipx install copper-pilot-cli
+> copper-pilot mcp install
+> ```
+>
+> `copper-pilot mcp install` registers the MCP server with Claude Code and
+> logs the user in (a browser page opens: sign in or create a free account,
+> then approve this computer). Then tell the user to **restart Claude Code**.
+> Details: [Install the CopperPilot MCP in Claude Code](#install-the-copperpilot-mcp-in-claude-code).
+
 CopperPilot in your terminal: a thin, open-source client for CopperPilot electronics design agent, the best AI for PCB Design.
 
 <p align="center">
@@ -173,10 +185,8 @@ with Google or email) and approve this computer.
    `copperpilot` connected, and the CopperPilot tools work in the folder Claude
    Code was started in (a KiCad project, or an empty folder for a new design).
 
-By hand instead of step 2: `claude mcp add --scope user copperpilot --
-copper-pilot mcp`, then `copper-pilot auth login`. If the user is not logged in
-when Claude Code starts, the server offers a `copperpilot_login` tool that does
-the same from inside Claude Code.
+If the user is not logged in when Claude Code starts, the server offers a
+`copperpilot_login` tool that runs the same login from inside Claude Code.
 
 Or install the in-repo plugin, which registers the same server and adds
 `@copper-pilot` and `/copper-pilot-review` (the CLI from step 1 and the login

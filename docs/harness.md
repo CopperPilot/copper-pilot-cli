@@ -67,10 +67,12 @@ write logs to stdout. What it serves (tools, login, guide, approvals) is in
 ### Claude Code
 
 ```console
-claude mcp add --scope user copperpilot -- copper-pilot mcp
+copper-pilot mcp install
 ```
 
-Restart Claude Code to load it. Or install the in-repo plugin (starts the
+It registers the server (the same as `claude mcp add --scope user copperpilot
+-- copper-pilot mcp`, with this installation's full path) and logs in. Restart
+Claude Code to load it. Or install the in-repo plugin (starts the
 same server automatically):
 
 ```text
