@@ -188,3 +188,27 @@ async def test_server_sends_list_changed_after_login(tmp_path, monkeypatch) -> N
         listed = await client.list_tools()
         assert "query_design" in [tool.name for tool in listed.tools]
     assert changed == ["notifications/tools/list_changed"]
+
+
+async def test_design_file_writes_are_routine_under_auto(tmp_path, monkeypatch) -> None:
+    """CopperPilot's edit tools write .kicad_sch through the bridge; MCP cannot prompt."""
+    from copper_pilot_cli.copper_protocol import ToolRequest
+
+    (tmp_path / "board.kicad_sch").write_text("(kicad_sch)\n")
+    backend = _backend(tmp_path, monkeypatch, credential=CREDENTIAL)
+    broker = backend._broker()
+    request = ToolRequest(
+        tool_call_id="w1",
+        tool_name="write_file",
+        arguments={"file_path": str(tmp_path / "board.kicad_sch"), "content": "(kicad_sch x)\n"},
+    )
+    result = await broker.execute(request)
+    assert "reject" not in str(result).lower()
+    assert (tmp_path / "board.kicad_sch").read_text() == "(kicad_sch x)\n"
+    outside = ToolRequest(
+        tool_call_id="w2",
+        tool_name="write_file",
+        arguments={"file_path": str(tmp_path.parent / "elsewhere.kicad_sch"), "content": "x"},
+    )
+    with pytest.raises(Exception, match="(?i)reject|outside the workspace"):
+        await broker.execute(outside)

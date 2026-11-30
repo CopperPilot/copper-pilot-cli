@@ -160,6 +160,10 @@ class StandaloneBackend:
             mode=self.approval,
             always_allow_shell_commands=normal_shell,
             always_allow_dangerous_shell_commands=dangerous_shell,
+            # Design files written by CopperPilot's own edit tools (inside the
+            # workspace) are routine under Auto, as in a Claude Agent chat:
+            # nobody can approve a prompt over MCP, so they would be refused.
+            routine_kicad_writes=True,
             cas_writes=True,
         )
 
