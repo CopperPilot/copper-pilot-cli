@@ -85,9 +85,16 @@ def _content(item: dict[str, Any]) -> types.TextContent | types.ImageContent:
     return types.TextContent(type="text", text=str(item.get("text") or ""))
 
 
-def build_mcp_server(backend: ToolBackend) -> Server:
-    """One MCP server exposing the backend's tools and the guide resource."""
-    server: Server = Server(SERVER_NAME, version=__version__, instructions=INSTRUCTIONS)
+def build_mcp_server(backend: ToolBackend, *, instructions: str | None = None) -> Server:
+    """One MCP server exposing the backend's tools and the guide resource.
+
+    A backend whose tool list can change (the standalone server before and
+    after login) sets ``tools_changed``; the server then sends
+    ``notifications/tools/list_changed`` after that call.
+    """
+    server: Server = Server(
+        SERVER_NAME, version=__version__, instructions=instructions or INSTRUCTIONS
+    )
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
@@ -108,6 +115,10 @@ def build_mcp_server(backend: ToolBackend) -> Server:
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         progress = _progress_reporter(server)
         outcome = await backend.call_tool(name, dict(arguments or {}), progress=progress)
+        if getattr(backend, "tools_changed", False):
+            setattr(backend, "tools_changed", False)  # noqa: B010 - optional attribute
+            with contextlib.suppress(Exception):
+                await server.request_context.session.send_tool_list_changed()
         return types.CallToolResult(
             content=[_content(item) for item in outcome.content], isError=outcome.is_error
         )
@@ -153,12 +164,16 @@ def _progress_reporter(server: Server) -> ProgressFn | None:
     return report
 
 
-async def serve_stdio(backend: ToolBackend) -> None:
+async def serve_stdio(backend: ToolBackend, *, instructions: str | None = None) -> None:
+    from mcp.server.lowlevel import NotificationOptions
     from mcp.server.stdio import stdio_server
 
-    server = build_mcp_server(backend)
+    server = build_mcp_server(backend, instructions=instructions)
+    options = server.create_initialization_options(
+        notification_options=NotificationOptions(tools_changed=True)
+    )
     async with stdio_server() as (read_stream, write_stream):
-        await server.run(read_stream, write_stream, server.create_initialization_options())
+        await server.run(read_stream, write_stream, options)
 
 
 # ------------------------------------------------------------------- relay

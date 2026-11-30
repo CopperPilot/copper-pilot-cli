@@ -39,7 +39,7 @@ def test_marketplace_and_plugin_manifests_parse() -> None:
     assert marketplace["plugins"][0]["source"] == "./plugins/copper-pilot"
     assert plugin["name"] == "copper-pilot"
     assert re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", plugin["version"])
-    server = mcp["mcpServers"]["copper-pilot"]
+    server = mcp["mcpServers"]["copperpilot"]
     assert server["command"] == "copper-pilot"
     assert server["args"] == ["mcp"]
 
@@ -50,7 +50,8 @@ def test_plugin_agent_and_skill_exist() -> None:
     assert agent.is_file()
     assert skill.is_file()
     agent_text = agent.read_text(encoding="utf-8")
-    assert "mcp__plugin_copper-pilot_copper-pilot__ask" in agent_text
+    assert "mcp__plugin_copper-pilot_copperpilot__" in agent_text
+    assert "copperpilot_login" in agent_text
     assert "disallowedTools: Write, Edit" in agent_text
     skill_fields = _frontmatter(skill)
     assert skill_fields["name"] == "copper-pilot-review"

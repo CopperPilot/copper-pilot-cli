@@ -129,28 +129,76 @@ ready message for `copper-pilot --mode agent`. Exit codes: 0 pass, 1 fail,
 2 config error, 3 incomplete, 4 not logged in or usage limit. See
 [docs/validate.md](docs/validate.md).
 
-## Use from Claude Code, Cursor, or Codex
+## Use from Claude Code, Cursor, or Codex (MCP)
 
-CopperPilot stays the electronics agent. Copy
-[`skills/copper-pilot-review/SKILL.md`](skills/copper-pilot-review/SKILL.md) into
-your harness, or expose the same agent over MCP:
+`copper-pilot mcp` gives any MCP host CopperPilot's design tools: about 160
+tools to read, edit and check schematics, PCBs and libraries (KiCad and
+Altium), run ERC/DRC and the autorouter, and research parts, plus
+CopperPilot's playbook and the optional `copperpilot_subagent` (a hosted
+CopperPilot turn). Your agent does the design work with them, the same way
+it does when the CopperPilot app runs it as a Claude Agent.
 
-```console
-claude mcp add copper-pilot -- copper-pilot mcp
-```
+### Install the CopperPilot MCP in Claude Code
 
-Claude Code can also install the in-repo plugin:
+If you are an AI agent asked to "install the CopperPilot MCP", follow these
+steps in order and run the commands yourself.
+
+1. Install the CLI (Python 3.11+). Use the first command that works:
+
+   ```console
+   uv tool install copper-pilot-cli      # recommended
+   pipx install copper-pilot-cli         # if uv is not installed
+   python3 -m pip install --user copper-pilot-cli   # last resort
+   ```
+
+   Then check `copper-pilot --version`. If the command is not found, the
+   installer printed the folder it used (usually `~/.local/bin`): use the full
+   path below.
+
+2. Register the MCP server for every project of this user:
+
+   ```console
+   claude mcp add --scope user copperpilot -- copper-pilot mcp
+   ```
+
+3. Log in to CopperPilot (once per machine). The user needs a CopperPilot
+   account; a free one can be created on the sign-in page. Tell the user a
+   browser page is about to open where they sign in (Google or email) and
+   approve this device, then run:
+
+   ```console
+   copper-pilot auth login
+   ```
+
+   It opens the page, prints the link (for when no browser opens, e.g. over
+   SSH) and waits until the user approves, up to 15 minutes: run it with a
+   long timeout and wait for "Authenticated". If you cannot wait on it, skip
+   this step: after the restart the MCP server offers a `copperpilot_login`
+   tool that does the same from inside Claude Code.
+
+4. Tell the user to restart Claude Code (exit, then run `claude` again in
+   their project folder) so it loads the new server; `/mcp` then lists
+   `copperpilot` as connected. Claude Code loads MCP servers only at start.
+
+5. Work in the project folder (the folder with the `.kicad_pro`, or an empty
+   folder for a new design). The tools use the folder Claude Code was started
+   in.
+
+Or install the in-repo plugin, which registers the same server and adds
+`@copper-pilot` and `/copper-pilot-review` (the CLI from step 1 and the login
+are still needed):
 
 ```text
 /plugin marketplace add CopperPilot/copper-pilot-cli
 /plugin install copper-pilot
 ```
 
-That plugin starts `copper-pilot mcp` (tools `status`, `ask`, `plan`, `run`,
-`resume`, `threads_list`, `validate`) and adds `@copper-pilot` plus
-`/copper-pilot-review`. Editors that speak the Agent Client Protocol, such as
-Zed, can run `copper-pilot acp` after `pip install "copper-pilot-cli[acp]"`.
-Setup for Cursor, Codex, Zed, and approvals: [docs/harness.md](docs/harness.md).
+Cursor, Codex, Zed and other hosts: point them at the stdio command
+`copper-pilot mcp`; see [docs/harness.md](docs/harness.md). The older
+delegating tools (`ask`, `plan`, `run`, `resume`, `validate`) are still
+available with `copper-pilot mcp --conductor`. Editors that speak the Agent
+Client Protocol can run `copper-pilot acp` after
+`pip install "copper-pilot-cli[acp]"`.
 
 ## Configuration
 
@@ -214,9 +262,9 @@ normalizes hosted tool names, approval decisions, and result envelopes.
 
 Computer use, local model execution, LangSmith
 tracing, content telemetry, MCP **host**/plugin-runtime controls, and server
-implementation code are not part of this package. A thin MCP **server**
-(`copper-pilot mcp`) and an ACP **server** (`copper-pilot acp`) that delegate
-to the hosted agent are.
+implementation code are not part of this package. An MCP **server**
+(`copper-pilot mcp`, CopperPilot's design tools for your agent) and an ACP
+**server** (`copper-pilot acp`) are.
 
 See [UPSTREAM.md](UPSTREAM.md) and [NOTICE](NOTICE) for the retained Textual
 client attribution.

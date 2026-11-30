@@ -158,8 +158,8 @@ tools.
 **What the agent gets.** The agent keeps its own system prompt, built-in tools,
 settings (Claude loads your user, project and local settings: CLAUDE.md,
 permission rules, hooks, skills and your MCP servers) and native subagents.
-CopperPilot adds, over MCP (in-process for Claude; `copper-pilot mcp
---tools-session` for Codex):
+CopperPilot adds, over MCP (in-process for Claude; `copper-pilot mcp` for
+Codex):
 
 - every design, check, edit and search tool the server offers for your EDA
   tool (about 150: `query_design`, ERC/DRC, `place_*`, `connect_*`,
@@ -296,12 +296,46 @@ Flags, config, the default graph and the fix loop: [validate.md](validate.md).
 ## MCP
 
 ```console
-copper-pilot mcp
+copper-pilot mcp [--workspace DIR] [--approval auto|yolo] [--provider NAME]
+copper-pilot mcp --conductor
 ```
 
-Serves a stdio MCP conductor for Claude Code, Cursor, Codex, and other MCP
-hosts. Uses the stored device-login credential. Does not open a browser. Do not
-write to stdout; the protocol owns it.
+Serves CopperPilot's design tools over stdio MCP for Claude Code, Cursor,
+Codex and any other MCP host: the same tools a Claude Agent or Codex chat gets
+in the CLI and desktop app (see [Bring your own agent](#bring-your-own-agent)).
+Do not write to stdout; the protocol owns it.
+
+- **Tools.** Every tool the server offers over `WS /api/copperpilot/tools/ws`
+  (about 160: design reads and edits, batches, `sync_schematic_to_pcb`, ERC /
+  DRC, autorouter skills, research, `read_copperpilot_playbook`,
+  `load_server_skill`), the optional `copperpilot_subagent`, and two local
+  tools: `copperpilot_status` (login, server, workspace, design files) and,
+  while logged out, `copperpilot_login`.
+- **Guide.** The server's `instructions` carry CopperPilot's guide when the
+  user is logged in at start; it is also the resource `copperpilot://guide`.
+- **Login.** Without a stored login the server still starts and lists only
+  `copperpilot_login` and `copperpilot_status`. `copperpilot_login` starts the
+  browser device login, opens the page (honoring `BROWSER`, never writing to
+  stdout) and returns the link for the agent to show the user; a second call
+  waits for the approval (up to 4 minutes per call). Once approved, the
+  server connects and sends `notifications/tools/list_changed`, so the host
+  loads the design tools without a restart. A login stored for another
+  server URL does not count, and a revoked key (HTTP 401/403) falls back to
+  `copperpilot_login`.
+- **Workspace.** `--workspace`, else `CLAUDE_PROJECT_DIR`, else the current
+  directory (Claude Code starts the server in the project folder).
+- **Approvals.** Reads run freely; local writes and shell follow `--approval`
+  (`auto` by default, `yolo` when asked). Nobody can answer a prompt here, so
+  what Auto would ask about is refused. Design files written by CopperPilot's
+  edit tools inside the workspace are routine.
+- **Staged edits.** An MCP host does not report turn ends, so Altium edits
+  staged by an edit tool are applied right after that call.
+- The socket reconnects for up to 60 s when it drops. When the TUI starts
+  Codex it passes a private `--relay` instead, so the TUI keeps the chat's one
+  tool socket, the prompts and the subagent rows.
+
+`--conductor` serves the older delegating tools instead, which hand whole
+tasks to the hosted CopperPilot agent:
 
 | Tool | Role |
 |------|------|
@@ -314,27 +348,9 @@ write to stdout; the protocol owns it.
 | `threads_list` | List threads for this workspace (`limit`, `all_workspaces`). |
 | `validate` | Read-only stage-gated review; returns `verdict`, `exit_code`, `report_path`, `next_actions`. |
 
-Workspace is the tool argument, else `CLAUDE_PROJECT_DIR`, else the process
-current directory. Manual approval is TUI-only. Passing `model` selects
-Intelligence on that model; the result carries `model` (requested) and
-`answered_model` (after any server fallback). See [harness.md](harness.md).
-
-### Tools session (`copper-pilot mcp --tools-session`)
-
-```console
-copper-pilot mcp --tools-session [--workspace DIR] [--approval auto|yolo] [--provider NAME]
-```
-
-Serves CopperPilot's tools for your own agent instead of the delegating
-conductor: the server's tools (edits included), the optional `copperpilot_subagent` and the
-`copperpilot://guide` resource. It opens `WS /api/copperpilot/tools/ws` with
-the stored login, answers the server's file and shell requests with the local
-tool broker (reads return `content_sha256`; writes carrying `if_match` are
-refused with `FILE_CHANGED` when the file changed since it was read), and
-reconnects for up to 60 s when the socket drops. Nobody can answer a prompt
-here, so what Auto would ask about is refused. When the TUI starts Codex it
-passes a private `--relay` instead, so the TUI keeps the chat's one tool
-socket, the prompts and the subagent rows.
+Passing `model` selects Intelligence on that model; the result carries
+`model` (requested) and `answered_model` (after any server fallback). See
+[harness.md](harness.md).
 
 ## ACP
 

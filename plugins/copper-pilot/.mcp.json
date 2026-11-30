@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "copper-pilot": {
+    "copperpilot": {
       "command": "copper-pilot",
       "args": ["mcp"]
     }

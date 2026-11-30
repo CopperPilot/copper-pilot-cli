@@ -1,7 +1,7 @@
 ---
 name: copper-pilot-review
 description: Review a schematic or PCB with CopperPilot. Use when the user asks to review a board, check ERC/DRC, inspect a net or reference, or get electronics feedback.
-allowed-tools: Read mcp__plugin_copper-pilot_copper-pilot__status mcp__plugin_copper-pilot_copper-pilot__ask mcp__plugin_copper-pilot_copper-pilot__plan mcp__plugin_copper-pilot_copper-pilot__run mcp__plugin_copper-pilot_copper-pilot__resume mcp__plugin_copper-pilot_copper-pilot__threads_list mcp__plugin_copper-pilot_copper-pilot__validate
+allowed-tools: Read mcp__plugin_copper-pilot_copperpilot__copperpilot_status mcp__plugin_copper-pilot_copperpilot__copperpilot_login mcp__plugin_copper-pilot_copperpilot__read_copperpilot_playbook mcp__plugin_copper-pilot_copperpilot__load_server_skill mcp__plugin_copper-pilot_copperpilot__query_design mcp__plugin_copper-pilot_copperpilot__get_component_info mcp__plugin_copper-pilot_copperpilot__run_erc mcp__plugin_copper-pilot_copperpilot__run_drc mcp__plugin_copper-pilot_copperpilot__validate_schematic_layout mcp__plugin_copper-pilot_copperpilot__copperpilot_subagent
 context: fork
 agent: copper-pilot
 background: false
@@ -9,7 +9,7 @@ background: false
 
 # CopperPilot review
 
-Delegate this request to CopperPilot. Do not invent electrical findings from KiCad source text.
+Review this design with CopperPilot's tools. Do not invent electrical findings from KiCad source text.
 
 Request:
 
@@ -19,9 +19,7 @@ If `$ARGUMENTS` is empty, use the user's latest message.
 
 Steps:
 
-1. Call `status` if login or schematic/PCB paths are unknown.
-2. Prefer `ask` unless the user asked for a schematic or PCB change. Use `plan` for a plan and `run` only when they asked to apply a change.
-3. Do not Edit or Write KiCad files.
-4. If a tool returns `login_required`, tell the user to run `copper-pilot auth login`.
-5. For readiness or sign-off questions, call `validate` (read-only, stage-gated). Report its `verdict` and the `next_actions` list; fix them with `run`, citing each finding ID, then call `validate` again.
-6. Summarize the specialist memo and quote `thread_id` so the parent can `resume`.
+1. If the design tools are not listed, call `copperpilot_status`; if it says the user is not logged in, call `copperpilot_login` and show the user the link.
+2. Load CopperPilot's review workflow: `load_server_skill` (its description lists the skill ids; pick the review skill) and the `mode_ask` section of `read_copperpilot_playbook`.
+3. Read the design (`query_design`, `get_component_info`) and run the checks (`run_erc`, `run_drc`, `validate_schematic_layout`). Do not edit anything.
+4. Report findings worst first, each with the evidence (tool result, reference, net) and a concrete fix.

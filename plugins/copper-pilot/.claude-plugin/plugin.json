@@ -1,8 +1,8 @@
 {
   "name": "copper-pilot",
   "displayName": "CopperPilot",
-  "description": "Delegate electronics design tasks to the CopperPilot hosted agent.",
-  "version": "0.1.5",
+  "description": "CopperPilot's electronics design tools for Claude Code: schematic, PCB, libraries, ERC/DRC, routing and part research.",
+  "version": "0.2.0",
   "author": {
     "name": "CopperPilot"
   },

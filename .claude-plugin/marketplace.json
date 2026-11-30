@@ -4,14 +4,14 @@
     "name": "CopperPilot"
   },
   "metadata": {
-    "description": "CopperPilot Claude Code plugin: delegate electronics design to the hosted agent.",
-    "version": "0.1.5"
+    "description": "CopperPilot Claude Code plugin: CopperPilot's electronics design tools over MCP.",
+    "version": "0.2.0"
   },
   "plugins": [
     {
       "name": "copper-pilot",
       "source": "./plugins/copper-pilot",
-      "description": "MCP conductor plus @copper-pilot and /copper-pilot-review."
+      "description": "CopperPilot design tools over MCP (login included), plus @copper-pilot and /copper-pilot-review."
     }
   ]
 }

@@ -167,6 +167,66 @@ async def validate_credential(credential: DeviceCredential) -> bool:
     return True
 
 
+@dataclass(slots=True)
+class LoginFlow:
+    """One started device login: the page the user opens and the token we poll."""
+
+    token: str
+    url: str
+    fingerprint: str
+    started: float
+    expires_in: float
+
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() - self.started >= self.expires_in
+
+
+def open_url_quietly(url: str) -> bool:
+    """Open ``url`` in the user's browser without touching this process's stdout.
+
+    ``webbrowser`` lets the browser inherit stdout, which corrupts a stdio MCP
+    stream; the launcher here gets ``/dev/null`` for its output instead.
+    Honors ``BROWSER`` like ``webbrowser`` does. Returns False when nothing
+    could be launched.
+    """
+    import shlex
+    import subprocess
+    import sys
+
+    commands: list[list[str]] = []
+    for entry in (os.environ.get("BROWSER") or "").split(os.pathsep):
+        if entry.strip():
+            parts = shlex.split(entry)
+            commands.append(
+                [part.replace("%s", url) for part in parts]
+                if any("%s" in part for part in parts)
+                else [*parts, url]
+            )
+    if sys.platform == "darwin":
+        commands.append(["open", url])
+    elif os.name == "nt":
+        with contextlib.suppress(OSError):
+            os.startfile(url)  # type: ignore[attr-defined]  # noqa: S606
+            return True
+    else:
+        commands.append(["xdg-open", url])
+    for command in commands:
+        try:
+            subprocess.Popen(  # noqa: S603 - the user's own browser launcher
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError:
+            continue
+        return True
+    return False
+
+
 class DeviceLogin:
     """Run CopperPilot's browser-based device login flow."""
 
@@ -174,13 +234,16 @@ class DeviceLogin:
         self.base_url = (base_url or api_base_url()).rstrip("/")
         self.client_version = client_version
 
-    async def login(self, *, open_browser: bool = True) -> DeviceCredential:
-        """Start a flow, open the browser, and poll until ready."""
+    @property
+    def endpoint(self) -> str:
+        return f"{self.base_url}/api/copperpilot/auth/api-keys-device-login-flow"
+
+    async def start(self) -> LoginFlow:
+        """Create a flow; the user approves this device at ``flow.url``."""
         fingerprint = build_fingerprint()
-        endpoint = f"{self.base_url}/api/copperpilot/auth/api-keys-device-login-flow"
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
-                endpoint,
+                self.endpoint,
                 json={
                     "host_name": safe_hostname(),
                     "fingerprint": fingerprint,
@@ -190,25 +253,36 @@ class DeviceLogin:
             )
             response.raise_for_status()
             body = response.json()
-            token = normalize_flow_token(body.get("flow_token"))
-            if open_browser:
-                webbrowser.open(f"{self.base_url}/createKey?flow_token={quote(token)}")
-            started = time.monotonic()
-            expiry_seconds = min(
+        token = normalize_flow_token(body.get("flow_token"))
+        return LoginFlow(
+            token=token,
+            url=f"{self.base_url}/createKey?flow_token={quote(token)}",
+            fingerprint=fingerprint,
+            started=time.monotonic(),
+            expires_in=min(
                 max(int(body.get("expires_in_seconds") or body.get("expires_in") or 300), 1),
                 900,
-            )
-            while time.monotonic() - started < expiry_seconds:
-                elapsed = time.monotonic() - started
+            ),
+        )
+
+    async def wait(self, flow: LoginFlow, timeout: float | None = None) -> DeviceCredential | None:  # noqa: ASYNC109
+        """Poll until the user approves (saved and returned) or ``timeout`` passes (None).
+
+        Raises ``AuthenticationError`` when the flow expired or was rejected.
+        """
+        deadline = time.monotonic() + (timeout if timeout is not None else flow.expires_in)
+        async with httpx.AsyncClient(timeout=30) as client:
+            while not flow.expired:
+                elapsed = time.monotonic() - flow.started
                 delay = 0.3 if elapsed < 10 else 1.0
-                poll = await client.get(endpoint, params={"flow_token": token})
+                poll = await client.get(self.endpoint, params={"flow_token": flow.token})
                 if poll.status_code == 200:
                     result: dict[str, Any] = poll.json()
                     key = str(result.get("api_key") or "")
                     if result.get("status") == "ready" and key.startswith(_KEY_PREFIX):
                         credential = DeviceCredential(
                             api_key=key,
-                            fingerprint=fingerprint,
+                            fingerprint=flow.fingerprint,
                             base_url=self.base_url,
                             issued_at=result.get("issued_at"),
                             expires_at=result.get("expires_at"),
@@ -229,5 +303,24 @@ class DeviceLogin:
                             delay = max(0.2, min(float(retry) / 1000, 5))
                 else:
                     poll.raise_for_status()
+                if time.monotonic() + delay > deadline:
+                    return None
                 await asyncio.sleep(delay)
         raise AuthenticationError("Device login timed out.")
+
+    async def login(self, *, open_browser: bool = True, on_url: Any = None) -> DeviceCredential:
+        """Start a flow, open the browser, and poll until ready.
+
+        ``on_url(url)`` is called with the login page (to print it for the
+        user when no browser can open, e.g. over SSH).
+        """
+        flow = await self.start()
+        if on_url is not None:
+            on_url(flow.url)
+        if open_browser and not open_url_quietly(flow.url):
+            with contextlib.suppress(Exception):
+                webbrowser.open(flow.url)
+        credential = await self.wait(flow)
+        if credential is None:  # pragma: no cover - wait() without timeout never returns None
+            raise AuthenticationError("Device login timed out.")
+        return credential
