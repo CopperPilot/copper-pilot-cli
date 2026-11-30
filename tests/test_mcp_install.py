@@ -116,3 +116,29 @@ def test_parser_accepts_install(monkeypatch) -> None:
     assert args.action == "install" and args.no_login and args.scope == "project"
     assert command_parser("mcp").parse_args([]).action is None
     assert command_parser("auth").parse_args(["login", "--wait-flow"]).wait_flow
+
+
+async def test_env_follows_the_server_name(claude, monkeypatch) -> None:
+    """Claude Code's -e is variadic: before the name it swallows it (ST-35 candidate4)."""
+    monkeypatch.setenv("COPPER_PILOT_API_URL", "http://localhost")
+    ok, _message = install.register_claude()
+    assert ok
+    add = next(call for call in claude if call[1:3] == ["mcp", "add"])
+    name = add.index("copperpilot")
+    assert add[name + 1 : name + 3] == ["-e", "COPPER_PILOT_API_URL=http://localhost"]
+    assert add[name + 3] == "--"
+
+
+async def test_restart_step_is_printed_even_when_registration_fails(claude, monkeypatch) -> None:
+    async def logged_in() -> bool:
+        return True
+
+    monkeypatch.setattr(install, "_logged_in", logged_in)
+    monkeypatch.setattr(
+        install, "_run", lambda argv: subprocess.CompletedProcess(argv, 1, "", "boom")
+    )
+    lines: list[str] = []
+    assert await install.install(out=lines.append) == 1
+    text = "\n".join(lines)
+    assert "Register the server" in text and "claude mcp add --scope user copperpilot" in text
+    assert "Restart Claude Code" in text

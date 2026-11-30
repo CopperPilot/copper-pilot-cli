@@ -77,10 +77,15 @@ def register_claude(scope: str = "user") -> tuple[bool, str]:
     if os.environ.get("COPPER_PILOT_API_URL"):
         # A non-default server (development, e2e) must reach the MCP process too.
         env_args = ["-e", f"COPPER_PILOT_API_URL={os.environ['COPPER_PILOT_API_URL']}"]
-    result = _run([claude, "mcp", "add", "--scope", scope, *env_args, SERVER_NAME, "--", *command])
+    # ``-e`` takes several values in Claude Code: it must follow the server name,
+    # or it swallows the name (ST-35 candidate4).
+    result = _run([claude, "mcp", "add", "--scope", scope, SERVER_NAME, *env_args, "--", *command])
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
-        return False, f"`claude mcp add` failed: {detail[-1] if detail else result.returncode}"
+        return False, (
+            f"`claude mcp add` failed ({detail[-1] if detail else result.returncode}). "
+            f"Run: claude mcp add --scope {scope} {SERVER_NAME} -- {' '.join(command)}"
+        )
     return True, f"Registered the `{SERVER_NAME}` MCP server for Claude Code ({scope} scope)."
 
 
@@ -192,16 +197,18 @@ async def install(*, scope: str = "user", login: bool = True, out: Any = print) 
             "to use the copperpilot_login tool)."
         )
         step += 1
-    if ok:
-        out(
-            f"{step}. Restart Claude Code to load CopperPilot: type /exit, then run `claude` "
-            "again in your project folder. Check with /mcp (copperpilot: connected)."
-        )
+    if not ok:
+        out(f"{step}. Register the server: {message}")
         step += 1
-        out(
-            f'{step}. Then ask, for example: "Use CopperPilot to design a breakout board for '
-            'an MPU6050" or "Review my KiCad board with CopperPilot".'
-        )
+    out(
+        f"{step}. Restart Claude Code to load CopperPilot: type /exit, then run `claude` "
+        "again in your project folder. Check with /mcp (copperpilot: connected)."
+    )
+    step += 1
+    out(
+        f'{step}. Then ask, for example: "Use CopperPilot to design a breakout board for '
+        'an MPU6050" or "Review my KiCad board with CopperPilot".'
+    )
     return 0 if ok else 1
 
 

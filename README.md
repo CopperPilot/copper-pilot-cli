@@ -38,6 +38,8 @@
 > `copper-pilot mcp install` registers the MCP server with Claude Code and
 > logs the user in (a browser page opens: sign in or create a free account,
 > then approve this computer). Then tell the user to **restart Claude Code**.
+> If Claude Code blocks a step (it changes Claude Code's own settings), ask the
+> user to run it with a leading `!`, for example `! copper-pilot mcp install`.
 > Details: [Install the CopperPilot MCP in Claude Code](#install-the-copperpilot-mcp-in-claude-code).
 
 CopperPilot in your terminal: a thin, open-source client for CopperPilot electronics design agent, the best AI for PCB Design.
