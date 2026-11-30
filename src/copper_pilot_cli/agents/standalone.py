@@ -164,6 +164,9 @@ class StandaloneBackend:
             # workspace) are routine under Auto, as in a Claude Agent chat:
             # nobody can approve a prompt over MCP, so they would be refused.
             routine_kicad_writes=True,
+            # Skill installers (install_kicad_autorouter, ...) write their code
+            # under .copperpilot/skills/; the host approved that tool call.
+            routine_skill_writes=True,
             cas_writes=True,
         )
 

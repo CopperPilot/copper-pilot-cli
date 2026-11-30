@@ -212,3 +212,40 @@ async def test_design_file_writes_are_routine_under_auto(tmp_path, monkeypatch) 
     )
     with pytest.raises(Exception, match="(?i)reject|outside the workspace"):
         await broker.execute(outside)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".copperpilot/skills/kicad_autorouter/main.py",
+        ".copperpilot/skills/kicad_autorouter/SKILL.md",
+        "design.kicad_dru",
+        "sym-lib-table",
+        "fp-lib-table",
+    ],
+)
+async def test_tool_installs_and_project_files_are_routine(tmp_path, monkeypatch, relative) -> None:
+    """Haiku bench: install_kicad_autorouter and set_kicad_project_design_rules were refused."""
+    from copper_pilot_cli.copper_protocol import ToolRequest
+
+    backend = _backend(tmp_path, monkeypatch, credential=CREDENTIAL)
+    broker = backend._broker()
+    target = tmp_path / relative
+    request = ToolRequest(
+        tool_call_id="w",
+        tool_name="write_file",
+        arguments={"file_path": str(target), "content": "x\n"},
+    )
+    result = await broker.execute(request)
+    assert "reject" not in str(result).lower()
+    assert target.read_text() == "x\n"
+
+
+def test_skill_writes_stay_gated_outside_the_standalone_server(tmp_path) -> None:
+    from copper_pilot_cli.copper_tools import routine_action
+
+    path = {"file_path": str(tmp_path / ".copperpilot/skills/kicad_autorouter/main.py")}
+    assert routine_action("write_file", path, tmp_path, kicad_writes=True) is False
+    assert routine_action("write_file", path, tmp_path, kicad_writes=True, skill_writes=True)
+    hook = {"file_path": str(tmp_path / ".copperpilot/skills/x/.git/hooks/pre-commit")}
+    assert routine_action("write_file", hook, tmp_path, skill_writes=True) is False
