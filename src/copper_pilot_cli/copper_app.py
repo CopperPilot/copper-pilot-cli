@@ -1528,7 +1528,7 @@ class CopperPilotApp(App[None]):
         elif command == "/resume" and await self._unfinished_turn() is not None:
             await self._resume_turn()
         elif command in {"/resume", "/threads"}:
-            await self.action_resume_thread()
+            await self._resume_thread()
         elif command == "/approval":
             if argument.strip().lower() == "shell":
                 await self._choose_shell_approval()
@@ -2062,7 +2062,15 @@ class CopperPilotApp(App[None]):
         mode = order[(order.index(self.broker.mode) + 1) % len(order)]
         await self._activate_approval(mode)
 
-    async def action_resume_thread(self) -> None:
+    def action_resume_thread(self) -> None:
+        # Bound actions run inside the app's message pump. Waiting for the
+        # picker there stops the pump from delivering the keys that would
+        # close it, so the picker freezes. Run the flow in a worker instead.
+        if isinstance(self.screen, ModalScreen):
+            return
+        self.run_worker(self._resume_thread(), exclusive=True, group="resume-thread")
+
+    async def _resume_thread(self) -> None:
         choice = await self._wait_for_modal(
             ThreadSelectorScreen(
                 current_thread=self.thread_id,
