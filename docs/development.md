@@ -128,3 +128,18 @@ make release   # prompts for X.Y.Z
 ```
 
 The tag must match `VERSION`. See `.github/workflows/release.yml`.
+
+### MCP Registry
+
+After the PyPI upload, the `mcp-registry` job in `release.yml` publishes
+[`server.json`](../server.json) to the official MCP Registry
+(<https://registry.modelcontextprotocol.io>) as
+`io.github.CopperPilot/copper-pilot-cli`, with the tag's version written into it.
+It signs in with GitHub Actions OIDC (the CopperPilot org namespace; no secret).
+The registry proves we own the PyPI package by finding the
+`<!-- mcp-name: io.github.CopperPilot/copper-pilot-cli -->` line in `README.md`,
+so keep that line. Registry versions are immutable: a tag publishes once.
+Clients start the server with `uvx copper-pilot-cli mcp`.
+
+Check a release with
+`curl -s "https://registry.modelcontextprotocol.io/v0/servers?search=copper-pilot-cli"`.
