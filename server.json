@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.CopperPilot/copper-pilot-cli",
+  "title": "CopperPilot",
+  "description": "AI PCB design: 160 tools to design, edit, route and check KiCad and Altium boards",
+  "version": "1.0.6",
+  "websiteUrl": "https://copperpilot.ai/mcp",
+  "repository": {
+    "url": "https://github.com/CopperPilot/copper-pilot-cli",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "copper-pilot-cli",
+      "version": "1.0.6",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

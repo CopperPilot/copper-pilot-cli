@@ -8,6 +8,8 @@
   </a>
 </div>
 
+<!-- mcp-name: io.github.CopperPilot/copper-pilot-cli -->
+
 <div align="center">
   <h3>The AI for PCB design, in your terminal, and an MCP server for Claude Code, Cursor and Codex.</h3>
 </div>

@@ -87,3 +87,73 @@ jobs:
             dist/*
             release-notice.json
           body_path: HISTORY.md
+
+  # List the release in the official MCP Registry (registry.modelcontextprotocol.io) as
+  # io.github.CopperPilot/copper-pilot-cli. GitHub OIDC proves the CopperPilot org namespace
+  # (no secret); the registry proves PyPI ownership through the `mcp-name:` line in README.md,
+  # so it runs after the PyPI upload. Versions are immutable: each tag publishes once.
+  mcp-registry:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.21
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Set the release version in server.json
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp
+          mv server.tmp server.json
+          ./mcp-publisher validate server.json
+
+      - name: Wait for the release on PyPI
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent "https://pypi.org/pypi/copper-pilot-cli/${GITHUB_REF_NAME}/json" > /dev/null; then
+              echo "copper-pilot-cli ${GITHUB_REF_NAME} is on PyPI"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "copper-pilot-cli ${GITHUB_REF_NAME} did not appear on PyPI" >&2
+          exit 1
+
+      - name: Authenticate to the MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to the MCP Registry
+        run: |
+          set -euo pipefail
+          # PyPI's JSON API can lag behind the upload; the ownership check reads it.
+          for attempt in 1 2 3 4 5; do
+            if ./mcp-publisher publish server.json; then
+              exit 0
+            fi
+            echo "Publish attempt ${attempt} failed; retrying in 30 s"
+            sleep 30
+          done
+          exit 1
