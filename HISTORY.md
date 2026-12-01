@@ -4,6 +4,28 @@ Changelog
 
 (unreleased)
 ------------
+- Merge pull request #93 from CopperPilot/feat/mcp_registry_1_dec_2026.
+  [Aditya]
+
+  Publish copper-pilot mcp to the official MCP Registry on each release
+- Publish copper-pilot mcp to the official MCP Registry on each release.
+  [AdityaNG]
+
+  - server.json: io.github.CopperPilot/copper-pilot-cli, PyPI copper-pilot-cli,
+    run as 'uvx copper-pilot-cli mcp' (stdio). Validated with mcp-publisher 1.8.21.
+  - README carries the mcp-name ownership line the registry checks on PyPI.
+  - release.yml: an mcp-registry job after the PyPI upload: pinned, cosign-verified
+    mcp-publisher, tag version written into server.json, waits for PyPI, GitHub OIDC
+    login (org namespace, no secret), publish with retries.
+  - tests/test_mcp_registry.py keeps server.json, README and pyproject consistent.
+
+
+1.0.6 (2026-11-30)
+------------------
+- Merge pull request #90 from CopperPilot/release/1.0.6. [Aditya]
+
+  release: version 1.0.6
+- Release: version 1.0.6 🚀 [AdityaNG]
 - Merge pull request #89 from
   CopperPilot/feat/mcp_full_tools_30_nov_2026. [Aditya]
 

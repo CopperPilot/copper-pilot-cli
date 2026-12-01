@@ -3,7 +3,7 @@
   "name": "io.github.CopperPilot/copper-pilot-cli",
   "title": "CopperPilot",
   "description": "AI PCB design: 160 tools to design, edit, route and check KiCad and Altium boards",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "websiteUrl": "https://copperpilot.ai/mcp",
   "repository": {
     "url": "https://github.com/CopperPilot/copper-pilot-cli",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "copper-pilot-cli",
-      "version": "1.0.6",
+      "version": "1.0.7",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
