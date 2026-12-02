@@ -960,6 +960,29 @@ async def test_cache_reuse_and_invalidation(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_erc_and_parity_rerun_when_project_settings_change(tmp_path) -> None:
+    # KiCad keeps ERC and DRC/parity severities, the pin map and exclusions in
+    # .kicad_pro, so a settings-only change must not reuse ERC or parity results.
+    make_project(tmp_path)
+    kicad = FakeKicad()
+    turn = FakeTurn()
+    options = RunOptions(gate=GateMode.FULL)
+    await runner_for(tmp_path, options=options, kicad=kicad, turn=turn).run()
+
+    project_file = tmp_path / "board" / "board.kicad_pro"
+    project = json.loads(project_file.read_text(encoding="utf-8"))
+    project["erc"] = {"rule_severities": {"pin_to_pin": "error"}}
+    project_file.write_text(json.dumps(project), encoding="utf-8")
+    kicad.calls.clear()
+    second = await runner_for(tmp_path, options=options, kicad=kicad, turn=turn).run()
+    cached = {r.check_id for r in second.results if r.cached}
+    assert "sch.erc" not in cached and "pcb.parity" not in cached
+    assert "erc" in kicad.calls and "drc+parity" in kicad.calls
+    # Checks that do not read project settings still hit the cache.
+    assert "sch.conventions" in cached and "arch.review" in cached
+
+
+@pytest.mark.asyncio
 async def test_error_results_are_never_cached(tmp_path) -> None:
     make_project(tmp_path)
     turn = FakeTurn({"sch.ratings": ["nope"] * 3})
