@@ -2003,3 +2003,109 @@ def test_cli_names_skipped_checks_in_a_loud_incomplete_line(tmp_path, capsys) ->
         line.split(": ", 1)[1] for line in out.splitlines() if line.startswith("report: ")
     )
     assert "check(s) skipped" in Path(report_path).read_text()
+
+
+# ------------------------------------------------------------------ altium
+ALTIUM_NETLIST = {
+    "format": "copperpilot-altium-netlist-v1",
+    "sheets": ["Main.SchDoc"],
+    "components": [
+        {
+            "designator": "U1",
+            "library_reference": "LDO",
+            "sheet": "Main.SchDoc",
+            "footprint": "SOT-23",
+        },
+        {
+            "designator": "R1",
+            "library_reference": "RES",
+            "sheet": "Main.SchDoc",
+            "footprint": "0603",
+        },
+    ],
+    "nets": {"VCC": ["U1.1", "R1.1"], "GND": ["U1.2"]},
+    "name_conflicts": {"VCC": ["VCC", "3V3"]},
+}
+ALTIUM_BOM = {
+    "rows": [
+        {"value": "AP2112K", "designators": ["U1"], "parameters": {"LCSC": "C51118"}},
+        {"value": "10k", "designators": ["R1"], "parameters": {}},
+    ],
+    "unannotated": [],
+    "not_in_bom": [],
+}
+
+
+def make_altium_project(root: Path) -> Path:
+    board = root / "board"
+    board.mkdir(parents=True, exist_ok=True)
+    for name in ("Board.PrjPcb", "Main.SchDoc", "Board.PcbDoc"):
+        (board / name).write_bytes(b"\xd0\xcf\x11\xe0")
+    return root
+
+
+def altium_turn(*, netlist: bool = True) -> FakeTurn:
+    def intake(turn: ReviewTurn, _call: int) -> str:
+        scratch = turn.snapshot / SCRATCH_DIR / "altium-intake"
+        scratch.mkdir(parents=True, exist_ok=True)
+        if netlist:
+            (scratch / "netlist.json").write_text(json.dumps(ALTIUM_NETLIST), encoding="utf-8")
+        (scratch / "bom.json").write_text(json.dumps(ALTIUM_BOM), encoding="utf-8")
+        return "Both exports succeeded."
+
+    return FakeTurn({"intake.project": intake})
+
+
+def test_altium_only_folder_gets_the_altium_graph(tmp_path) -> None:
+    make_altium_project(tmp_path)
+    checks = {check.id: check for check in load_config(tmp_path).checks}
+    assert checks["intake.project"].builtin == "altium_project"
+    assert "sch.erc" not in checks and "pcb.drc" not in checks
+    assert all(
+        check.builtin not in {"erc", "drc", "parity", "outputs"} for check in checks.values()
+    )
+    assert "sch.erc" not in checks["sch.circuits"].requires
+
+
+def test_mixed_kicad_and_altium_folder_keeps_the_kicad_graph(tmp_path) -> None:
+    make_project(tmp_path)
+    make_altium_project(tmp_path / "legacy")
+    checks = {check.id: check for check in load_config(tmp_path).checks}
+    assert checks["intake.project"].builtin == "project"
+    assert "sch.erc" in checks
+
+
+@pytest.mark.asyncio
+async def test_altium_intake_indexes_the_native_exports_without_kicad(tmp_path) -> None:
+    make_altium_project(tmp_path)
+    turn = altium_turn()
+    runner = Runner(
+        tmp_path,
+        load_config(tmp_path),
+        RunOptions(),
+        turn=turn,
+        kicad_finder=lambda: pytest.fail("kicad-cli must not be looked up for Altium"),
+        credential_loader=lambda: CREDENTIAL,
+        snapshot_root=tmp_path.parent / "snapshots",
+    )
+    outcome = await runner.run()
+    results = by_id(outcome.results)
+    assert results["intake.tools"].status is Status.PASS
+    assert results["intake.project"].status is Status.WARN  # P2 name conflict
+    assert any("more than one name" in f.title for f in results["intake.project"].findings)
+    assert runner.design is not None and runner.design.index is not None
+    parts = {part.ref: part for part in runner.design.index.parts}
+    assert parts["U1"].value == "AP2112K" and parts["U1"].fields["LCSC"] == "C51118"
+    assert runner.design.index.nets["VCC"].nodes == [("U1", "1"), ("R1", "1")]
+    assert "altium-intake/netlist.json" in turn.turns[0].prompt
+    assert all("kicad-cli" not in t.prompt.split("validates")[0] for t in turn.turns[1:])
+
+
+@pytest.mark.asyncio
+async def test_altium_intake_without_a_netlist_is_an_error(tmp_path) -> None:
+    make_altium_project(tmp_path)
+    runner = runner_for(tmp_path, options=RunOptions(until="S0"), turn=altium_turn(netlist=False))
+    outcome = await runner.run()
+    result = by_id(outcome.results)["intake.project"]
+    assert result.status is Status.ERROR
+    assert "Both exports succeeded." in (result.error or "")
