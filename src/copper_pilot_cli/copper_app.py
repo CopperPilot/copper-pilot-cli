@@ -324,6 +324,10 @@ class CopperPilotApp(App[None]):
         self._pending_media: list[Any] = []
         self._skills: dict[str, LocalSkill] = {}
         self._selected_skill: str | None = None
+        # "idle" (no local skills), "pending" (sync in flight), "ready", or "failed".
+        self._skill_manifest_state: str = "idle"
+        self._skill_manifest_error: str | None = None
+        self._skill_resolve_worker: Any = None
         self._turn_error_rendered = False
         # Live "next try in N s" countdown while the provider is out of capacity.
         self._countdown: Any = None
@@ -585,18 +589,66 @@ class CopperPilotApp(App[None]):
         self.query_one(ChatInput).update_slash_commands(entries)
         for message in diagnostics[:3]:
             self.notify(message, severity="warning", markup=False)
+        self._skill_manifest_error = None
         if skills:
-            self.run_worker(self._resolve_skills(skills), exclusive=True, group="skills")
+            self._skill_manifest_state = "pending"
+            self._skill_resolve_worker = self.run_worker(
+                self._resolve_skills(skills), exclusive=True, group="skills"
+            )
+        else:
+            self._skill_manifest_state = "idle"
+            self._skill_resolve_worker = None
 
     async def _resolve_skills(self, skills: list[LocalSkill]) -> None:
         credential = self.runtime.agent.credential
         if credential is None:
+            self._skill_manifest_state = "failed"
+            self._skill_manifest_error = "Not authenticated."
+            self._notify_skill_sync_failed()
             return
         try:
             response = await resolve_skill_manifest(credential, skills)
-        except Exception:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported to the user, not swallowed
+            self._skill_manifest_state = "failed"
+            self._skill_manifest_error = str(exc) or type(exc).__name__
+            self._notify_skill_sync_failed()
             return
         self.runtime.agent.skill_manifest_id = response.get("effective_manifest_id")
+        self._skill_manifest_state = "ready"
+
+    def _notify_skill_sync_failed(self) -> None:
+        self.notify(
+            "Local skills could not be synced with CopperPilot "
+            f"({self._skill_manifest_error}). Skills can't be used until this "
+            "succeeds. Type /skills retry to try again.",
+            severity="error",
+            markup=False,
+        )
+
+    async def _ensure_skill_manifest_ready(self) -> bool:
+        """Gate a skill invocation on manifest sync, without blocking plain chat."""
+        worker = self._skill_resolve_worker
+        if worker is not None and self._skill_manifest_state == "pending":
+            with contextlib.suppress(Exception):
+                await worker.wait()
+        if self._skill_manifest_state == "ready":
+            return True
+        if self._skill_manifest_state == "failed":
+            self.notify(
+                "This skill is unavailable: the manifest failed to sync "
+                f"({self._skill_manifest_error}). Type /skills retry to try again.",
+                severity="error",
+                markup=False,
+            )
+            return False
+        self.notify(
+            "Local skills are still syncing. Try again in a moment.",
+            severity="warning",
+            markup=False,
+        )
+        return False
 
     async def _mount(self, widget: Any) -> None:
         transcript = self.query_one("#transcript", ChatScroll)
@@ -951,6 +1003,8 @@ class CopperPilotApp(App[None]):
         if value == "/btw" or value.startswith("/btw "):
             await self._command(value)
         elif skill is not None:
+            if not await self._ensure_skill_manifest_ready():
+                return
             self._selected_skill = skill.id
             self.runtime.agent.workflow = skill.id
             await self._submit(remainder.strip() or f"Apply the {skill.label} skill.")
@@ -1610,6 +1664,25 @@ class CopperPilotApp(App[None]):
                     else f"CopperPilot CLI {update.current} is current."
                 )
                 await self._mount(AssistantMessage(message))
+        elif command == "/skills":
+            if argument.strip().lower() == "retry":
+                self._load_skills()
+                self.notify("Retrying local skill sync…", markup=False)
+            elif self._skill_manifest_state == "failed":
+                await self._mount(
+                    ErrorMessage(
+                        f"Local skills sync failed: {self._skill_manifest_error}. "
+                        "Type /skills retry to try again."
+                    )
+                )
+            elif self._skill_manifest_state == "pending":
+                await self._mount(AssistantMessage("Local skills are syncing…"))
+            elif self._skills:
+                await self._mount(
+                    AssistantMessage(f"{len(self._skills)} local skill(s) synced and ready.")
+                )
+            else:
+                await self._mount(AssistantMessage("No local skills found in .copperpilot/skills."))
         elif command == "/theme":
             await self._choose_theme(argument.strip().lower())
         elif command == "/version":

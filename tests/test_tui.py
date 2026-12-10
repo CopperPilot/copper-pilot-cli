@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -2066,3 +2066,184 @@ async def test_compact_with_active_subagents_needs_a_second_compact(tmp_path) ->
         await app._handle_submission("/compact")
         assert len(runtime.agent.requests) == 1
         assert "Context compacted" in list(app.query(AssistantMessage))[-1].content
+
+
+def _write_local_skill(tmp_path, skill_id: str = "review-board") -> None:
+    folder = tmp_path / ".copperpilot" / "skills" / skill_id
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text(
+        """---
+required_inputs: A KiCad project
+artifact_outputs: Review notes
+---
+# Skill: Review Board
+
+## Objective
+Review the board for electrical risks.
+"""
+    )
+
+
+def _skill_app(tmp_path, skill_id: str = "review-board") -> CopperPilotApp:
+    _write_local_skill(tmp_path, skill_id)
+    app = CopperPilotApp(FakeRuntime(), LocalToolBroker(tmp_path), tmp_path, "thread")
+    app.runtime.agent.credential = object()
+    return app
+
+
+@pytest.mark.asyncio
+async def test_skill_manifest_syncs_successfully_in_background(tmp_path) -> None:
+    app = _skill_app(tmp_path)
+    with patch.object(
+        copper_app_module,
+        "resolve_skill_manifest",
+        AsyncMock(return_value={"effective_manifest_id": "manifest-1"}),
+    ):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await _wait_until(pilot, lambda: app._skill_manifest_state == "ready")
+    assert app.runtime.agent.skill_manifest_id == "manifest-1"
+    assert app._skill_manifest_error is None
+
+
+@pytest.mark.asyncio
+async def test_skill_invocation_waits_for_delayed_manifest_resolution(tmp_path) -> None:
+    """Reproduces the race deterministically: no sleeps, gated on an Event."""
+    app = _skill_app(tmp_path)
+    released = asyncio.Event()
+    submitted: list[str] = []
+
+    async def capture(value):
+        submitted.append(value)
+
+    app._submit = capture
+
+    async def delayed_resolve(_credential, _skills, **_kwargs):
+        await released.wait()
+        return {"effective_manifest_id": "late-manifest"}
+
+    with patch.object(copper_app_module, "resolve_skill_manifest", delayed_resolve):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            assert app._skill_manifest_state == "pending"
+            task = asyncio.create_task(app._handle_submission("/review-board"))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            # The manifest has not resolved yet, so the skill must not have fired.
+            assert submitted == []
+            assert app.runtime.agent.workflow is None
+            released.set()
+            await asyncio.wait_for(task, timeout=2)
+    assert submitted
+    assert app.runtime.agent.skill_manifest_id == "late-manifest"
+    assert app.runtime.agent.workflow == "review-board"
+
+
+@pytest.mark.asyncio
+async def test_skill_manifest_sync_failure_is_reported(tmp_path) -> None:
+    app = _skill_app(tmp_path)
+    notifications: list[tuple[str, str | None]] = []
+    app.notify = lambda message, **kwargs: notifications.append((message, kwargs.get("severity")))
+    with patch.object(
+        copper_app_module,
+        "resolve_skill_manifest",
+        AsyncMock(side_effect=RuntimeError("manifest endpoint boom")),
+    ):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await _wait_until(pilot, lambda: app._skill_manifest_state == "failed")
+    assert "manifest endpoint boom" in (app._skill_manifest_error or "")
+    assert app.runtime.agent.skill_manifest_id is None
+    assert any(severity == "error" for _message, severity in notifications)
+
+
+@pytest.mark.asyncio
+async def test_skill_request_is_refused_after_failed_sync(tmp_path) -> None:
+    app = _skill_app(tmp_path)
+    submitted: list[str] = []
+
+    async def capture(value):
+        submitted.append(value)
+
+    app._submit = capture
+    with patch.object(
+        copper_app_module,
+        "resolve_skill_manifest",
+        AsyncMock(side_effect=RuntimeError("boom")),
+    ):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await _wait_until(pilot, lambda: app._skill_manifest_state == "failed")
+            await app._handle_submission("/review-board")
+    # No skill-manifest id was ever registered, so the request must not be sent.
+    assert submitted == []
+    assert app.runtime.agent.workflow is None
+    assert app.runtime.agent.skill_manifest_id is None
+
+
+@pytest.mark.asyncio
+async def test_retry_after_failed_skill_sync_recovers(tmp_path) -> None:
+    app = _skill_app(tmp_path)
+    attempts = {"count": 0}
+
+    async def flaky_resolve(_credential, _skills, **_kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("boom")
+        return {"effective_manifest_id": "manifest-2"}
+
+    with patch.object(copper_app_module, "resolve_skill_manifest", flaky_resolve):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await _wait_until(pilot, lambda: app._skill_manifest_state == "failed")
+            await app._command("/skills retry")
+            await _wait_until(pilot, lambda: app._skill_manifest_state == "ready")
+    assert attempts["count"] == 2
+    assert app.runtime.agent.skill_manifest_id == "manifest-2"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_chat_works_while_skill_manifest_service_is_unavailable(
+    tmp_path,
+) -> None:
+    app = _skill_app(tmp_path)
+    submitted: list[str] = []
+
+    async def capture(value):
+        submitted.append(value)
+
+    app._submit = capture
+    with patch.object(
+        copper_app_module,
+        "resolve_skill_manifest",
+        AsyncMock(side_effect=RuntimeError("manifest service down")),
+    ):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            # Ordinary chat must not be blocked by a pending or failed skill sync.
+            await app._handle_submission("hello there")
+    assert submitted == ["hello there"]
+
+
+@pytest.mark.asyncio
+async def test_skill_sync_cancellation_is_not_reported_as_a_failure(tmp_path) -> None:
+    app = _skill_app(tmp_path)
+    started = asyncio.Event()
+    hang = asyncio.Event()
+
+    async def hangs_forever(_credential, _skills, **_kwargs):
+        started.set()
+        await hang.wait()  # never resolves on its own
+
+    with patch.object(copper_app_module, "resolve_skill_manifest", hangs_forever):
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.pause()
+            await asyncio.wait_for(started.wait(), timeout=2)
+            assert app._skill_manifest_state == "pending"
+            task = app._skill_resolve_worker
+            task.cancel()
+            with pytest.raises((asyncio.CancelledError, Exception)):
+                await task.wait()
+    # Cancellation must stay distinct from an ordinary sync failure.
+    assert app._skill_manifest_state != "failed"
+    assert app._skill_manifest_error is None
