@@ -84,6 +84,7 @@ from copper_pilot_cli.sessions import (
     get_db_path,
     list_threads,
 )
+from copper_pilot_cli.system_trust import use_system_trust_store
 
 console = Console()
 
@@ -914,6 +915,7 @@ def normalize_argv(argv: list[str]) -> list[str]:
 def cli_main() -> None:
     """Run the CopperPilot command."""
     configure_diagnostics()
+    use_system_trust_store()  # before any HTTPS/WSS connection (corporate TLS inspection)
     argv = normalize_argv(sys.argv[1:])
     if argv and argv[0] == "validate":
         from copper_pilot_cli.validate.cli import parse_args, run_command
