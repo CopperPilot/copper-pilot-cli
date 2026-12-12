@@ -247,6 +247,28 @@ class QuestionScreen(ModalScreen[str | None]):
         self.dismiss(event.value)
 
 
+async def _await_worker_shielded(worker: Any) -> None:
+    """Wait for ``worker`` without letting our own cancellation reach it.
+
+    ``Worker.wait()`` awaits the worker's task directly, so if the *caller*
+    (not the worker) is cancelled while suspended there, Textual mistakes it
+    for the worker itself being cancelled and mutates ``worker.state``
+    accordingly, even though the worker is still running. ``asyncio.shield``
+    keeps that await on its own task so our cancellation only ends our wait.
+    """
+
+    def _consume(fut: asyncio.Future[None]) -> None:
+        # ``.exception()`` on a cancelled Future raises CancelledError itself;
+        # calling it unguarded here would escape as an unhandled exception in
+        # the done-callback (the loop's exception handler, not this coroutine).
+        if not fut.cancelled():
+            fut.exception()
+
+    waiting = asyncio.ensure_future(worker.wait())
+    waiting.add_done_callback(_consume)
+    await asyncio.shield(waiting)
+
+
 class CopperPilotApp(App[None]):
     """Textual client retaining dcode's core chat widgets."""
 
@@ -323,7 +345,17 @@ class CopperPilotApp(App[None]):
         self._work_run: WorkRunGroup | None = None
         self._pending_media: list[Any] = []
         self._skills: dict[str, LocalSkill] = {}
+        self._builtin_command_names: set[str] = set()
         self._selected_skill: str | None = None
+        # "idle" (no local skills, or a cancelled sync with no replacement),
+        # "pending" (sync in flight), "ready", or "failed".
+        self._skill_manifest_state: str = "idle"
+        self._skill_manifest_error: str | None = None
+        self._skill_resolve_worker: Any = None
+        # Bumped on every _load_skills() call so a stale sync's result (from an
+        # old workspace, credential, or a completion that races a cancellation)
+        # can tell it no longer owns the state and discard itself.
+        self._skill_manifest_generation = 0
         self._turn_error_rendered = False
         # Live "next try in N s" countdown while the provider is out of capacity.
         self._countdown: Any = None
@@ -577,6 +609,9 @@ class CopperPilotApp(App[None]):
         self._skills = {skill.id: skill for skill in skills}
         catalog = slash_catalog(include_model=model_selector_enabled())
         command_names = {name.removeprefix("/") for name, _description in catalog}
+        # Built-in commands always win: a skill named e.g. "skills" would
+        # otherwise shadow /skills and make /skills retry unreachable.
+        self._builtin_command_names = command_names
         entries = [
             CompletionEntry(name=name, description=description, display_name=name)
             for name, description in catalog
@@ -585,18 +620,113 @@ class CopperPilotApp(App[None]):
         self.query_one(ChatInput).update_slash_commands(entries)
         for message in diagnostics[:3]:
             self.notify(message, severity="warning", markup=False)
+        self._skill_manifest_error = None
+        self._skill_manifest_generation += 1
+        generation = self._skill_manifest_generation
+        # A new sync must never run under a workspace's or credential's old
+        # manifest id, and a failed or superseded sync must not leave one
+        # dangling either.
+        self.runtime.agent.skill_manifest_id = None
         if skills:
-            self.run_worker(self._resolve_skills(skills), exclusive=True, group="skills")
+            self._skill_manifest_state = "pending"
+            self._skill_resolve_worker = self.run_worker(
+                self._resolve_skills(skills, generation), exclusive=True, group="skills"
+            )
+        else:
+            # No new worker starts in this group, so nothing auto-cancels a
+            # still-running previous sync (e.g. a workspace with no skills,
+            # or a logout); cancel it ourselves instead of leaving it to
+            # finish against a stale generation.
+            if self._skill_resolve_worker is not None:
+                self._skill_resolve_worker.cancel()
+            self._skill_manifest_state = "idle"
+            self._skill_resolve_worker = None
 
-    async def _resolve_skills(self, skills: list[LocalSkill]) -> None:
+    async def _resolve_skills(self, skills: list[LocalSkill], generation: int) -> None:
         credential = self.runtime.agent.credential
         if credential is None:
+            if generation == self._skill_manifest_generation:
+                self._skill_manifest_state = "failed"
+                self._skill_manifest_error = "Not authenticated."
+                self._notify_skill_sync_failed()
             return
         try:
             response = await resolve_skill_manifest(credential, skills)
-        except Exception:
+        except asyncio.CancelledError:
+            # Leave state alone if a replacement sync (newer generation)
+            # already owns it; otherwise this cancellation has no successor,
+            # so recover to idle instead of leaving "pending" forever.
+            if generation == self._skill_manifest_generation:
+                self._skill_manifest_state = "idle"
+                self._skill_manifest_error = None
+            raise
+        except Exception as exc:  # noqa: BLE001 - reported to the user, not swallowed
+            if generation == self._skill_manifest_generation:
+                self._skill_manifest_state = "failed"
+                self._skill_manifest_error = str(exc) or type(exc).__name__
+                self._notify_skill_sync_failed()
             return
-        self.runtime.agent.skill_manifest_id = response.get("effective_manifest_id")
+        if generation != self._skill_manifest_generation:
+            # Superseded by a newer sync (workspace switch, retry, re-login)
+            # while this request was in flight; its result is stale.
+            return
+        manifest_id = response.get("effective_manifest_id")
+        if not manifest_id:
+            self._skill_manifest_state = "failed"
+            self._skill_manifest_error = "missing manifest id in response"
+            self._notify_skill_sync_failed()
+            return
+        self.runtime.agent.skill_manifest_id = manifest_id
+        self._skill_manifest_state = "ready"
+
+    def _notify_skill_sync_failed(self) -> None:
+        self.notify(
+            "Local skills could not be synced with CopperPilot "
+            f"({self._skill_manifest_error}). Skills can't be used until this "
+            "succeeds. Type /skills retry to try again.",
+            severity="error",
+            markup=False,
+        )
+
+    async def _ensure_skill_manifest_ready(self, *, notify_waiting: bool = False) -> bool:
+        """Gate a skill invocation on manifest sync, without blocking plain chat."""
+        if (
+            notify_waiting
+            and self._skill_resolve_worker is not None
+            and self._skill_manifest_state == "pending"
+        ):
+            self.notify(
+                "Syncing local skills before running this one. Submitting another "
+                "message will cancel this request.",
+                severity="information",
+                markup=False,
+            )
+        while True:
+            worker = self._skill_resolve_worker
+            if worker is None or self._skill_manifest_state != "pending":
+                break
+            with contextlib.suppress(Exception):
+                await _await_worker_shielded(worker)
+            if self._skill_resolve_worker is worker:
+                break
+            # A replacement sync started while we waited; follow it instead
+            # of reporting the stale worker's outcome.
+        if self._skill_manifest_state == "ready":
+            return True
+        if self._skill_manifest_state == "failed":
+            self.notify(
+                "This skill is unavailable: the manifest failed to sync "
+                f"({self._skill_manifest_error}). Type /skills retry to try again.",
+                severity="error",
+                markup=False,
+            )
+            return False
+        self.notify(
+            "Local skills are still syncing. Try again in a moment.",
+            severity="warning",
+            markup=False,
+        )
+        return False
 
     async def _mount(self, widget: Any) -> None:
         transcript = self.query_one("#transcript", ChatScroll)
@@ -947,10 +1077,26 @@ class CopperPilotApp(App[None]):
         if composer:
             composer.first().hide_tip()
         token, _, remainder = value.partition(" ")
-        skill = self._skills.get(token.removeprefix("/").lower())
+        bare = token.removeprefix("/").lower()
+        # Built-in commands always take precedence over a same-named local
+        # skill, so e.g. a skill called "skills" can never hide /skills.
+        is_builtin = value.startswith("/") and bare in self._builtin_command_names
+        skill = None if is_builtin else self._skills.get(bare)
         if value == "/btw" or value.startswith("/btw "):
             await self._command(value)
         elif skill is not None:
+            if self.agent_selection.provider is Provider.COPPERPILOT:
+                try:
+                    ready = await self._ensure_skill_manifest_ready(notify_waiting=True)
+                except asyncio.CancelledError:
+                    self.notify(
+                        f"/{skill.id} was cancelled because another message was submitted.",
+                        severity="warning",
+                        markup=False,
+                    )
+                    raise
+                if not ready:
+                    return
             self._selected_skill = skill.id
             self.runtime.agent.workflow = skill.id
             await self._submit(remainder.strip() or f"Apply the {skill.label} skill.")
@@ -1559,6 +1705,10 @@ class CopperPilotApp(App[None]):
             if action == "logout":
                 clear_credential()
                 self.runtime.agent.credential = None
+                # The manifest and any in-flight sync belonged to the old
+                # session; drop both instead of leaving a stale result (or a
+                # misleading "sync failed") behind for the next request.
+                self._load_skills()
                 await self._mount(AssistantMessage("Logged out. Use `/auth login` to reconnect."))
             elif action == "login":
                 try:
@@ -1572,6 +1722,9 @@ class CopperPilotApp(App[None]):
                         credential.api_key,
                         credential.fingerprint,
                     )
+                    # Re-sync now that there is a credential, clearing any
+                    # previous "Not authenticated." failure automatically.
+                    self._load_skills()
                     await self._mount(AssistantMessage("Authenticated with CopperPilot."))
             else:
                 state = "authenticated" if self.runtime.agent.credential else "not authenticated"
@@ -1610,6 +1763,25 @@ class CopperPilotApp(App[None]):
                     else f"CopperPilot CLI {update.current} is current."
                 )
                 await self._mount(AssistantMessage(message))
+        elif command == "/skills":
+            if argument.strip().lower() == "retry":
+                self._load_skills()
+                self.notify("Retrying local skill sync…", markup=False)
+            elif self._skill_manifest_state == "failed":
+                await self._mount(
+                    ErrorMessage(
+                        f"Local skills sync failed: {self._skill_manifest_error}. "
+                        "Type /skills retry to try again."
+                    )
+                )
+            elif self._skill_manifest_state == "pending":
+                await self._mount(AssistantMessage("Local skills are syncing…"))
+            elif self._skills:
+                await self._mount(
+                    AssistantMessage(f"{len(self._skills)} local skill(s) synced and ready.")
+                )
+            else:
+                await self._mount(AssistantMessage("No local skills found in .copperpilot/skills."))
         elif command == "/theme":
             await self._choose_theme(argument.strip().lower())
         elif command == "/version":

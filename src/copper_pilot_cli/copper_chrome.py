@@ -43,6 +43,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/provider", "Run the chat on CopperPilot, Claude Agent or Codex"),
     ("/quit", "Quit CopperPilot"),
     ("/resume", "Resume the unfinished turn, or pick a thread"),
+    ("/skills", "Show local skill sync status, or retry"),
     ("/theme", "Switch theme: black, warm, light, high-contrast"),
     ("/threads", "List threads"),
     ("/tokens", "Show token usage"),
