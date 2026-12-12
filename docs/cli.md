@@ -132,6 +132,32 @@ With the prompt focused, the first `Esc` closes an open panel. Only an `Esc`
 with no panel open stops the running turn. `/btw` is available in the
 interactive app only; headless, MCP, and ACP runs do not offer it.
 
+### Local skills (`/skills`)
+
+A `.copperpilot/skills/<id>/SKILL.md` folder becomes a slash command
+(`/<id>`) that applies that skill to the rest of your message. On the
+**CopperPilot** provider, running one first registers your local skills with
+the hosted skill-manifest service; `/<id>` waits for that sync and refuses if
+it fails, so the request never reaches the server with a missing or stale
+manifest id. **Claude Agent** and **Codex** run skills through your own
+agent and never need this hosted manifest, so a failed or offline sync never
+blocks them.
+
+| Command | Meaning |
+|---------|---------|
+| `/skills` | Show how many local skills are synced, or why they are not (syncing, not authenticated, or a sync error). |
+| `/skills retry` | Re-scan `.copperpilot/skills` and retry the hosted sync after a failure. |
+
+- If you are not logged in, sync fails with "Not authenticated."; logging in
+  with `/auth login` automatically re-syncs, so you do not need to run
+  `/skills retry` yourself. `/auth logout` invalidates the manifest and
+  reports the same "Not authenticated." state until you log back in.
+- A skill whose id collides with a built-in command (`skills`, `clear`, …)
+  never shadows that command; built-in commands always win.
+- If a skill invocation has to wait on a sync already in progress, the TUI
+  says so; submitting another message in the meantime cancels the wait (and
+  says so too), the same as it would cancel any other in-flight submission.
+
 ## Bring your own agent
 
 ```console

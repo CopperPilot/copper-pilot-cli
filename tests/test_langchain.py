@@ -62,6 +62,19 @@ def test_agent_is_a_runnable_and_invokes(tmp_path) -> None:
     assert result["messages"][-1].content == "Looks good."
 
 
+@pytest.mark.asyncio
+async def test_logged_out_agent_refuses_to_stream_against_stale_client(tmp_path) -> None:
+    """``/auth logout`` clears ``credential`` but leaves ``_client`` in place for other
+    hosted calls; a chat turn must not silently stream using that stale client."""
+    runnable = agent(tmp_path)
+    runnable.credential = None
+    with pytest.raises(RuntimeError, match="login is required"):
+        async for _event in runnable.astream_events_raw(
+            {"messages": [HumanMessage(content="Review")]}
+        ):
+            pass
+
+
 def test_stream_yields_langchain_chunks(tmp_path) -> None:
     chunks = list(agent(tmp_path).stream({"messages": [HumanMessage(content="Review")]}))
     assert all(isinstance(chunk, AIMessageChunk) for chunk in chunks)

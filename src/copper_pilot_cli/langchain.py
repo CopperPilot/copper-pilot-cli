@@ -178,6 +178,12 @@ class CopperPilotAgent(Runnable[AgentInput, Any]):
         attempt.
         """
         del config
+        if self.credential is None:
+            # ``/auth logout`` clears the credential but keeps ``_client``
+            # (other hosted calls still need it); without this check a plain
+            # chat turn would silently stream against the logged-out session's
+            # stale client instead of failing like every other hosted call.
+            raise RuntimeError("CopperPilot login is required. Run `copper-pilot auth login`.")
         options = input if isinstance(input, Mapping) else {}
         resume = options.get("resume")
         session_state = options.get("session_state")
