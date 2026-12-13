@@ -272,6 +272,19 @@ rule or net class below the fab limit → P1; a board rule left at 0 → P2.
 ERC/DRC violations are grouped by type: one finding per type with a count and
 up to 50 refs.
 
+### Altium projects
+
+When every design file in the folder is Altium (`.PrjPcb`, `.SchDoc`,
+`.PcbDoc`), validate runs an Altium graph instead; a folder with KiCad files
+keeps the graph above. `intake.project` sends one hosted turn that runs the
+server's `export_altium_netlist` and `export_altium_bom` into
+`.validate-scratch/altium-intake/`, and the index is built from those JSON
+files (no `kicad-cli`). The checks that read KiCad files (`sch.erc`,
+`pcb.drc`, `pcb.parity`, `pcb.rules`, `pcb.connector_edge`, `pcb.models_3d`,
+`release.outputs`, `release.repo`) are left out: run ERC and DRC in Altium
+(the agent's `run_altium_erc` / `run_altium_drc` on Windows). The agent
+reviewers run as usual and read the design with the Altium tools.
+
 ## MCP and Python
 
 The MCP server exposes `validate(workspace?, profile?, gate?, until?, only?,

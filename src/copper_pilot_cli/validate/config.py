@@ -243,6 +243,49 @@ def packaged_default_raw() -> dict[str, Any]:
     return loaded
 
 
+# Builtins that read KiCad files or run kicad-cli: an Altium project's graph leaves
+# them out (its ERC/DRC run in Altium itself: run_altium_erc / run_altium_drc).
+KICAD_FILE_BUILTINS = frozenset(
+    {"erc", "drc", "parity", "rules", "connector_edge", "outputs", "models_3d", "repo"}
+)
+
+
+def altium_raw(raw: dict[str, Any]) -> dict[str, Any]:
+    """The graph for an Altium-only workspace: the default one without the KiCad-file
+    builtins, with intake read by the server's native Altium netlist and BOM export."""
+    result = copy.deepcopy(raw)
+    dropped = {
+        check["id"]
+        for check in result.get("checks") or []
+        if check.get("builtin") in KICAD_FILE_BUILTINS
+    }
+    checks = []
+    for check in result.get("checks") or []:
+        if check["id"] in dropped:
+            continue
+        for key in ("requires", "after"):
+            if key in check:
+                check[key] = [other for other in check[key] if other not in dropped]
+        if check.get("builtin") == "tools":
+            check["title"] = "The design is an Altium project"
+        elif check.get("builtin") == "project":
+            check["builtin"] = "altium_project"
+            check["title"] = "Schematic and netlist can be read (CopperPilot's Altium reader)"
+        if check.get("prompt"):
+            check["prompt"] = check["prompt"].replace(
+                "with kicad-cli", "with export_altium_bom or export_altium_netlist"
+            )
+        checks.append(check)
+    result["checks"] = checks
+    reviewer = result.setdefault("reviewer", {})
+    reviewer["preamble"] = str(reviewer.get("preamble") or "").replace(
+        "validates a KiCad design",
+        "validates an Altium Designer design (.PrjPcb, .SchDoc, .PcbDoc; read them with "
+        "CopperPilot's Altium tools, never kicad-cli)",
+    )
+    return result
+
+
 def _merge_by_id(base: list[Any], overrides: list[Any], label: str) -> list[Any]:
     result = [copy.deepcopy(item) for item in base]
     positions = {
@@ -297,7 +340,12 @@ def _apply_layer(current: dict[str, Any], layer: dict[str, Any], source: Path) -
 
 def load_raw_graph(workspace: Path, config_path: Path | None = None) -> dict[str, Any]:
     """Layer packaged default, `.copperpilot/validate.yaml`, then `--config`."""
+    from copper_pilot_cli.copper_workspace import discover_workspace
+    from copper_pilot_cli.validate.design import is_altium_only
+
     raw = packaged_default_raw()
+    if is_altium_only(discover_workspace(workspace)):
+        raw = altium_raw(raw)
     project = workspace / PROJECT_CONFIG
     if project.is_file():
         raw = _apply_layer(raw, _load_yaml(project), project)

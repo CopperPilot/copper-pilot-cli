@@ -30,6 +30,25 @@ _SNAPSHOT_EXCLUDED_DIRS = IGNORED_NAMES | {
 _SNAPSHOT_EXCLUDED_SUFFIXES = {".lck", ".kicad_prl", ".pyc"}
 _SNAPSHOT_EXCLUDED_NAMES = {"fp-info-cache", ".DS_Store"}
 _LIB_SUFFIXES = {".kicad_sym", ".kicad_mod"}
+# Altium designs are read by the CopperPilot server's native readers
+ALTIUM_SUFFIXES = {
+    "sch": ".schdoc",
+    "pcb": ".pcbdoc",
+    "pro": ".prjpcb",
+}
+_ALTIUM_LIB_SUFFIXES = {".schlib", ".pcblib", ".intlib"}
+# BOM parameters asked of the Altium export (Part.fields, by any of these names)
+ALTIUM_BOM_PARAMETERS = (
+    "MPN",
+    "Manufacturer Part Number",
+    "Manufacturer",
+    "LCSC",
+    "LCSC Part",
+    "JLCPCB Part",
+    "Datasheet",
+    "ComponentLink1URL",
+    "HelpURL",
+)
 _LIB_TABLES = {"fp-lib-table", "sym-lib-table"}
 _LAYER_BLOCK_RE = re.compile(r"\(layers\s*\n((?:\s*\(\d+\s+\"[^\"]+\"[^\n]*\n)+)", re.MULTILINE)
 _LAYER_LINE_RE = re.compile(r"\(\d+\s+\"([^\"]+)\"\s+(\w+)")
@@ -101,13 +120,13 @@ def _matches_input(relative: str, kind: str) -> bool:
     if kind == "all":
         return True
     if kind == "sch":
-        return suffix == ".kicad_sch"
+        return suffix in {".kicad_sch", ALTIUM_SUFFIXES["sch"]}
     if kind == "pcb":
-        return suffix == ".kicad_pcb"
+        return suffix in {".kicad_pcb", ALTIUM_SUFFIXES["pcb"]}
     if kind == "pro":
-        return suffix == ".kicad_pro"
+        return suffix in {".kicad_pro", ALTIUM_SUFFIXES["pro"]}
     if kind == "libs":
-        return suffix in _LIB_SUFFIXES or path.name in _LIB_TABLES
+        return suffix in _LIB_SUFFIXES or suffix in _ALTIUM_LIB_SUFFIXES or path.name in _LIB_TABLES
     if kind == "intent":
         parts = path.parts
         return (
@@ -460,6 +479,60 @@ def build_index(
     return index
 
 
+def build_altium_index(netlist: dict[str, Any], bom: dict[str, Any] | None) -> DesignIndex:
+    """Index from the server's export_altium_netlist JSON (copperpilot-altium-netlist-v1)
+    and export_altium_bom JSON: values and parameters come from the BOM rows."""
+    rows: dict[str, dict[str, Any]] = {}
+    for row in (bom or {}).get("rows") or []:
+        for ref in row.get("designators") or []:
+            rows[str(ref).upper()] = row
+    left_out = {str(ref).upper() for ref in (bom or {}).get("not_in_bom") or []}
+    parts: list[Part] = []
+    for comp in netlist.get("components") or []:
+        ref = str(comp.get("designator") or "")
+        if not ref:
+            continue
+        row = rows.get(ref.upper(), {})
+        fields = {
+            str(key): str(value) for key, value in (row.get("parameters") or {}).items() if value
+        }
+        datasheet = next(
+            (
+                fields[name]
+                for name in ("Datasheet", "ComponentLink1URL", "HelpURL")
+                if name in fields
+            ),
+            "",
+        )
+        parts.append(
+            Part(
+                ref=ref,
+                value=str(row.get("value") or ""),
+                footprint=str(comp.get("footprint") or row.get("footprint") or ""),
+                lib=str(comp.get("library_reference") or ""),
+                datasheet=datasheet,
+                description=str(comp.get("description") or ""),
+                sheet=str(comp.get("sheet") or "/"),
+                exclude_from_bom=ref.upper() in left_out,
+                fields=fields,
+            )
+        )
+    nets: dict[str, Net] = {}
+    for name, nodes in (netlist.get("nets") or {}).items():
+        net = Net(name=str(name))
+        for node in nodes or []:
+            ref, _, pin = str(node).rpartition(".")
+            net.nodes.append((ref, pin))
+        nets[net.name] = net
+    sheets = [str(sheet) for sheet in netlist.get("sheets") or []] or ["/"]
+    return DesignIndex(
+        parts=parts,
+        nets=nets,
+        sheets=sheets,
+        netclasses={"Default": {"name": "Default"}},
+    )
+
+
 # ------------------------------------------------------------------ context
 
 
@@ -498,8 +571,20 @@ class DesignContext:
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
+    @property
+    def altium(self) -> bool:
+        return is_altium_only(self.context)
+
     def schematic_files(self) -> list[Path]:
         return [path for path in iter_design_files(self.workspace) if path.suffix == ".kicad_sch"]
+
+
+def is_altium_only(context: WorkspaceContext) -> bool:
+    """Every design file found is an Altium one (mixed folders stay KiCad)."""
+    paths = [context.schematic_path, context.pcb_path, *context.project_files]
+    names = [str(path).lower() for path in paths if path]
+    altium = tuple(ALTIUM_SUFFIXES.values())
+    return bool(names) and all(name.endswith(altium) for name in names)
 
 
 def load_intent(workspace: Path) -> dict[str, str]:

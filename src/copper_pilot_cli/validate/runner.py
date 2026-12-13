@@ -60,6 +60,7 @@ from copper_pilot_cli.validate.reviewer import (
     consensus,
     fan_out_items,
     ground_findings,
+    is_usage_limit,
     make_broker,
     review_slice,
 )
@@ -268,9 +269,12 @@ class Runner:
             workspace=self.workspace,
             context=workspace_context,
             run_dir=self.run_dir,
-            kicad=self.kicad_finder(),
         )
-        needs_agent = any(check.kind == "agent" for check in selected)
+        if not self.design.altium:  # Altium is read on the server, never by kicad-cli
+            self.design.kicad = self.kicad_finder()
+        needs_agent = any(
+            check.kind == "agent" or BUILTINS[check.builtin or ""].hosted for check in selected
+        )
         if needs_agent:
             self._prepare_hosted()
         try:
@@ -465,7 +469,7 @@ class Runner:
                 return cached
         started = time.monotonic()
         if check.kind == "builtin":
-            result = self._run_builtin(check)
+            result = await self._run_builtin(check)
         else:
             result = await self._run_agent(check)
         result.seconds = round(time.monotonic() - started, 3)
@@ -486,13 +490,19 @@ class Runner:
             f"{'  (cached)' if result.cached else ''}{'  ' + extra if extra else ''}"
         )
 
-    def _run_builtin(self, check: CheckSpec) -> CheckResult:
+    async def _run_builtin(self, check: CheckSpec) -> CheckResult:
         assert self.design is not None
         builtin = BUILTINS[check.builtin or ""]
         limits = self.config.fab_limits()
         limits["fab"] = self.config.limits.get("fab")
         try:
-            outcome = builtin.fn(self.design, check, limits)
+            if builtin.hosted:
+                assert self.snapshot is not None
+                outcome = await builtin.fn(
+                    self.design, check, limits, snapshot=self.snapshot, ask=self._asker(check)
+                )
+            else:
+                outcome = builtin.fn(self.design, check, limits)
         except Exception as exc:  # noqa: BLE001 - a crashing builtin is an ERROR result
             outcome = CheckOutcome(error=f"{type(exc).__name__}: {exc}")
         findings = self._number(check, outcome.findings)
@@ -506,6 +516,37 @@ class Runner:
             summary=outcome.summary,
             error=outcome.error,
         )
+
+    def _asker(self, check: CheckSpec) -> Callable[[str], Any]:
+        """One plain hosted turn on the snapshot for a hosted builtin (no findings reply)."""
+
+        async def ask(prompt: str) -> tuple[str, str | None]:
+            assert self.snapshot is not None and self.turn is not None
+            turn = ReviewTurn(
+                snapshot=self.snapshot,
+                prompt=prompt,
+                thread_id=f"validate-{self.run_id}-{check.id}",
+                effort=CopperEffort(self.options.effort or self.config.reviewer.effort),
+                broker=make_broker(self.snapshot),
+                check_id=check.id,
+            )
+            timeout_s = self.config.reviewer.timeout_s
+            async with self.semaphore:
+                try:
+                    async with asyncio.timeout(timeout_s if timeout_s > 0 else None):
+                        outcome = await self.turn(turn)
+                except TimeoutError:
+                    return "", f"timed out after {timeout_s} s (reviewer.timeout_s)"
+            artifacts = self.design.artifacts_dir(check.id) if self.design else self.run_dir
+            (artifacts / "prompt.md").write_text(prompt, encoding="utf-8")
+            (artifacts / "reply.md").write_text(outcome.text, encoding="utf-8")
+            if outcome.error is not None:
+                if is_usage_limit(outcome.error) and self.usage_limit is None:
+                    self.usage_limit = outcome.error
+                return outcome.text, str(outcome.error.get("message") or "hosted turn failed")
+            return outcome.text, None
+
+        return ask
 
     def _number(self, check: CheckSpec, findings: list[Finding]) -> list[Finding]:
         findings.sort(key=lambda item: (SEVERITY_RANK[item.severity], item.title.lower()))
