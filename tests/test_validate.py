@@ -983,6 +983,25 @@ async def test_erc_and_parity_rerun_when_project_settings_change(tmp_path) -> No
 
 
 @pytest.mark.asyncio
+async def test_drc_and_parity_rerun_when_custom_rules_change(tmp_path) -> None:
+    # A custom rule in .kicad_dru changes DRC results without touching the board.
+    make_project(tmp_path)
+    kicad = FakeKicad()
+    options = RunOptions(gate=GateMode.FULL)
+    await runner_for(tmp_path, options=options, kicad=kicad, turn=FakeTurn()).run()
+
+    (tmp_path / "board" / "board.kicad_dru").write_text(
+        '(version 1)\n(rule "hv" (constraint clearance (min 1mm)))\n', encoding="utf-8"
+    )
+    kicad.calls.clear()
+    second = await runner_for(tmp_path, options=options, kicad=kicad, turn=FakeTurn()).run()
+    cached = {r.check_id for r in second.results if r.cached}
+    assert "pcb.drc" not in cached and "pcb.parity" not in cached
+    assert "drc" in kicad.calls and "drc+parity" in kicad.calls
+    assert "parts.bom_fields" in cached
+
+
+@pytest.mark.asyncio
 async def test_error_results_are_never_cached(tmp_path) -> None:
     make_project(tmp_path)
     turn = FakeTurn({"sch.ratings": ["nope"] * 3})
