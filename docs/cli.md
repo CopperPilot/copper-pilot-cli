@@ -687,8 +687,17 @@ with a window or weekly reset time in local time (`It resets at 3:20 AM (in 2h 2
 | CLI home | `COPPER_PILOT_CLI_HOME` or `~/.copper-pilot` |
 | Idle bound between frames | `COPPER_PILOT_IDLE_TIMEOUT_SECONDS` (default 330; `0` waits forever) |
 | Structured turn resume | `COPPER_PILOT_TURN_RESUME` (default on; `0` uses the stitched-transcript fallback) |
+| TLS trust | OS trust store (default); `COPPER_PILOT_DISABLE_SYSTEM_CA=1` uses only the bundled `certifi` roots |
 | User state | `~/.copper-pilot/.state` |
 | Project artifacts | `.copperpilot/` in the workspace |
+
+HTTPS and WebSocket connections are verified against the operating system's
+trust store: the macOS Keychain, the Windows certificate store, or the system
+OpenSSL roots on Linux. On company networks that inspect HTTPS, the root
+certificate IT installed is then trusted the same way the browser trusts it, and
+the OS's distrust and revocation settings apply. If the trust store can't be
+used, the CLI falls back to the bundled `certifi` roots. Set
+`COPPER_PILOT_DISABLE_SYSTEM_CA=1` to always use `certifi`.
 
 ## LangChain
 

@@ -25,6 +25,18 @@ def no_update_notice_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def certifi_trust_unless_live(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cli_main() switches ssl to the OS trust store process-wide; keep that out of unit tests.
+
+    tests/test_system_trust.py turns it on explicitly; live tests keep the real behaviour.
+    """
+    if request.node.get_closest_marker("live") is None:
+        monkeypatch.setenv("COPPER_PILOT_DISABLE_SYSTEM_CA", "1")
+
+
+@pytest.fixture(autouse=True)
 def default_theme(
     request: pytest.FixtureRequest,
     tmp_path_factory: pytest.TempPathFactory,

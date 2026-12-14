@@ -4,6 +4,34 @@ Changelog
 
 (unreleased)
 ------------
+- Merge pull request #103 from CopperPilot/feat/corporate-tls-trust.
+  [Naveen]
+
+  Verify TLS with the OS trust store (corporate HTTPS inspection)
+
+  LGTM - Signed by Naveen
+- Docs: TLS trust store and COPPER_PILOT_DISABLE_SYSTEM_CA. [Naveen
+  Muthukrishnan]
+- Verify TLS with the OS trust store (corporate HTTPS inspection)
+  [Claude, Naveen Muthukrishnan]
+
+  httpx and our WebSocket contexts trusted only certifi, so behind HTTPS
+  inspection the company root IT installed in the OS was rejected with
+  "self signed certificate in certificate chain".
+
+  cli_main now injects truststore (as pip does) before any connection, so
+  verification goes through macOS/Windows/Linux, which also honours the OS's
+  distrust and revocation. Falls back to certifi if truststore is missing;
+  opt out with COPPER_PILOT_DISABLE_SYSTEM_CA=1. truststore was already in
+  the lock as a transitive dependency; it is now explicit.
+
+
+1.0.7 (2026-12-01)
+------------------
+- Merge pull request #94 from CopperPilot/release/1.0.7. [Aditya]
+
+  release: version 1.0.7
+- Release: version 1.0.7 🚀 [AdityaNG]
 - Merge pull request #93 from CopperPilot/feat/mcp_registry_1_dec_2026.
   [Aditya]
 

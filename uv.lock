@@ -457,6 +457,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "textual" },
+    { name = "truststore" },
     { name = "uuid-utils" },
     { name = "websockets" },
 ]
@@ -516,6 +517,7 @@ requires-dist = [
     { name = "rich", specifier = ">=15,<16" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14,<1" },
     { name = "textual", specifier = ">=8.2.8,<9" },
+    { name = "truststore", specifier = ">=0.10,<1" },
     { name = "ty", marker = "extra == 'dev'", specifier = ">=0.0.1" },
     { name = "uuid-utils", specifier = ">=0.12,<2" },
     { name = "websockets", specifier = ">=15,<18" },
