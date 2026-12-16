@@ -105,7 +105,8 @@ def _matches_input(relative: str, kind: str) -> bool:
     if kind == "pcb":
         return suffix == ".kicad_pcb"
     if kind == "pro":
-        return suffix == ".kicad_pro"
+        # Custom DRC rules (.kicad_dru) are project settings too: DRC and parity read them.
+        return suffix in {".kicad_pro", ".kicad_dru"}
     if kind == "libs":
         return suffix in _LIB_SUFFIXES or path.name in _LIB_TABLES
     if kind == "intent":

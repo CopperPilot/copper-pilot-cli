@@ -177,7 +177,7 @@ for that stage.
 - **Cache.** `.copperpilot/validate/cache/<key>.json`, where the key hashes the
   check spec, preamble, limits, profile, `--context` file hashes, the
   `--repeat`/`--effort` overrides, and the check's `inputs` (`sch` = all
-  sheets, `pcb`, `pro`, `libs` = `.kicad_sym` + `.kicad_mod` + lib tables,
+  sheets, `pcb`, `pro` = `.kicad_pro` + `.kicad_dru`, `libs` = `.kicad_sym` + `.kicad_mod` + lib tables,
   `intent` = `.copperpilot/README.md`, `PLANS.md`, `plans/*.md`, `all` = the
   whole tree). A PCB-only change re-runs only PCB-dependent checks. `intake.*`
   checks always run.
@@ -259,11 +259,11 @@ registered builtin; a `{items}` placeholder is present when `scope` is not
 | S0 Intake | `intake.tools` (kicad-cli 9/10), `intake.project` (netlist export; parts, nets, sheets, layers indexed), `intake.intent` (advisory: project index and plan present) | — |
 | S1 Architecture | — | `arch.review` (block diagram, power tree and budget, protection, clocks, boot path; intelligence effort) |
 | S2 Parts | `parts.bom_fields` (Value, Footprint, MPN, LCSC `C#####`, Datasheet; DNP and mechanical parts exempt), `pcb.models_3d` (ungated: every footprint `(model ...)` path resolves through `${KIPRJMOD}`, `${KICADn_3DMODEL_DIR}`, KiCad's configured path variables and the system 3D directory, P1 per missing file; parts with a body but no model, P2) | `parts.lcsc`, `parts.symbols`, `parts.footprints` (per part) |
-| S3 Schematic | `sch.erc` | `sch.conventions` (per sheet), `sch.circuits` (per sheet; requires `arch.review`, `parts.symbols`, `sch.erc`), `sch.ratings` |
-| S4 Netlist→layout | `pcb.parity` (schematic parity + unconnected items), `pcb.rules` (board rules and net classes ≥ fab limits) | — |
+| S3 Schematic | `sch.erc` (re-runs whenever `.kicad_pro` changes, since it holds the ERC severities, pin map and exclusions) | `sch.conventions` (per sheet), `sch.circuits` (per sheet; requires `arch.review`, `parts.symbols`, `sch.erc`), `sch.ratings` |
+| S4 Netlist→layout | `pcb.parity` (schematic parity + unconnected items; re-runs whenever `.kicad_pro` or `.kicad_dru` changes), `pcb.rules` (board rules and net classes ≥ fab limits) | — |
 | S5 Placement | `pcb.connector_edge` (ungated: USB, RJ45, HDMI, DisplayPort, DVI, barrel/audio jacks and D-Sub sit on the board edge with the mating face pointing out; the face is taken from the pad centroid to the Fab/courtyard body centre; P1 when facing inward or along the edge or not on an edge, P2 when set back more than 2.5 mm; headers, board-to-board, vertical and ambiguous parts are not judged) | `pcb.placement` (requires `pcb.parity`, `parts.footprints`) |
 | S6 Routing SI/PI | — | `pcb.power_routing`, `pcb.signal_integrity` (per net class) |
-| S7 DFM/DFA | `pcb.drc` | `dfm.fab`, `dfa.assembly`, `pcb.silkscreen` (advisory) |
+| S7 DFM/DFA | `pcb.drc` (re-runs whenever `.kicad_pro` or `.kicad_dru` changes) | `dfm.fab`, `dfa.assembly`, `pcb.silkscreen` (advisory) |
 | S8 Release | `release.outputs` (Gerbers + drill; outline, drill and copper-layer counts), `release.repo` (no absolute user paths; project-local libraries) | `release.cpl` |
 
 Builtin severities: ERC/DRC error → P1, warning → P2; parity error → P0,

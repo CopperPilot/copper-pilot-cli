@@ -168,7 +168,7 @@ checks:
     kind: builtin
     builtin: erc
     requires: [intake.project]
-    inputs: [sch, libs]
+    inputs: [sch, libs, pro]
 
   - id: sch.conventions
     stage: S3
@@ -223,7 +223,7 @@ checks:
     kind: builtin
     builtin: parity
     requires: [intake.project]
-    inputs: [sch, pcb]
+    inputs: [sch, pcb, pro]
 
   - id: pcb.rules
     stage: S4
