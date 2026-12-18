@@ -704,3 +704,16 @@ used, the CLI falls back to the bundled `certifi` roots. Set
 `CopperPilotAgent` is a LangChain `Runnable`, not a chat model. It represents
 one hosted agent run, including local tool requests. See
 [`examples/001_esp32`](../examples/001_esp32) and the README.
+
+### Local agents
+
+Use `/provider` or `--provider codex`, `--provider opencode`, or
+`--provider antigravity`. Install and sign in with the corresponding CLI
+(`codex`, `opencode`, or `agy`) first. OpenCode and Antigravity use ACP.
+For another trusted stdio ACP agent, set a JSON argument array in your shell
+and select `--provider acp`. For example, run
+`export COPPER_PILOT_ACP_COMMAND='["dcode","--acp","-M","ollama:qwen3.5:9b"]'`.
+Use `--agent-model` for an explicit model ID. The command comes from the
+current environment each time you reopen a chat. Threads retain the provider
+and model. External agents can keep their own history and have local file
+access. CopperPilot tool calls still use your CopperPilot account.

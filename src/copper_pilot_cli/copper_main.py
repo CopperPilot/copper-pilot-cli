@@ -177,20 +177,20 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Who runs the agent: copperpilot (default), claude (your installed Claude Code, "
-            'needs pip install "copper-pilot-cli[claude]") or codex (your installed Codex)'
+            'needs pip install "copper-pilot-cli[claude]") or codex, opencode, antigravity, acp'
         ),
     )
     result.add_argument(
         "--agent-model",
         default=None,
         metavar="MODEL",
-        help="Model of the claude/codex agent (default: the provider's default)",
+        help="Model of the local agent (default: the provider's default)",
     )
     result.add_argument(
         "--agent-effort",
         default=None,
         metavar="LEVEL",
-        help="Reasoning effort of the claude/codex agent (low, medium, high, xhigh, max)",
+        help="Reasoning effort of the local agent (low, medium, high, xhigh, max)",
     )
     result.add_argument(
         "--fast-mode",
@@ -624,7 +624,7 @@ def resolve_agent_selection(args: argparse.Namespace) -> AgentSelection | None:
     raw = getattr(args, "provider", None)
     if raw is None:
         if getattr(args, "agent_model", None) or getattr(args, "agent_effort", None):
-            raise ValueError("--agent-model and --agent-effort need --provider claude|codex.")
+            raise ValueError("--agent-model and --agent-effort need a local --provider.")
         return None
     selection = AgentSelection(provider=Provider(raw))
     if not selection.is_byo:

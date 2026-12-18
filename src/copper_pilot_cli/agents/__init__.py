@@ -20,6 +20,9 @@ class Provider(StrEnum):
     COPPERPILOT = "copperpilot"
     CLAUDE = "claude"
     CODEX = "codex"
+    OPENCODE = "opencode"
+    ANTIGRAVITY = "antigravity"
+    ACP = "acp"
 
 
 PROVIDER_LABELS = {
@@ -27,13 +30,18 @@ PROVIDER_LABELS = {
     # Terms: the picker label is "Claude Agent"; no Anthropic or Claude marks.
     Provider.CLAUDE: "Claude Agent",
     Provider.CODEX: "Codex",
+    Provider.OPENCODE: "OpenCode",
+    Provider.ANTIGRAVITY: "Antigravity",
+    Provider.ACP: "Custom ACP",
 }
 PROVIDER_HELP = {
     Provider.COPPERPILOT: "CopperPilot's hosted agent (Balanced or Intelligence)",
     Provider.CLAUDE: "uses your installed Claude Code and your own Claude login",
     Provider.CODEX: "uses your installed Codex and your own Codex login",
 }
-BYO_PROVIDERS = (Provider.CLAUDE, Provider.CODEX)
+ACP_PROVIDERS = (Provider.OPENCODE, Provider.ANTIGRAVITY, Provider.ACP)
+PROVIDER_HELP.update({p: "uses your local ACP agent" for p in ACP_PROVIDERS})
+BYO_PROVIDERS = (Provider.CLAUDE, Provider.CODEX, *ACP_PROVIDERS)
 
 
 def normalize_provider(value: Any) -> Provider:
