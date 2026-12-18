@@ -51,10 +51,16 @@ ToolSessionFactory = Callable[..., ToolSessionClient]
 
 
 def default_factories() -> dict[Provider, SessionFactory]:
+    from copper_pilot_cli.agents import ACP_PROVIDERS
+    from copper_pilot_cli.agents.acp_driver import AcpSession
     from copper_pilot_cli.agents.claude_driver import make_claude_session
     from copper_pilot_cli.agents.codex_driver import make_codex_session
 
-    return {Provider.CLAUDE: make_claude_session, Provider.CODEX: make_codex_session}
+    return {
+        **dict.fromkeys(ACP_PROVIDERS, AcpSession),
+        Provider.CLAUDE: make_claude_session,
+        Provider.CODEX: make_codex_session,
+    }
 
 
 class BridgeBroker:

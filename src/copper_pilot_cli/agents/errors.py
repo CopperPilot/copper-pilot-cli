@@ -24,10 +24,16 @@ UNKNOWN = "agent_error"
 
 _RETRYABLE = frozenset({OVERLOADED, PROCESS_EXITED, TOOL_SOCKET})
 _LOGIN_COMMANDS = {
+    Provider.OPENCODE: "opencode auth login",
+    Provider.ANTIGRAVITY: "agy",
+    Provider.ACP: "your agent’s login command",
     Provider.CLAUDE: "claude auth login",
     Provider.CODEX: "codex login",
 }
 _INSTALL_HINTS = {
+    Provider.OPENCODE: "Install opencode",
+    Provider.ANTIGRAVITY: "Install agy",
+    Provider.ACP: "Set COPPER_PILOT_ACP_COMMAND to a JSON argument array",
     Provider.CLAUDE: "Install Claude Code (https://claude.com/claude-code) so `claude` is on PATH",
     Provider.CODEX: "Install Codex (`npm install -g @openai/codex`) so `codex` is on PATH",
 }
@@ -125,7 +131,7 @@ def epoch_to_iso(value: Any) -> str | None:
 def usage_limit(
     provider: Provider, resets_at: str | None = None, detail: str | None = None
 ) -> AgentError:
-    owner = "Claude plan" if provider is Provider.CLAUDE else "Codex plan"
+    owner = "Claude plan" if provider is Provider.CLAUDE else f"{_label(provider)} plan"
     said = f" ({_clip(detail)})" if detail else ""
     return AgentError(
         USAGE_LIMIT,
@@ -190,6 +196,7 @@ def classify_message(provider: Provider, text: str, status: int | None = None) -
         marker in lowered
         for marker in (
             "authentication_failed",
+            "authentication required",
             "not logged in",
             "invalid api key",
             "please run /login",

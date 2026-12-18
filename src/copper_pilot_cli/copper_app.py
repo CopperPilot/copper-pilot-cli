@@ -31,12 +31,14 @@ from copper_pilot_cli import copper_theme
 from copper_pilot_cli import textual_patches as _textual_patches  # noqa: F401
 from copper_pilot_cli._version import __version__
 from copper_pilot_cli.agents import (
+    ACP_PROVIDERS,
     PROVIDER_HELP,
     PROVIDER_LABELS,
     AgentSelection,
     Provider,
     selection_from_state,
 )
+from copper_pilot_cli.agents.acp_driver import acp_models, acp_status
 from copper_pilot_cli.agents.catalog import CLAUDE_MODELS, AgentModel, effort_label
 from copper_pilot_cli.agents.claude_driver import CLAUDE_INSTALL_HINT, claude_status
 from copper_pilot_cli.agents.claude_driver import sdk_available as claude_sdk_available
@@ -739,7 +741,7 @@ class CopperPilotApp(App[None]):
         self._update_status()
 
     async def _choose_provider(self, argument: str = "") -> None:
-        """``/provider [copperpilot|claude|codex]``: who runs this chat's agent.
+        """``/provider [copperpilot|claude|codex|opencode|antigravity|acp]``.
 
         Claude Agent and Codex are the user's own installed agents with their
         own login; CopperPilot never handles their credentials or bills their
@@ -749,7 +751,9 @@ class CopperPilotApp(App[None]):
             self.notify("Wait for the turn to finish before switching.", markup=False)
             return
         if argument and argument not in {item.value for item in Provider}:
-            await self._mount(ErrorMessage("Usage: /provider [copperpilot|claude|codex]"))
+            await self._mount(
+                ErrorMessage("Usage: /provider [copperpilot|claude|codex|opencode|antigravity|acp]")
+            )
             return
         self._update_status("Checking your agents")
         claude, codex = await asyncio.gather(claude_status(), codex_status())
@@ -761,6 +765,10 @@ class CopperPilotApp(App[None]):
                     (Provider.COPPERPILOT.value, "CopperPilot — hosted, Balanced or Intelligence"),
                     (Provider.CLAUDE.value, f"Claude Agent — {claude.label}"),
                     (Provider.CODEX.value, f"Codex — {codex.label}"),
+                    *(
+                        (p.value, f"{PROVIDER_LABELS[p]} — {acp_status(p).label}")
+                        for p in ACP_PROVIDERS
+                    ),
                 ],
             )
         )
@@ -782,7 +790,13 @@ class CopperPilotApp(App[None]):
             self._update_status()
             self.notify(f"CopperPilot · {self.copper_effort.value.title()}", markup=False)
             return
-        status = claude if provider is Provider.CLAUDE else codex
+        status = (
+            claude
+            if provider is Provider.CLAUDE
+            else acp_status(provider)
+            if provider in ACP_PROVIDERS
+            else codex
+        )
         if provider is Provider.CLAUDE and not claude_sdk_available():
             await self._mount(ErrorMessage(CLAUDE_INSTALL_HINT))
             return
@@ -814,6 +828,8 @@ class CopperPilotApp(App[None]):
         stored = saved_agent_options(provider.value)
         if provider is Provider.CLAUDE:
             models = list(CLAUDE_MODELS)
+        elif provider in ACP_PROVIDERS:
+            models = await acp_models(provider)
         else:
             self._update_status("Asking Codex for its models")
             models = await list_codex_models()
