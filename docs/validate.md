@@ -35,7 +35,7 @@ login.
 | `--repeat N` | Consensus runs for every agent check (overrides the graph). |
 | `--json` | Stream newline-delimited JSON events to stdout. |
 | `--junit PATH` | Also write JUnit XML. |
-| `--out DIR` | Output directory (default `.copperpilot/validate/`). |
+| `--out DIR` | Relative output paths start in the current working directory. The default is `.copperpilot/validate/` in the workspace. |
 | `--emit-fix-prompt` | Also print a ready message for `copper-pilot -n --mode agent -y -m "..."`. |
 
 ## Exit codes
