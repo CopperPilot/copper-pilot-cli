@@ -4,6 +4,33 @@ Changelog
 
 (unreleased)
 ------------
+- Merge pull request #109 from CopperPilot/feat/local-providers-dec18.
+  [Aditya]
+
+  Support OpenCode, Antigravity and local ACP agents in the CLI
+- Support OpenCode, Antigravity and local ACP agents in the CLI.
+  [AdityaNG]
+- Merge pull request #98 from avnisinghal001/fix/validate-cache-kicad-
+  pro. [Naveen]
+
+  Fix ERC, DRC and parity cache invalidation on .kicad_pro changes
+- Merge remote-tracking branch 'origin/main' into fix/validate-cache-
+  kicad-pro. [Avni Singhal]
+- Re-run DRC and parity when custom rules (.kicad_dru) change. [Naveen
+  Muthukrishnan]
+
+  The pro input kind now hashes .kicad_dru as well as .kicad_pro, so a
+  custom DRC rule no longer gets a cached pcb.drc PASS. Docs say plainly
+  that ERC, parity and DRC re-run on any change to these files.
+- Re-run ERC and parity when .kicad_pro settings change. [Avni Singhal]
+
+
+1.0.8 (2026-12-10)
+------------------
+- Merge pull request #107 from CopperPilot/release/1.0.8. [Naveen]
+
+  release: version 1.0.8
+- Release: version 1.0.8 🚀 [Naveen Muthukrishnan]
 - Merge pull request #103 from CopperPilot/feat/corporate-tls-trust.
   [Naveen]
 
