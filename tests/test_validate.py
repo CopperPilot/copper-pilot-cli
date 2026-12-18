@@ -1520,6 +1520,7 @@ def test_cli_json_streams_events(tmp_path, capsys) -> None:
     assert lines[0]["type"] == "validate.start"
     assert lines[-1]["type"] == "validate.end"
     assert lines[-1]["data"]["exit_code"] == EXIT_INCOMPLETE
+    assert "fix_prompt" not in lines[-1]["data"]
     assert (tmp_path / "o" / "latest").exists()
 
 
@@ -2045,3 +2046,16 @@ def test_cli_names_skipped_checks_in_a_loud_incomplete_line(tmp_path, capsys) ->
         line.split(": ", 1)[1] for line in out.splitlines() if line.startswith("report: ")
     )
     assert "check(s) skipped" in Path(report_path).read_text()
+
+
+def test_cli_json_includes_requested_fix_prompt(tmp_path, capsys) -> None:
+    make_project(tmp_path)
+    run_command(
+        parse_args([str(tmp_path), "--until", "S0", "--json", "--emit-fix-prompt"]),
+        turn=FakeTurn(),
+        kicad_finder=lambda: FakeKicad(),
+        credential_loader=lambda: CREDENTIAL,
+    )
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert events[-1]["type"] == "validate.end"
+    assert events[-1]["data"]["fix_prompt"]

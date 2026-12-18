@@ -112,6 +112,8 @@ something that does not exist is marked `grounded: false`, prefixed
 
 ## `--json` events
 
+When `--emit-fix-prompt` is set, the final `validate.end` event includes `data.fix_prompt`.
+
 Newline-delimited objects in the chat `--json` envelope style:
 
 ```json
