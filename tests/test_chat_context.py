@@ -16,6 +16,7 @@ from copper_pilot_cli.chat_context import (
     COMPACTION_EVENT,
     COMPACTION_KEY,
     FACTS_KEY,
+    MAX_ASK_ANSWERS,
     SUPERSEDED_KEY,
     USAGE_KEY,
     NothingToCompact,
@@ -30,6 +31,7 @@ from copper_pilot_cli.chat_context import (
     earlier_user_messages,
     format_tokens,
     latest_todos,
+    merge_facts,
     meter_level,
     meter_text,
     parse_context_usage,
@@ -167,6 +169,16 @@ def test_ask_answers_keep_the_newest_fifty_and_clip_long_answers() -> None:
     answers = ask_answers(messages)
     assert len(answers) == 50 and answers[0]["question"] == "Q10"
     assert all(len(item["answer"].encode()) <= 3 * 1024 for item in answers)
+
+
+def test_merge_facts_caps_ask_answers_but_keeps_all_plan_writes() -> None:
+    asks = [{"id": f"a{i}", "question": f"Q{i}"} for i in range(60)]
+    plans = [{"path": f"plans/p{i}.plan.md", "at": i} for i in range(60)]
+    merged = merge_facts({"ask_answers": asks, "plan_writes": plans})
+    assert len(merged["ask_answers"]) == MAX_ASK_ANSWERS
+    assert merged["ask_answers"][0]["id"] == "a10"
+    assert len(merged["plan_writes"]) == 60
+    assert merged["plan_writes"][0]["path"] == "plans/p0.plan.md"
 
 
 def test_latest_todos_come_from_the_newest_todo_list_event() -> None:

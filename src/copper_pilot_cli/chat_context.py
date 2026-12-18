@@ -834,7 +834,6 @@ def merge_facts(*parts: dict[str, Any] | None) -> dict[str, Any]:
             ):
                 merged[key] = value
     merged["ask_answers"] = merged["ask_answers"][-MAX_ASK_ANSWERS:]
-    merged["plan_writes"] = merged["plan_writes"][-MAX_ASK_ANSWERS:]
     return merged
 
 
