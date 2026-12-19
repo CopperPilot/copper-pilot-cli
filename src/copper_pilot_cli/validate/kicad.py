@@ -24,6 +24,36 @@ _CANDIDATES = (
 )
 
 
+def _rescale_positions(report: dict[str, Any]) -> None:
+    """KiCad 9's ERC JSON labels positions mm but writes them 100x too small.
+
+    kicad-cli 9.0.9 declares ``"coordinate_units": "mm"`` and then reports a
+    violation at 50.8 mm as ``"pos": {"x": 0.508}``; the same violation in the
+    ``report`` format reads ``@(50.80 mm, 46.99 mm)``. Every consumer that
+    trusts the declared unit prints coordinates a user cannot find on the
+    sheet. Scale them back while that version is the one in use.
+    """
+    version = str(report.get("kicad_version") or "")
+    if not version.startswith("9."):
+        return
+    if str(report.get("coordinate_units") or "").lower() != "mm":
+        return
+    for sheet in report.get("sheets") or []:
+        if not isinstance(sheet, dict):
+            continue
+        for violation in sheet.get("violations") or []:
+            if not isinstance(violation, dict):
+                continue
+            for item in violation.get("items") or []:
+                pos = item.get("pos") if isinstance(item, dict) else None
+                if not isinstance(pos, dict):
+                    continue
+                for axis in ("x", "y"):
+                    value = pos.get(axis)
+                    if isinstance(value, (int, float)):
+                        pos[axis] = value * 100.0
+
+
 class KicadError(RuntimeError):
     """kicad-cli failed or did not write the expected output."""
 
@@ -108,7 +138,9 @@ class KicadCli:
             cwd=schematic.parent,
         )
         self._expect(completed, output, "sch erc")
-        return json.loads(output.read_text(encoding="utf-8"))
+        report = json.loads(output.read_text(encoding="utf-8"))
+        _rescale_positions(report)
+        return report
 
     def drc(self, pcb: Path, output: Path, *, schematic_parity: bool = False) -> dict[str, Any]:
         args = ["pcb", "drc", "--format", "json", "--severity-all"]
