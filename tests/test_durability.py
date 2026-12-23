@@ -22,6 +22,8 @@ from copper_pilot_cli import copper_background, copper_graph
 from copper_pilot_cli.copper_background import (
     OUTPUT_LIMIT_ERROR,
     BackgroundProcessManager,
+    OutputBuffer,
+    drain,
     run_shell,
 )
 from copper_pilot_cli.copper_graph import (
@@ -1016,6 +1018,20 @@ async def test_run_shell_backgrounds_and_manager_waits_or_kills(tmp_path) -> Non
     await manager.kill_all()
     assert not manager.has_running()
     assert manager.processes() == []
+
+
+@pytest.mark.asyncio
+async def test_output_keeps_characters_split_between_reads() -> None:
+    stream = asyncio.StreamReader()
+    buffer = OutputBuffer()
+    reader = asyncio.create_task(drain(stream, buffer))
+    for byte in "5 kΩ ±1 % 🔌".encode():
+        stream.feed_data(bytes([byte]))
+        await asyncio.sleep(0)
+    stream.feed_data("é".encode()[:1])  # cut off at EOF
+    stream.feed_eof()
+    await reader
+    assert buffer.text() == "5 kΩ ±1 % 🔌\N{REPLACEMENT CHARACTER}"
 
 
 @pytest.mark.asyncio
