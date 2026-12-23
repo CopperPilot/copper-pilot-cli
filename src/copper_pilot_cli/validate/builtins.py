@@ -318,6 +318,18 @@ def _items_locator(
     return refs, nets, x, y
 
 
+def _violations(entries: Any) -> list[dict[str, Any]]:
+    """Report entries that count. KiCad keeps the original severity on an excluded
+    violation and marks it with ``"excluded": true``."""
+    return [
+        entry
+        for entry in entries or []
+        if isinstance(entry, dict)
+        and entry.get("excluded") is not True
+        and str(entry.get("severity") or "").lower() not in _IGNORED_SEVERITIES
+    ]
+
+
 def group_violations(
     violations: list[dict[str, Any]],
     *,
@@ -328,8 +340,6 @@ def group_violations(
     """One finding per violation type, with a count and up to 50 refs."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for violation in violations:
-        if str(violation.get("severity") or "").lower() in _IGNORED_SEVERITIES:
-            continue
         kind = str(violation.get("type") or "unknown")
         groups.setdefault(kind, []).append(violation)
     findings: list[Finding] = []
@@ -393,7 +403,7 @@ def check_erc(design: DesignContext, check: CheckSpec, limits: dict[str, Any]) -
     for sheet in report.get("sheets") or []:
         if not isinstance(sheet, dict):
             continue
-        violations = [v for v in (sheet.get("violations") or []) if isinstance(v, dict)]
+        violations = _violations(sheet.get("violations"))
         total += len(violations)
         findings.extend(
             group_violations(
@@ -438,8 +448,8 @@ def check_parity(design: DesignContext, check: CheckSpec, limits: dict[str, Any]
         report = _drc_report(design, check, parity=True)
     except KicadError as exc:
         return CheckOutcome(error=str(exc))
-    parity = [v for v in (report.get("schematic_parity") or []) if isinstance(v, dict)]
-    unconnected = [v for v in (report.get("unconnected_items") or []) if isinstance(v, dict)]
+    parity = _violations(report.get("schematic_parity"))
+    unconnected = _violations(report.get("unconnected_items"))
     findings = group_violations(
         parity, severity_for=_parity_severity, rule="Schematic parity (DRC)"
     )
@@ -456,7 +466,7 @@ def check_drc(design: DesignContext, check: CheckSpec, limits: dict[str, Any]) -
         report = _drc_report(design, check, parity=False)
     except KicadError as exc:
         return CheckOutcome(error=str(exc))
-    violations = [v for v in (report.get("violations") or []) if isinstance(v, dict)]
+    violations = _violations(report.get("violations"))
     findings = group_violations(violations, severity_for=_drc_severity, rule="KiCad DRC")
     return CheckOutcome(findings=findings, summary=f"{len(violations)} DRC entries")
 
