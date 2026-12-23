@@ -33,6 +33,7 @@ from copper_pilot_cli.validate.runner import (
     Runner,
     RunOptions,
     RunOutcome,
+    _Interrupted,
 )
 
 SUBCOMMANDS = ("list", "graph", "explain")
@@ -321,7 +322,7 @@ def run_command(args: argparse.Namespace, **runner_kwargs: Any) -> int:
         _terminate_like_interrupt()
         try:
             outcome = asyncio.run(runner.run())
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, _Interrupted):
             outcome = runner.last_outcome
             if outcome is None:
                 return EXIT_INTERRUPTED
