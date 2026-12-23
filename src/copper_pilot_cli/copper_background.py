@@ -12,6 +12,7 @@ provides the same primitives for the CLI.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import os
 import signal
 import subprocess
@@ -35,13 +36,15 @@ class OutputBuffer:
         self.limit = limit
         self._parts: list[str] = []
         self._size = 0
+        # A character can be split between two chunks.
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.exceeded = False
 
-    def append(self, chunk: bytes | str) -> bool:
+    def append(self, chunk: bytes, *, final: bool = False) -> bool:
         """Append a chunk; return False once the limit has been exceeded."""
         if self.exceeded:
             return False
-        text = chunk.decode(errors="replace") if isinstance(chunk, bytes) else chunk
+        text = self._decoder.decode(chunk, final)
         available = self.limit - self._size
         if len(text) > available:
             if available > 0:
@@ -64,6 +67,7 @@ async def drain(stream: asyncio.StreamReader | None, buffer: OutputBuffer) -> No
     while True:
         chunk = await stream.read(65536)
         if not chunk:
+            buffer.append(b"", final=True)
             return
         if not buffer.append(chunk):
             return
