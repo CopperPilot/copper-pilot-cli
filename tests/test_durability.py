@@ -1018,6 +1018,51 @@ async def test_run_shell_backgrounds_and_manager_waits_or_kills(tmp_path) -> Non
     assert manager.processes() == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell job control")
+@pytest.mark.asyncio
+async def test_run_shell_returns_while_a_started_server_keeps_running(tmp_path) -> None:
+    # `server &`: the shell exits at once, the server keeps the output pipe.
+    server = tmp_path / "server.py"
+    server.write_text(
+        "import pathlib, sys, time\n"
+        "print('ready', flush=True)\n"
+        "while not pathlib.Path('stop').exists():\n"
+        "    print('x' * 1000, flush=True)\n"
+        "    time.sleep(0.001)\n"
+        "pathlib.Path(sys.argv[1]).touch()\n"
+    )
+    manager = BackgroundProcessManager()
+    try:
+        result = await asyncio.wait_for(
+            run_shell(f'"{PY}" server.py first & echo started', tmp_path, manager=manager), 15
+        )
+        assert result["exit_code"] == 0
+        assert "started" in result["result"]
+        assert "still running" in result["result"]
+        assert not manager.has_running()
+
+        # The same once the shell has moved to the background.
+        result = await run_shell(
+            f'"{PY}" server.py second & sleep 0.5',
+            tmp_path,
+            manager=manager,
+            foreground_seconds=0.05,
+        )
+        assert result["background"] is True
+        finished = await asyncio.wait_for(manager.wait_all(), 15)
+        assert finished[0]["status"] == "completed"
+        assert "ready" in finished[0]["output"]
+    finally:
+        (tmp_path / "stop").touch()
+    # The servers were still able to write, and end by themselves.
+    for name in ("first", "second"):
+        for _ in range(300):
+            if (tmp_path / name).exists():
+                break
+            await asyncio.sleep(0.05)
+        assert (tmp_path / name).exists()
+
+
 @pytest.mark.asyncio
 async def test_run_shell_caps_output(tmp_path) -> None:
     manager = BackgroundProcessManager()

@@ -25,6 +25,8 @@ from typing import Any
 
 DEFAULT_FOREGROUND_SECONDS = 25.0
 MAX_SHELL_OUTPUT_CHARS = 5_000_000
+# How long to wait for the last output once the shell itself has exited.
+OUTPUT_GRACE_SECONDS = 1.0
 OUTPUT_LIMIT_ERROR = "Command output exceeded limit (5MB). Result was truncated before this point."
 
 
@@ -67,6 +69,49 @@ async def drain(stream: asyncio.StreamReader | None, buffer: OutputBuffer) -> No
             return
         if not buffer.append(chunk):
             return
+
+
+async def wait_exit(process: asyncio.subprocess.Process) -> int:
+    """Wait until the shell itself has exited.
+
+    On Python 3.11 and 3.12 ``process.wait()`` also waits for the output pipe
+    to close, which a child left behind (``server &``) keeps open.
+    """
+    waiter = asyncio.ensure_future(process.wait())
+    try:
+        while process.returncode is None and not waiter.done():
+            await asyncio.wait({waiter}, timeout=0.1)
+        return waiter.result() if process.returncode is None else process.returncode
+    finally:
+        waiter.cancel()
+
+
+# Keeps the tasks of ``_discard`` alive until their pipe closes.
+_discarding: set[asyncio.Task[None]] = set()
+
+
+async def _discard(stream: asyncio.StreamReader) -> None:
+    while await stream.read(65536):
+        pass
+
+
+async def finish_output(process: asyncio.subprocess.Process, reader: asyncio.Task[None]) -> bool:
+    """Collect the last output of a shell that has exited.
+
+    Returns False when a child it left running still holds the output pipe.
+    That output is read and dropped from here on: closing the pipe, or leaving
+    it full, would break the child.
+    """
+    done, _ = await asyncio.wait({reader}, timeout=OUTPUT_GRACE_SECONDS)
+    if done:
+        return True
+    reader.cancel()
+    await asyncio.wait({reader})
+    if process.stdout is not None:
+        task = asyncio.create_task(_discard(process.stdout))
+        _discarding.add(task)
+        task.add_done_callback(_discarding.discard)
+    return False
 
 
 async def kill_process_tree(process: asyncio.subprocess.Process) -> None:
@@ -204,9 +249,9 @@ class BackgroundProcessManager:
 
     async def _watch(self, task: BackgroundTask) -> None:
         try:
-            code = await task.process.wait()
+            code = await wait_exit(task.process)
             if task._reader is not None:
-                await task._reader
+                await finish_output(task.process, task._reader)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - never let a watcher crash the loop
@@ -267,15 +312,15 @@ async def run_shell(
     buffer = OutputBuffer(output_limit)
     reader = asyncio.create_task(drain(process.stdout, buffer))
     try:
-        await asyncio.wait_for(asyncio.shield(process.wait()), foreground_seconds)
+        await asyncio.wait_for(wait_exit(process), foreground_seconds)
     except TimeoutError:
         if buffer.exceeded:
             await kill_process_tree(process)
-            await reader
+            await finish_output(process, reader)
             return {"error": OUTPUT_LIMIT_ERROR, "timed_out": False, "result": buffer.text()}
         if kill_on_timeout:
             await kill_process_tree(process)
-            await reader
+            await finish_output(process, reader)
             return {"error": "Command timed out", "timed_out": True, "result": buffer.text()}
         task = manager.register(command, process, buffer, reader, description=description)
         initial = buffer.text()
@@ -295,13 +340,18 @@ async def run_shell(
         await kill_process_tree(process)
         reader.cancel()
         raise
-    await reader
+    finished = await finish_output(process, reader)
     output = buffer.text()
     if buffer.exceeded:
         await kill_process_tree(process)
         return {"error": OUTPUT_LIMIT_ERROR, "timed_out": False, "result": output}
     code = process.returncode if process.returncode is not None else -1
     text = output or "<no output>"
+    if not finished:
+        text = (
+            f"{text.rstrip()}\n\nA process this command started is still running. "
+            "Its later output is not shown; redirect it to a file to read it."
+        )
     if code != 0:
         text = f"{text.rstrip()}\n\nExit code: {code}"
     return {"result": text, "exit_code": code}

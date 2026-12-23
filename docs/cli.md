@@ -638,7 +638,9 @@ turn when its socket closes, so the resume state lives only on this device.
   partial transcript and `Resume where we left off: <original message>`.
 - Shell commands run in the foreground for the requested timeout (default
   25 s) and then move to the background unless the request sets
-  `kill_on_timeout` or `background: false`. After the final frame the client
+  `kill_on_timeout` or `background: false`. A command that starts a process of
+  its own and exits (`npm run dev &`) returns at once with the output so far;
+  the process keeps running. After the final frame the client
   resumes the agent with their output. Commands still running are awaited
   first. Commands that already exited while the model was still working are
   delivered too, so a search that finishes mid-turn is not dropped. Output is
