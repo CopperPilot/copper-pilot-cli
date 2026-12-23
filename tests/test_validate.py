@@ -1661,9 +1661,10 @@ async def test_reviewer_timeout_is_an_error(tmp_path) -> None:
 
 @pytest.mark.skipif(
     sys.platform == "win32",
-    reason="os.kill(SIGTERM) terminates the process on Windows instead of running the handler",
+    reason="os.kill terminates the process on Windows instead of running the handler",
 )
-def test_sigterm_writes_partial_report_like_ctrl_c(tmp_path, capsys) -> None:
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM"])
+def test_ctrl_c_and_sigterm_write_partial_report(tmp_path, capsys, name) -> None:
     import os
     import signal
     import threading
@@ -1673,7 +1674,7 @@ def test_sigterm_writes_partial_report_like_ctrl_c(tmp_path, capsys) -> None:
     async def slow(turn: ReviewTurn) -> TurnResult:
         import asyncio
 
-        threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+        threading.Timer(0.2, lambda: os.kill(os.getpid(), getattr(signal, name))).start()
         await asyncio.sleep(30)
         return TurnResult(text=reply())
 
