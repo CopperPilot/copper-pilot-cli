@@ -47,6 +47,11 @@ _PATTERN_SEARCHES = frozenset({"ack", "ag", "rg"})
 _PATH_SEARCHES = frozenset({"fd", "fdfind", "find", "tree", "du"})
 _GREPS = frozenset({"egrep", "fgrep", "grep", "zgrep"})
 _SHELLS = frozenset({"bash", "dash", "fish", "ksh", "sh", "zsh"})
+# Short options that take a value, other than the pattern options -e and -f.
+_GREP_VALUE_LETTERS = frozenset("ABCDdm")
+_RG_VALUE_LETTERS = frozenset("ABCEMTdgjmrt")
+# Shell keywords that a command can follow: `then sudo ls`, `! sudo ls`, `{ sudo ls; }`.
+_SHELL_KEYWORDS = frozenset({"!", "do", "elif", "else", "if", "then", "until", "while", "{"})
 # Prefix commands that run the rest of the line; value-taking options listed.
 _WRAPPERS: dict[str, frozenset[str]] = {
     "builtin": frozenset(),
@@ -310,6 +315,12 @@ def _strip_wrappers(argv: list[str]) -> list[str]:
     index = 0
     while index < len(argv):
         word = argv[index]
+        if word in _SHELL_KEYWORDS:
+            index += 1
+            continue
+        if word == "function":
+            index += 2  # the function's name
+            continue
         if "=" in word and not word.startswith("-") and word.split("=", 1)[0].isidentifier():
             index += 1  # VAR=value prefix
             continue
@@ -368,6 +379,48 @@ def _positionals(args: Sequence[str]) -> list[str]:
     return values
 
 
+def _search_operands(name: str, args: Sequence[str]) -> tuple[list[str], list[str]]:
+    """``(files, pattern_files)`` of a grep-style search, without its pattern.
+
+    The pattern is the first positional unless an option gives it (``-e foo``,
+    ``--regexp=foo``, ``-f patterns.txt``) or none is needed (``rg --files``).
+    """
+    files: list[str] = []
+    pattern_files: list[str] = []
+    needs_pattern = True
+    value_letters = _RG_VALUE_LETTERS if name == "rg" else _GREP_VALUE_LETTERS
+    rest = iter(args)
+    for arg in rest:
+        if arg == "--":
+            files.extend(rest)
+        elif not arg.startswith("-") or arg == "-":
+            files.append(arg)
+        elif name == "ag":
+            continue  # -f follows symlinks; there is no pattern option
+        elif name == "ack":
+            needs_pattern = needs_pattern and arg != "-f"  # -f lists the files
+        elif arg.startswith("--"):
+            option, has_value, value = arg.partition("=")
+            if option in {"--regexp", "--file"}:
+                needs_pattern = False
+                value = value if has_value else next(rest, "")
+                if option == "--file":
+                    pattern_files.append(value)
+            elif option == "--files" and name == "rg":
+                needs_pattern = False
+        else:
+            for position, letter in enumerate(arg[1:], start=2):
+                if letter in {"e", "f"}:
+                    needs_pattern = False
+                    value = arg[position:] or next(rest, "")
+                    if letter == "f":
+                        pattern_files.append(value)
+                    break
+                if letter in value_letters:
+                    break
+    return (files[1:] if needs_pattern else files), pattern_files
+
+
 def _find_roots(args: Sequence[str]) -> list[str]:
     roots: list[str] = []
     for arg in args:
@@ -393,15 +446,11 @@ def _search_roots(name: str, args: list[str]) -> list[str] | None:
     if name in {"tree", "du"}:
         return _positionals(args) or ["."]
     if name in _PATTERN_SEARCHES:
-        return _positionals(args)[1:] or ["."]
+        return _search_operands(name, args)[0] or ["."]
     if name in _GREPS:
         if not _recursive_grep(args):
             return None
-        positionals = _positionals(args)
-        explicit_pattern = any(
-            arg in {"-e", "-f"} or arg.startswith(("--regexp", "--file")) for arg in args
-        )
-        return (positionals if explicit_pattern else positionals[1:]) or ["."]
+        return _search_operands(name, args)[0] or ["."]
     if name == "ls":
         recursive = any(
             arg == "--recursive"
@@ -414,17 +463,15 @@ def _search_roots(name: str, args: list[str]) -> list[str] | None:
 
 def _path_candidates(name: str, args: list[str]) -> list[str]:
     """Words that may name a file. Grep-style patterns are skipped."""
+    if name in _GREPS | _PATTERN_SEARCHES:
+        files, pattern_files = _search_operands(name, args)
+        options = [arg for arg in args if arg.startswith("-") and not arg.startswith("--regexp=")]
+        return files + pattern_files + [arg.split("=", 1)[1] for arg in options if "=" in arg]
     candidates: list[str] = []
-    skip_pattern = name in _GREPS | _PATTERN_SEARCHES and not any(
-        arg in {"-e", "-f"} for arg in args
-    )
     for arg in args:
         if arg.startswith("-"):
             if "=" in arg:
                 candidates.append(arg.split("=", 1)[1])
-            continue
-        if skip_pattern:
-            skip_pattern = False
             continue
         candidates.append(arg)
     return candidates

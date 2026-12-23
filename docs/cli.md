@@ -554,7 +554,8 @@ desktop app's "Always Allow Dangerous Shell Commands"):
 - `docker`, `podman`, `kubectl`, `sudo`, `ssh`, `scp`, and similar
 - killing processes by name: `killall`, `pkill`, `kill $(pgrep ...)`
 
-The CLI follows `&&`/`;`/`|` chains, `cd`, `$(...)` and `sh -c`. The TUI
+The CLI follows `&&`/`;`/`|` chains, `if`/`for`/`while` blocks, `{ ...; }`,
+`cd`, `$(...)` and `sh -c`. The TUI
 prompt shows the reason and offers only yes or no. ACP clients get a
 permission request titled "Outside the workspace: ..." with the reason and no
 "Allow all for this session". Each approval covers that one call only. With
