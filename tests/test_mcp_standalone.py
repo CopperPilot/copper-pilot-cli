@@ -219,6 +219,8 @@ async def test_design_file_writes_are_routine_under_auto(tmp_path, monkeypatch) 
     [
         ".copperpilot/skills/kicad_autorouter/main.py",
         ".copperpilot/skills/kicad_autorouter/SKILL.md",
+        ".copperpilot/design/checks/schematic.json",
+        ".copperpilot/design/routing-plan.yaml",
         "design.kicad_dru",
         "sym-lib-table",
         "fp-lib-table",

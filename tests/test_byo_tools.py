@@ -685,10 +685,16 @@ def test_tool_socket_writes_to_copperpilot_work_dirs_are_routine(tmp_path: Path)
     assert ok(".copperpilot/tmp/staging/u1/candidate/board.kicad_sch")
     assert ok(".copperpilot/notes/review.md")
     assert ok(".copperpilot/plans/led.plan.md")
+    # The server's design pipeline: spec, plans and review reports.
+    assert ok(".copperpilot/design/checks/schematic.json")
+    assert ok(".copperpilot/design/routing-plan.yaml")
     # Skills hold code; secrets stay sensitive; hosted-chat rule unchanged.
     assert not ok(".copperpilot/skills/autorouter/main.py")
     assert not ok(".copperpilot/skills/autorouter/SKILL.md")
     assert not ok(".copperpilot/tmp/.env")
+    assert not ok(".copperpilot/design/run.sh")
+    assert not ok(".copperpilot/design/x/.git/hooks/pre-commit")
+    assert not ok(".copperpilot/design/checks/plan.json", kicad_writes=False)
     assert not ok(".copperpilot/tmp/staging/u1/board.kicad_sch", kicad_writes=False)
 
 
