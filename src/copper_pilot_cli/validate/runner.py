@@ -700,6 +700,7 @@ class Runner:
                 "next_actions": str(paths["next_actions"]),
                 "exit_code": code,
                 "run_dir": str(self.run_dir),
+                **({"fix_prompt": prompt} if prompt is not None else {}),
             },
         )
         self.last_outcome = RunOutcome(
