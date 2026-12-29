@@ -921,7 +921,7 @@ async def test_hosted_ask_user_modal_round_trip(tmp_path) -> None:
         await pilot.pause()
         assert isinstance(app.screen, QuestionScreen)
         answer = app.screen.query_one(Input)
-        assert answer.has_focus
+        await _wait_until(pilot, lambda: answer.has_focus)
         await pilot.press("c", "o", "p", "p", "e", "r")
         await pilot.press("enter")
         assert await answer_task == {
