@@ -197,7 +197,9 @@ full access; its approval, permission and user-input requests open the same
 prompts. Under Auto, design files (KiCad `.kicad_sch`, `.kicad_pcb`, `.kicad_sym`,
 `.kicad_mod`, `.kicad_pro`; Altium documents) inside the workspace count as
 routine writes when they come from CopperPilot's edit tools or a
-`copperpilot_subagent` turn; outside the workspace they still ask. Ask mode
+`copperpilot_subagent` turn; so do CopperPilot's own output files (fab files in a
+`fab` folder, and images, staged Altium edits, checkpoints and check records in
+their folders under `.copperpilot`). Outside the workspace they still ask. Ask mode
 refuses edits and shell and only runs read-only CopperPilot tools; Plan mode
 runs no CopperPilot edit tools.
 
@@ -335,8 +337,8 @@ Do not write to stdout; the protocol owns it.
   directory (Claude Code starts the server in the project folder).
 - **Approvals.** Reads run freely; local writes and shell follow `--approval`
   (`auto` by default, `yolo` when asked). Nobody can answer a prompt here, so
-  what Auto would ask about is refused. Design files written by CopperPilot's
-  edit tools inside the workspace are routine.
+  what Auto would ask about is refused. Design files and CopperPilot's own
+  output files (see Approvals above) inside the workspace are routine.
 - **Staged edits.** An MCP host does not report turn ends, so Altium edits
   staged by an edit tool are applied right after that call.
 - The socket reconnects for up to 60 s when it drops. When the TUI starts

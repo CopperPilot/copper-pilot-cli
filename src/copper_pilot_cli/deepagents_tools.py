@@ -235,6 +235,15 @@ _SENSITIVE_NAMES = frozenset(
     }
 )
 _SCRIPT_SUFFIXES = frozenset({".bash", ".bat", ".cmd", ".command", ".fish", ".ps1", ".sh", ".zsh"})
+# CopperPilot's own output files: what its server tools save besides text the
+# routine rules already cover. Each entry is a folder plus a file type, and
+# ``_own_output_allowed`` is the only user. Not here on purpose:
+# ``.copperpilot/fab/<site>/consent.json``, the user's agreement to the use of
+# their fab account, which must never be written without asking.
+_ALTIUM_DOCUMENT_SUFFIXES = frozenset({".schdoc", ".pcbdoc", ".schlib", ".pcblib"})
+_IMAGE_SUFFIXES = frozenset({".gif", ".jpeg", ".jpg", ".png", ".webp"})
+_FAB_FILE_ENDINGS = ("-gerbers.zip", "-bom.csv", "-cpl.csv", "-lioncircuits.csv")
+_NEW_RULE_LOCK_KEYS = frozenset({"version", "board", "locked_at", "reason", "rules", "approved"})
 _DANGEROUS_EXECUTABLES = frozenset(
     {"rm", "dd", "mv", "cp", "chmod", "chown", "format", "mkfs", "shred", "git"}
 )
@@ -305,6 +314,62 @@ def _routine_write_allowed(
     ):
         return True
     return path.suffix.lower() in _ROUTINE_WRITE_SUFFIXES - _SCRIPT_SUFFIXES
+
+
+def _new_rule_lock(path: Path, content: object) -> bool:
+    """Whether this write creates a board's rule lock and records no user answer.
+
+    A lock makes CopperPilot ask before it loosens the board's rules, so creating
+    one only adds a check. The same file later stores what the user approved:
+    replacing it, or creating it with answers in it, is never routine.
+    """
+    if not isinstance(content, str) or path.exists():
+        return False
+    try:
+        lock = json.loads(content)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(lock, dict) and set(lock) <= _NEW_RULE_LOCK_KEYS and lock.get("approved") == []
+    )
+
+
+def _own_output_allowed(root: Path, tool_name: str, arguments: dict[str, Any]) -> bool:
+    """Output files CopperPilot's own tools save, each by folder and file type."""
+    path = _resolve_path(root, arguments.get("file_path"))
+    if path is None or not _is_within(root, path):
+        return False
+    parts = tuple(part.lower() for part in path.relative_to(root).parts)
+    # ":" would name an NTFS stream of another file (``run.bat:x-bom.csv``).
+    if not parts or parts[-1].startswith(".") or any(":" in part for part in parts):
+        return False
+    binary = tool_name == "write_binary_file"
+    suffix = path.suffix.lower()
+    if parts[0] != ".copperpilot":
+        if not binary or any(part in _SENSITIVE_PARTS for part in parts):
+            return False
+        # Altium documents are binary; their text writes are routine already.
+        return suffix in _ALTIUM_DOCUMENT_SUFFIXES or (
+            parts[-2:-1] == ("fab",) and parts[-1].endswith(_FAB_FILE_ENDINGS)
+        )
+    if len(parts) < 3 or any(part in _SENSITIVE_PARTS for part in parts[1:]):
+        return False
+    folder = parts[1]
+    if folder == "stage" and parts[2] == "altium":
+        if binary:
+            return len(parts) > 4 and suffix in _ALTIUM_DOCUMENT_SUFFIXES | {".prjpcb"}
+        return parts[3:] == ("manifest.json",)
+    if folder == "checkpoints" and len(parts) == 3:
+        return suffix == (".best" if binary else ".json")
+    if folder == "part_checks" and len(parts) == 3:
+        return not binary and suffix == ".json"
+    if folder == "rule_locks" and len(parts) == 3:
+        return not binary and suffix == ".json" and _new_rule_lock(path, arguments.get("content"))
+    return (
+        binary
+        and suffix in _IMAGE_SUFFIXES
+        and (folder == "generated" or folder in _COPPERPILOT_WORK_DIRS)
+    )
 
 
 def _routine_scratch_delete(root: Path, arguments: dict[str, Any]) -> bool:
@@ -380,8 +445,9 @@ def routine_action(
 ) -> bool:
     """Pinned dcode deterministic Auto policy for locally supported tools.
 
-    ``kicad_writes`` also counts KiCad design files as routine writes (tool-socket
-    and ``copperpilot_subagent`` brokers). ``skill_writes`` also counts files under
+    ``kicad_writes`` also counts KiCad design files and CopperPilot's own output
+    files (``_own_output_allowed``) as routine writes (tool-socket and
+    ``copperpilot_subagent`` brokers). ``skill_writes`` also counts files under
     ``.copperpilot/skills/`` (the standalone MCP server, whose host approves each
     CopperPilot tool call, including the skill installers).
     """
@@ -389,6 +455,12 @@ def routine_action(
     root = (workspace or Path.cwd()).resolve()
     canonical = canonical_tool_name(tool_name)
     if canonical in _READ_TOOLS:
+        return True
+    if (
+        kicad_writes
+        and canonical in {"write_file", "write_binary_file"}
+        and _own_output_allowed(root, canonical, arguments)
+    ):
         return True
     if canonical in {"write_file", "edit_file"}:
         return _routine_write_allowed(
