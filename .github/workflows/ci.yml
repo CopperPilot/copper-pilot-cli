@@ -29,7 +29,12 @@ jobs:
       - run: python -m ruff check src tests examples
       - run: python -m ty check src/copper_pilot_cli
       - run: python -m pytest -m "not live"
-      - run: python -m pip_audit . --skip-editable
+      # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940): an integer divide or modulo in
+      # Pillow's ImageMath can crash the process. Pillow <= 13.0.0 is affected
+      # and no fixed release exists. The CLI never loads ImageMath, which
+      # tests/test_pillow_exposure.py enforces. Remove this exception, and raise
+      # the Pillow floor in pyproject.toml, once a fixed Pillow is released.
+      - run: python -m pip_audit . --skip-editable --ignore-vuln GHSA-rr9w-vmjp-9cg9
       # agent-client-protocol ships an Apache-2.0 LICENSE file but declares no
       # license in its wheel metadata, so pip-licenses reports it as UNKNOWN.
       - run: >-

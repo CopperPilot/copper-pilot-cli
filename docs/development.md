@@ -38,7 +38,9 @@ pip install -e ".[dev]"
 | `make test` | `python -m pytest -m "not live"` |
 
 CI also runs `pip-audit`, `piplicenses` (fails on GPL/AGPL/UNKNOWN), a wheel
-build, and `copper-pilot --version` / `copper-pilot-cli --version`.
+build, and `copper-pilot --version` / `copper-pilot-cli --version`. Advisories
+that `pip-audit` ignores are listed in `.github/workflows/ci.yml`, each with its
+reason and when to remove it.
 Required CI covers every supported stable Python minor on Linux and the minimum
 supported minor on macOS and Windows. Python 3.15 is probed weekly, outside
 pull requests, by `.github/workflows/forward-python.yml`. When that scheduled
