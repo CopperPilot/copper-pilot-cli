@@ -181,7 +181,8 @@ _DEPENDENCY_FILES = frozenset(
 KICAD_DESIGN_NAMES = frozenset({"sym-lib-table", "fp-lib-table"})
 # CopperPilot work folders whose files are routine for tool-socket writes
 # (``kicad_writes``); ``.copperpilot/skills`` holds code and is not one.
-_COPPERPILOT_WORK_DIRS = frozenset({"tmp", "scratch", "notes", "plans", "references"})
+# ``design`` holds the server design pipeline's spec, plans and review reports.
+_COPPERPILOT_WORK_DIRS = frozenset({"tmp", "scratch", "notes", "plans", "references", "design"})
 
 _SENSITIVE_PARTS = frozenset(
     {
