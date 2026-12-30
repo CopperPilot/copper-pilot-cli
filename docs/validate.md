@@ -270,7 +270,7 @@ Builtin severities: ERC/DRC error → P1, warning → P2; parity error → P0,
 parity warning (field or value drift) → P1; unconnected items → P0; a board
 rule or net class below the fab limit → P1; a board rule left at 0 → P2.
 ERC/DRC violations are grouped by type: one finding per type with a count and
-up to 50 refs.
+up to 50 refs. Violations excluded in KiCad are not counted.
 
 ## MCP and Python
 

@@ -1322,6 +1322,44 @@ async def test_builtin_findings_group_and_map_severities(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_violations_excluded_in_kicad_are_not_counted(tmp_path) -> None:
+    make_project(tmp_path)
+
+    def excluded(kind: str) -> dict[str, Any]:
+        # As kicad-cli writes it: the severity stays, "excluded" marks it.
+        return {
+            "severity": "error",
+            "excluded": True,
+            "type": kind,
+            "description": "d",
+            "items": [],
+            "comment": "",
+        }
+
+    kicad = FakeKicad(
+        erc=[excluded("pin_not_connected")],
+        drc=[
+            excluded("clearance"),
+            {"severity": "warning", "type": "via_dangling", "description": "v", "items": []},
+        ],
+        parity=[excluded("footprint_symbol_mismatch")],
+        unconnected=[excluded("unconnected_items")],
+    )
+    outcome = await runner_for(
+        tmp_path,
+        options=RunOptions(only=["sch.erc", "pcb.drc", "pcb.parity"], gate=GateMode.FULL),
+        kicad=kicad,
+    ).run()
+    results = by_id(outcome.results)
+    assert results["sch.erc"].findings == []
+    assert results["sch.erc"].summary == "0 ERC entries"
+    assert [item.title for item in results["pcb.drc"].findings] == ["via_dangling: 1 violation(s)"]
+    assert results["pcb.drc"].summary == "1 DRC entries"
+    assert results["pcb.parity"].findings == []
+    assert results["pcb.parity"].summary == "0 parity, 0 unconnected"
+
+
+@pytest.mark.asyncio
 async def test_bom_fields_and_repo_paths(tmp_path) -> None:
     make_project(tmp_path)
     (tmp_path / "board" / "fp-lib-table").write_text(
