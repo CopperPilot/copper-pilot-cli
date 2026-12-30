@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -96,13 +97,18 @@ def acp_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("COPPER_PILOT_ACP_COMMAND", json.dumps([sys.executable, str(FAKE)]))
 
     async def run(
-        calls: list[dict[str, Any]], broker: LocalToolBroker, mode: CopperMode = CopperMode.AGENT
+        calls: list[dict[str, Any]],
+        broker: LocalToolBroker,
+        mode: CopperMode = CopperMode.AGENT,
+        on_start: Callable[[AcpSession], Awaitable[None]] | None = None,
     ) -> list[str]:
         selection = AgentSelection(provider=Provider.ACP)
         session = AcpSession(
             selection, workspace=tmp_path, proxy=AsyncMock(), broker=lambda: broker
         )
         try:
+            if on_start is not None:
+                await on_start(session)
             ctx = TurnContext(tmp_path, broker, mode, "thread", "turn")
             events = [e async for e in session.run_turn(json.dumps(calls), ctx)]
         finally:
@@ -224,8 +230,9 @@ async def test_ask_and_plan_mode_only_allow_reads_and_web(
 ) -> None:
     approver = Approver()
     broker = LocalToolBroker(tmp_path, mode=ApprovalMode.YOLO, approve=approver)
-    answers = await acp_agent(tool_calls(tmp_path), broker, mode)
-    assert answers == ["reject", "reject", "allow", "allow", "reject", "reject"]
+    search = {"kind": "search", "rawInput": {"pattern": "R1"}}  # the whole project
+    answers = await acp_agent([*tool_calls(tmp_path), search], broker, mode)
+    assert answers == ["reject", "reject", "allow", "allow", "reject", "reject", "allow"]
     assert not approver.requests
 
 
@@ -241,6 +248,84 @@ async def test_refusal_selects_the_agents_reject_option(acp_agent, tmp_path: Pat
     assert answers == ["no", "never", "cancelled"]
 
 
+async def test_interrupt_answers_pending_requests_cancelled(acp_agent, tmp_path: Path) -> None:
+    sessions: list[AcpSession] = []
+    prompts: list[ApprovalRequest] = []
+
+    async def keep(session: AcpSession) -> None:
+        sessions.append(session)
+
+    async def approve(request: ApprovalRequest) -> bool:
+        prompts.append(request)
+        await asyncio.sleep(0.05)  # the prompt is open; the other requests queue behind it
+        await sessions[0].interrupt()  # the user presses Esc during the first prompt
+        return False
+
+    broker = LocalToolBroker(tmp_path, mode=ApprovalMode.MANUAL, approve=approve)
+    edit = {"kind": "edit", "locations": [{"path": str(tmp_path / "a.txt")}]}
+    answers = await acp_agent([edit, edit, edit], broker, on_start=keep)
+    assert len(prompts) == 1
+    assert answers == ["cancelled", "cancelled", "cancelled"]
+
+
+async def test_request_after_interrupt_is_cancelled_without_a_prompt(tmp_path: Path) -> None:
+    approver = Approver()
+    broker = LocalToolBroker(tmp_path, mode=ApprovalMode.YOLO, approve=approver)
+    selection = AgentSelection(provider=Provider.ACP)
+    session = AcpSession(selection, workspace=tmp_path, proxy=AsyncMock(), broker=lambda: broker)
+    session.context = TurnContext(tmp_path, broker, CopperMode.AGENT, "thread", "turn")
+    await session.interrupt()
+    params = {
+        "toolCall": {"toolCallId": "late", "kind": "read"},
+        "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+    }
+    # Even an action YOLO allows is answered "cancelled" once the turn is interrupted.
+    answer = await session.permission("session/request_permission", params)
+    assert answer == {"outcome": {"outcome": "cancelled"}}
+    assert not approver.requests
+
+
+async def test_queued_request_of_an_ended_turn_shows_no_prompt(tmp_path: Path) -> None:
+    release = asyncio.Event()
+    prompts: list[str] = []
+
+    async def approve(request: ApprovalRequest) -> bool:
+        prompts.append(request.tool_call_id)
+        await release.wait()
+        return True
+
+    broker = LocalToolBroker(tmp_path, mode=ApprovalMode.MANUAL, approve=approve)
+    selection = AgentSelection(provider=Provider.ACP)
+    session = AcpSession(selection, workspace=tmp_path, proxy=AsyncMock(), broker=lambda: broker)
+    session.context = TurnContext(tmp_path, broker, CopperMode.AGENT, "thread", "turn-1")
+
+    def request(call_id: str) -> Any:
+        params = {
+            "toolCall": {"toolCallId": call_id, "kind": "edit", "locations": [{"path": "a"}]},
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}],
+        }
+        return asyncio.create_task(session.permission("session/request_permission", params))
+
+    first, queued = request("first"), request("queued")
+    await asyncio.sleep(0.01)  # "first" is prompting, "queued" waits for the lock
+    # That turn ends and the next starts (with a clear interrupt flag) before the user answers.
+    session.context = TurnContext(tmp_path, broker, CopperMode.AGENT, "thread", "turn-2")
+    release.set()
+    cancelled = {"outcome": {"outcome": "cancelled"}}
+    assert await first == cancelled
+    assert await queued == cancelled
+    assert prompts == ["first"]
+
+
+async def test_next_turn_is_not_cancelled(acp_agent, tmp_path: Path) -> None:
+    approver = Approver()
+    broker = LocalToolBroker(tmp_path, mode=ApprovalMode.MANUAL, approve=approver)
+    calls = tool_calls(tmp_path)
+    # An interrupt before the turn starts (the last turn's Esc) must not cancel it.
+    answers = await acp_agent(calls, broker, on_start=AcpSession.interrupt)
+    check(calls, answers, approver, "ask ask allow allow ask ask")
+
+
 @pytest.mark.parametrize(
     ("call", "expected"),
     [
@@ -252,10 +337,18 @@ async def test_refusal_selects_the_agents_reject_option(acp_agent, tmp_path: Pat
         ({"kind": "execute", "rawInput": {"command": ["make", {"x": 1}]}}, ("other", None)),
         ({"kind": "execute", "rawInput": {"command": [None]}}, ("other", None)),
         ({"kind": "execute", "rawInput": {"command": ["rm", 5]}}, ("other", None)),
-        ({"kind": "search", "rawInput": {"pattern": "R1"}}, ("other", None)),
+        ({"kind": "search", "rawInput": {"pattern": "R1"}}, ("read", None)),
+        ({"kind": "read", "locations": [], "rawInput": {"path": None}}, ("read", None)),
+        ({"kind": "edit", "rawInput": {"oldString": "a"}}, ("other", None)),
         ({"kind": "read", "locations": [{"line": 3}]}, ("other", None)),
         ({"kind": "read", "locations": [{"path": "a"}, {}]}, ("other", None)),
         ({"kind": "read", "locations": "a"}, ("other", None)),
+        ({"kind": "read", "locations": {}}, ("other", None)),
+        ({"kind": "read", "locations": ""}, ("other", None)),
+        ({"kind": "read", "locations": False}, ("other", None)),
+        ({"kind": "read", "locations": None}, ("read", None)),
+        ({"kind": "read", "rawInput": "/etc/shadow"}, ("other", None)),
+        ({"kind": "edit", "locations": [{"path": "a"}], "rawInput": ["/x"]}, ("other", None)),
         ({"kind": "edit", "locations": [{"path": 5}]}, ("other", None)),
         ({"kind": "edit", "rawInput": {"filePath": "a.txt"}}, ("edit", "a.txt")),
         ({"kind": "edit", "locations": [{"path": "a"}, {"path": "../b"}]}, ("edit", "../b")),

@@ -116,7 +116,9 @@ _ACP_KINDS: dict[str, ActionKind] = {
 def acp_action(call: dict[str, Any], workspace: Path) -> AgentAction:
     """An ACP ``toolCall`` (kind, locations, rawInput), classified for ``agent_policy``.
 
-    A request without a usable command or path is "other", which Auto asks about.
+    A read or search with no path at all searches the project, like Claude's Grep
+    without a path. Any other request without a usable command or path, or with a
+    malformed one, is "other", which Auto asks about.
     """
     kind = call.get("kind")
     kind = _ACP_KINDS.get(kind, "other") if isinstance(kind, str) else "other"
@@ -130,11 +132,14 @@ def acp_action(call: dict[str, Any], workspace: Path) -> AgentAction:
             return AgentAction("other")
         return AgentAction("execute", command)
     if kind in ("read", "edit"):
-        locations = call.get("locations") or []
-        if not isinstance(locations, list):
-            return AgentAction("other")
+        locations = call.get("locations")
+        locations = [] if locations is None else locations
+        if not isinstance(locations, list) or not isinstance(call.get("rawInput"), dict | None):
+            return AgentAction("other")  # malformed: we cannot see its paths
         paths = [loc.get("path") if isinstance(loc, dict) else None for loc in locations]
         paths += [raw[key] for key in ("file_path", "filePath", "path") if raw.get(key) is not None]
+        if not paths and kind == "read":
+            return AgentAction("read")
         if not paths or not all(isinstance(path, str) and path for path in paths):
             return AgentAction("other")
         # Judge the request by its first path outside the workspace, if any.
@@ -193,6 +198,8 @@ class AcpSession(AgentSession):
         self.queue = TurnQueue()
         # Agents can ask in parallel; the user sees one prompt at a time.
         self._permission_lock = asyncio.Lock()
+        # Set by interrupt(): pending permission requests are answered "cancelled".
+        self._cancelled = False
 
     @property
     def alive(self) -> bool:
@@ -249,7 +256,11 @@ class AcpSession(AgentSession):
             return next((o["optionId"] for o in params["options"] if o["kind"] == kind), None)
 
         allow = option("allow_once")
-        if allow and await self._approved(ctx, call):
+        approved = bool(allow) and await self._approved(ctx, call)
+        if self._cancelled or self.context is not ctx:
+            # Interrupted while it waited: the turn is over, the action was not refused.
+            return {"outcome": {"outcome": "cancelled"}}
+        if approved:
             return {"outcome": {"outcome": "selected", "optionId": allow}}
         reject = option("reject_once") or option("reject_always")
         if reject:
@@ -266,6 +277,8 @@ class AcpSession(AgentSession):
         if not ctx.broker.has_approver:
             return False
         async with self._permission_lock:
+            if self._cancelled or self.context is not ctx:
+                return False  # no prompt for a cancelled turn; permission() answers it
             return await ctx.broker.approve(approval_request(call, action, outside))
 
     def update(self, method: str, params: Any) -> None:
@@ -292,6 +305,7 @@ class AcpSession(AgentSession):
     async def run_turn(self, prompt: str, context: TurnContext) -> AsyncIterator[CopperEvent]:
         await self.start()
         self.context = context
+        self._cancelled = False
         self.queue = TurnQueue()
         self.proxy.emit = self.queue.put
         # ACP agents can persist prompts. Keep the private guide out of their history.
@@ -340,6 +354,7 @@ class AcpSession(AgentSession):
                 await self.aclose()
 
     async def interrupt(self) -> None:
+        self._cancelled = True
         if self.sid:
             await self.rpc.notify("session/cancel", {"sessionId": self.sid})
 

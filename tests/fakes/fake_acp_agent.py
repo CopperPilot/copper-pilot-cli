@@ -36,6 +36,8 @@ def ask(calls: list[dict[str, Any]]) -> list[str]:
         send(id=1000 + index, method="session/request_permission", params=params)
     answers: dict[int, str] = {}
     while len(answers) < len(calls) and (reply := read()) is not None:
+        if "id" not in reply:
+            continue  # a notification, e.g. session/cancel
         outcome = (reply.get("result") or {}).get("outcome") or {}
         answers[reply["id"] - 1000] = outcome.get("optionId") or outcome.get("outcome")
     return [answers[index] for index in range(len(calls))]
