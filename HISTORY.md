@@ -4,6 +4,58 @@ Changelog
 
 (unreleased)
 ------------
+- Merge pull request #127 from
+  CopperPilot/docs/orcad_allegro_30_dec_2026. [Aditya]
+
+  Name OrCAD and Allegro in the README and package metadata
+- Name OrCAD and Allegro in the README and package metadata. [AdityaNG,
+  Claude Opus 5.6]
+- Merge pull request #125 from CopperPilot/fix/output-files-over-
+  mcp-29-dec-2026. [Aditya]
+
+  Save CopperPilot's fab files, images and Altium edits under Auto
+- Merge remote-tracking branch 'origin/main' into fix/output-files-over-
+  mcp-29-dec-2026. [AdityaNG]
+- Merge pull request #124 from CopperPilot/fix/design-folder-
+  writes-29-dec-2026. [Aditya]
+
+  Accept CopperPilot's writes to .copperpilot/design under Auto
+- Merge main (Pillow advisory exception) [AdityaNG]
+- Accept CopperPilot's writes to .copperpilot/design under Auto.
+  [AdityaNG, Claude Opus 5.6]
+
+  The server's design pipeline saves its review reports and routing plan in
+  .copperpilot/design. The Auto policy did not list that folder, so over MCP
+  the writes were refused and review_design and routing_plan failed.
+- Merge main (Pillow advisory exception) [AdityaNG]
+- Merge pull request #126 from CopperPilot/ci/ignore-pillow-imagemath-
+  advisory-29-dec-2026. [Aditya]
+
+  Ignore Pillow's ImageMath advisory in CI until a fix is released
+- Ignore Pillow's ImageMath advisory in pip-audit until a fix is
+  released. [AdityaNG, Claude Opus 5.6]
+
+  GHSA-rr9w-vmjp-9cg9 has no fixed Pillow, so pip-audit fails every pull
+  request. The CLI never loads ImageMath; a new test keeps it that way. Also
+  wait for focus in the ask-user modal test, which failed once on Windows.
+- Save CopperPilot's own output files under Auto on the tool socket.
+  [AdityaNG, Claude Opus 5.6]
+
+  Over copper-pilot mcp nobody can answer a prompt, so export_fab_files,
+  generate_schematic_image and every Altium edit lost their output: Auto never
+  handled write_binary_file, and the .copperpilot folders for Altium staging,
+  checkpoints, part checks and rule locks were not on its list.
+
+  Allow these by folder plus file type. A rule lock is only allowed when it is
+  new and holds no user answer; the fab account consent file stays refused.
+
+
+1.0.9 (2026-12-18)
+------------------
+- Merge pull request #110 from CopperPilot/release/v1.0.9. [Aditya]
+
+  Release 1.0.9
+- Release: version 1.0.9 🚀 [AdityaNG]
 - Merge pull request #109 from CopperPilot/feat/local-providers-dec18.
   [Aditya]
 
