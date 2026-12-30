@@ -184,7 +184,7 @@ class Runner:
         self.snapshot_root = snapshot_root
         self.profile_name, self.profile = config.profile(options.profile)
         self.results: dict[str, CheckResult] = {}
-        self.out_dir = options.out_dir or workspace / ".copperpilot" / "validate"
+        self.out_dir = (options.out_dir or workspace / ".copperpilot" / "validate").resolve()
         self.cache_dir = self.out_dir / "cache"
         self.run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
         self.run_dir = self.out_dir / "runs" / self.run_id

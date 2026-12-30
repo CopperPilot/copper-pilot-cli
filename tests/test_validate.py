@@ -590,6 +590,14 @@ def test_extract_last_json_block_and_parse() -> None:
     assert findings[0].title == "C = 22 uF * 0.8" and findings[0].detail == "a_b"
 
 
+def test_relative_report_directory_is_resolved_before_kicad_changes_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    runner = runner_for(workspace, options=RunOptions(out_dir=Path("reports")))
+    assert runner.run_dir.parent == tmp_path / "reports" / "runs"
+
+
 def test_fan_out_collapses_identical_parts_and_skips_dnp() -> None:
     index = build_index(NETLIST, json.dumps(PROJECT), PCB)
     config = build_config(packaged_default_raw())
