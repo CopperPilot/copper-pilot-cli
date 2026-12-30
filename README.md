@@ -148,8 +148,8 @@ ready message for `copper-pilot --mode agent`. Exit codes: 0 pass, 1 fail,
 ## Use from Claude Code, Cursor, or Codex (MCP)
 
 `copper-pilot mcp` gives any MCP host CopperPilot's design tools: about 160
-tools to read, edit and check schematics, PCBs and libraries (KiCad and
-Altium), run ERC/DRC and the autorouter, and research parts, plus
+tools to read, edit and check schematics, PCBs and libraries (KiCad, Altium,
+OrCAD and Allegro), run ERC/DRC and the autorouter (KiCad), and research parts, plus
 CopperPilot's playbook and the optional `copperpilot_subagent` (a hosted
 CopperPilot turn). Your agent does the design work with them, the same way
 it does when the CopperPilot app runs it as a Claude Agent.

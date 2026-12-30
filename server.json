@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.CopperPilot/copper-pilot-cli",
   "title": "CopperPilot",
-  "description": "AI PCB design: 160 tools to design, edit, route and check KiCad and Altium boards",
+  "description": "AI PCB design: 160 tools to design, edit, route and check KiCad, Altium and OrCAD boards",
   "version": "1.0.8",
   "websiteUrl": "https://copperpilot.ai/mcp",
   "repository": {
