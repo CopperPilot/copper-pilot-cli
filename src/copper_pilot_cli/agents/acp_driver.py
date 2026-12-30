@@ -3,12 +3,19 @@
 import asyncio
 import json
 import os
+import shlex
 import shutil
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
 from copper_pilot_cli.agents import AgentSelection, Provider, errors
+from copper_pilot_cli.agents.approval import (
+    ActionKind,
+    AgentAction,
+    agent_policy,
+    inside_workspace,
+)
 from copper_pilot_cli.agents.catalog import AgentModel
 from copper_pilot_cli.agents.claude_driver import AgentStatus
 from copper_pilot_cli.agents.codex_driver import mcp_server_config
@@ -93,6 +100,74 @@ async def acp_models(provider: Provider) -> list[AgentModel]:
         await rpc.aclose()
 
 
+# ACP tool kinds. fetch (web access) and think (the agent's own reasoning) change
+# no files and are always allowed, like Claude's web tools. The rest (delete,
+# move, switch_mode, other) are "other".
+_ACP_KINDS: dict[str, ActionKind] = {
+    "read": "read",
+    "search": "read",
+    "edit": "edit",
+    "execute": "execute",
+    "fetch": "free",
+    "think": "free",
+}
+
+
+def acp_action(call: dict[str, Any], workspace: Path) -> AgentAction:
+    """An ACP ``toolCall`` (kind, locations, rawInput), classified for ``agent_policy``.
+
+    A request without a usable command or path is "other", which Auto asks about.
+    """
+    kind = call.get("kind")
+    kind = _ACP_KINDS.get(kind, "other") if isinstance(kind, str) else "other"
+    raw = call.get("rawInput")
+    raw = raw if isinstance(raw, dict) else {}
+    if kind == "execute":
+        command = raw.get("command")
+        if isinstance(command, list) and all(isinstance(part, str) for part in command):
+            command = shlex.join(command)
+        if not isinstance(command, str) or not command.strip():
+            return AgentAction("other")
+        return AgentAction("execute", command)
+    if kind in ("read", "edit"):
+        locations = call.get("locations") or []
+        if not isinstance(locations, list):
+            return AgentAction("other")
+        paths = [loc.get("path") if isinstance(loc, dict) else None for loc in locations]
+        paths += [raw[key] for key in ("file_path", "filePath", "path") if raw.get(key) is not None]
+        if not paths or not all(isinstance(path, str) and path for path in paths):
+            return AgentAction("other")
+        # Judge the request by its first path outside the workspace, if any.
+        target = next((path for path in paths if not inside_workspace(workspace, path)), paths[0])
+        return AgentAction(kind, target)
+    return AgentAction(kind)
+
+
+def approval_request(
+    call: dict[str, Any], action: AgentAction, outside: str | None
+) -> ApprovalRequest:
+    """The prompt for a classified ACP request, shown like the CLI's own tools."""
+    title = str(call.get("title") or "")
+    raw = call.get("rawInput")
+    raw = raw if isinstance(raw, dict) else {}
+    if action.kind == "execute":
+        name, arguments = "execute", {"command": action.target}
+    elif action.kind == "edit":
+        name, arguments = "edit_file", {**raw, "file_path": action.target}
+    elif action.kind == "read":
+        name, arguments = "read_file", {"file_path": action.target}
+    else:
+        name, arguments = title or str(call.get("kind") or "tool"), raw
+    return ApprovalRequest(
+        tool_call_id=str(call.get("toolCallId") or ""),
+        tool_name=name,
+        arguments=arguments,
+        reason=f"Outside the workspace: {outside}" if outside else title or "ACP agent request",
+        canonical_name=name,
+        outside_workspace=outside,
+    )
+
+
 class AcpSession(AgentSession):
     def __init__(
         self,
@@ -116,6 +191,8 @@ class AcpSession(AgentSession):
         self.sid = ""
         self.context: TurnContext | None = None
         self.queue = TurnQueue()
+        # Agents can ask in parallel; the user sees one prompt at a time.
+        self._permission_lock = asyncio.Lock()
 
     @property
     def alive(self) -> bool:
@@ -163,25 +240,33 @@ class AcpSession(AgentSession):
         if method != "session/request_permission":
             raise MethodNotFound
         ctx = self.context
-        call = params.get("toolCall", {})
-        once = next((o for o in params["options"] if o["kind"] == "allow_once"), None)
-        if (
-            once
-            and ctx
-            and ctx.mode == CopperMode.AGENT
-            and ctx.broker.has_approver
-            and await ctx.broker.approve(
-                ApprovalRequest(
-                    tool_call_id=call["toolCallId"],
-                    tool_name="execute",
-                    arguments={"command": call.get("title", ""), "input": call.get("rawInput")},
-                    reason="ACP agent requests permission",
-                    canonical_name="execute",
-                )
-            )
-        ):
-            return {"outcome": {"outcome": "selected", "optionId": once["optionId"]}}
+        if ctx is None:
+            # No turn running (it ended or was cancelled): ACP's answer is "cancelled".
+            return {"outcome": {"outcome": "cancelled"}}
+        call = params.get("toolCall") or {}
+
+        def option(kind: str) -> str | None:
+            return next((o["optionId"] for o in params["options"] if o["kind"] == kind), None)
+
+        allow = option("allow_once")
+        if allow and await self._approved(ctx, call):
+            return {"outcome": {"outcome": "selected", "optionId": allow}}
+        reject = option("reject_once") or option("reject_always")
+        if reject:
+            return {"outcome": {"outcome": "selected", "optionId": reject}}
         return {"outcome": {"outcome": "cancelled"}}
+
+    async def _approved(self, ctx: TurnContext, call: dict[str, Any]) -> bool:
+        action = acp_action(call, self.workspace)
+        if ctx.mode is not CopperMode.AGENT and action.kind not in ("free", "read"):
+            return False  # Ask and Plan mode: only reads, fetch and think.
+        decision, outside = agent_policy(ctx.broker, self.workspace, action)
+        if decision == "allow":
+            return True
+        if not ctx.broker.has_approver:
+            return False
+        async with self._permission_lock:
+            return await ctx.broker.approve(approval_request(call, action, outside))
 
     def update(self, method: str, params: Any) -> None:
         if method != "session/update" or params.get("sessionId") != self.sid or not self.context:

@@ -191,6 +191,14 @@ reaches CopperPilot:
 | Anything outside the workspace | ask | ask, unless dangerous shell is auto-allowed | allowed |
 | `AskUserQuestion` | question prompt | question prompt | question prompt |
 
+ACP agents (OpenCode, Antigravity, `COPPER_PILOT_ACP_COMMAND`) follow the same
+table for their permission requests, by tool kind: `read` and `search` are
+reads, `edit` is an edit and `execute` is shell. `fetch` (web access) and
+`think` (the agent's own reasoning) change no files and are always allowed, as
+web is for Claude. Other kinds, and requests without a path or command, ask
+unless YOLO. In Ask and Plan mode only reads, `fetch` and `think` are allowed.
+A refusal selects the agent's reject option.
+
 Codex turns use T3 Code's mapping: Manual → `untrusted` approvals with a
 read-only sandbox, Auto → `on-request` with a workspace-write sandbox, YOLO →
 full access; its approval, permission and user-input requests open the same
