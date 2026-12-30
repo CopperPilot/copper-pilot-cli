@@ -351,7 +351,7 @@ async def test_thread_picker_starts_on_list_and_supports_keyboard_selection(
     monkeypatch.setattr(copper_widgets_module, "list_threads", threads)
     app = CopperPilotApp(FakeRuntime(), LocalToolBroker(tmp_path), tmp_path, "thread")
     async with app.run_test(size=(100, 40)) as pilot:
-        resume = asyncio.create_task(app.action_resume_thread())
+        await pilot.press("ctrl+r")
         await _wait_until(
             pilot,
             lambda: (
@@ -367,8 +367,38 @@ async def test_thread_picker_starts_on_list_and_supports_keyboard_selection(
         await pilot.press("tab")
         assert app.screen.query_one("#thread-filter", Input).has_focus
         await pilot.press("shift+tab", "enter")
-        await resume
-        assert app.thread_id == "resumed-thread"
+        await _wait_until(pilot, lambda: app.thread_id == "resumed-thread")
+        assert not isinstance(app.screen, ThreadSelectorScreen)
+
+
+@pytest.mark.asyncio
+async def test_ctrl_r_picker_can_be_dismissed_and_reopened(tmp_path, monkeypatch) -> None:
+    async def threads(**_kwargs):
+        return [
+            {
+                "thread_id": "other",
+                "message_count": 1,
+                "updated_at": "2026-10-14",
+                "initial_prompt": "Other",
+            }
+        ]
+
+    monkeypatch.setattr(copper_widgets_module, "list_threads", threads)
+    app = CopperPilotApp(FakeRuntime(), LocalToolBroker(tmp_path), tmp_path, "thread")
+    async with app.run_test(size=(100, 40)) as pilot:
+        await pilot.press("ctrl+r")
+        await _wait_until(pilot, lambda: isinstance(app.screen, ThreadSelectorScreen))
+        # A second press while the picker is open does not stack another one.
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert isinstance(app.screen, ThreadSelectorScreen)
+        await pilot.press("escape")
+        await _wait_until(pilot, lambda: not isinstance(app.screen, ThreadSelectorScreen))
+        assert app.thread_id == "thread"
+        await pilot.press("ctrl+r")
+        await _wait_until(pilot, lambda: isinstance(app.screen, ThreadSelectorScreen))
+        await pilot.press("escape")
+        await _wait_until(pilot, lambda: not isinstance(app.screen, ThreadSelectorScreen))
 
 
 @pytest.mark.asyncio
@@ -905,9 +935,8 @@ async def test_resume_updates_checkpoint_and_hosted_conversation_identity(tmp_pa
 
     app._wait_for_modal = select_thread
     async with app.run_test(size=(100, 30)) as pilot:
-        await app.action_resume_thread()
-        await pilot.pause()
-        assert app.thread_id == "resumed-thread"
+        app.action_resume_thread()
+        await _wait_until(pilot, lambda: app.thread_id == "resumed-thread")
         assert runtime.agent.conversation_id == "resumed-thread"
 
 
