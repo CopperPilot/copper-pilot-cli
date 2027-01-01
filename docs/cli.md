@@ -514,7 +514,10 @@ copper-pilot auth [login|logout|status] [--json]
 
 Credentials are written to `~/.copper-pilot/.state/auth.json`. On POSIX the
 parent directory is mode `0700` and the file is mode `0600`. Override the home
-directory with `COPPER_PILOT_CLI_HOME`.
+directory with `COPPER_PILOT_CLI_HOME`. Next to it, `account.json` remembers
+which account the login belongs to, as an opaque id without the email address;
+chats are saved with that id. It is a cache: nothing fails without it, and
+`logout` deletes it.
 
 With `--json` each action prints JSON lines for other programs: `login --json [--force]
 [--no-browser]` reports `starting`, `waiting` (with the page to open and when it expires) and the
