@@ -15,7 +15,8 @@ import pytest
 from acp_fakes import CREDENTIAL, RecordingClient, cancelled
 
 from copper_pilot_cli import approval_detail, copper_acp, deepagents_tools
-from copper_pilot_cli.agents.runtime import BridgeBroker, save_agent_plan
+from copper_pilot_cli.agents import Provider
+from copper_pilot_cli.agents.runtime import BridgeBroker, save_agent_plan, set_plan_status
 from copper_pilot_cli.agents.tool_proxy import ToolProxy
 from copper_pilot_cli.approval_detail import MAX_COMMAND_BYTES, NotShowable, describe_action
 from copper_pilot_cli.copper_acp import CopperAcpAgent
@@ -427,7 +428,6 @@ def test_describe_action_limits(board: Path, monkeypatch: pytest.MonkeyPatch) ->
 def test_own_files_never_follow_a_link_out_of_the_workspace(board: Path, tmp_path: Path) -> None:
     from acp import RequestError
 
-    from copper_pilot_cli.agents import Provider
     from copper_pilot_cli.agents.errors import AgentError
 
     outside = tmp_path / "outside"
@@ -438,3 +438,164 @@ def test_own_files_never_follow_a_link_out_of_the_workspace(board: Path, tmp_pat
     with pytest.raises(AgentError):
         save_agent_plan(board, "# Plan", Provider.CLAUDE)
     assert list(outside.iterdir()) == []
+
+
+@posix_only
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("tool", ["write", "edit", "write_binary_file", "delete"])
+@pytest.mark.parametrize("swapped", ["file", "folder"])
+async def test_link_put_there_after_the_last_check_is_not_followed(
+    strict,
+    board: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    swapped: str,
+    existing: bool,
+) -> None:
+    """The write itself goes to the approved file or nowhere."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "a.txt"
+    target = board / "sub" / "a.txt"
+    target.parent.mkdir()
+    if existing:
+        victim.write_text("old", encoding="utf-8")
+        target.write_text("old", encoding="utf-8")
+    real = deepagents_tools.changed_since
+
+    def check_then_swap(workspace: Path, detail: Any) -> str | None:
+        found = real(workspace, detail)
+        if not target.is_symlink() and not target.parent.is_symlink():
+            if swapped == "file":
+                target.unlink(missing_ok=True)
+                target.symlink_to(victim)
+            else:
+                target.parent.rename(board / "moved")
+                target.parent.symlink_to(outside, target_is_directory=True)
+        return found
+
+    monkeypatch.setattr(deepagents_tools, "changed_since", check_then_swap)
+    _client, broker = await strict()
+    arguments = {
+        "write": {"content": "new"},
+        "edit": {"old_string": "old", "new_string": "new"},
+        "write_binary_file": {"data": "bmV3"},
+        "delete": {},
+    }[tool]
+    try:
+        result = await broker.execute(call(tool, file_path="sub/a.txt", **arguments))
+    except ToolRejected as exc:
+        assert "changed while the approval was open" in str(exc)
+    else:
+        assert "not found" in result["error"]  # edit or delete of a file that is not there
+    assert victim.exists() is existing
+    if existing:
+        assert victim.read_text(encoding="utf-8") == "old"
+    assert sorted(item.name for item in outside.iterdir()) == (["a.txt"] if existing else [])
+
+
+@posix_only
+async def test_outside_read_returns_only_the_approved_file(
+    strict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "Device.kicad_sym"
+    library.write_text("(kicad_symbol_lib)", encoding="utf-8")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("private", encoding="utf-8")
+    real = deepagents_tools.changed_since
+
+    def check_then_swap(workspace: Path, detail: Any) -> str | None:
+        found = real(workspace, detail)
+        library.unlink()
+        library.symlink_to(secret)
+        return found
+
+    monkeypatch.setattr(deepagents_tools, "changed_since", check_then_swap)
+    _client, broker = await strict()
+    with pytest.raises(ToolRejected, match="changed while"):
+        await broker.execute(call("read", file_path=str(library), external=True))
+
+
+@posix_only
+@pytest.mark.parametrize("mode", list(ApprovalMode))
+async def test_library_name_does_not_open_other_files(
+    board: Path, tmp_path: Path, mode: ApprovalMode
+) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("private", encoding="utf-8")
+    (board / "part.kicad_sym").symlink_to(secret)
+    asked: list[ApprovalRequest] = []
+
+    async def approve(request: ApprovalRequest) -> bool:
+        asked.append(request)
+        return True
+
+    for strict_profile in (True, False):
+        broker = LocalToolBroker(board, mode=mode, approve=approve, strict=strict_profile)
+        for tool in ("read", "read_binary_file"):
+            with pytest.raises(ToolRejected, match="outside the workspace"):
+                await broker.execute(call(tool, file_path="part.kicad_sym", external=True))
+    assert asked == []
+
+
+async def test_if_match_is_checked_before_asking(strict, board: Path) -> None:
+    client, broker = await strict()
+    request = call("write", file_path="main.kicad_sch", content="new")
+    stale = request.model_copy(update={"if_match": "0" * 64})
+    assert (await broker.execute(stale))["code"] == deepagents_tools.FILE_CHANGED_CODE
+    assert client.permissions == []
+    digest = hashlib.sha256((board / "main.kicad_sch").read_bytes()).hexdigest()
+    result = await broker.execute(request.model_copy(update={"if_match": digest}))
+    assert result["content_sha256"] == hashlib.sha256(b"new").hexdigest()
+
+
+async def test_used_call_id_does_not_answer_for_another_action(strict, board: Path) -> None:
+    client, broker = await strict()
+    await broker.execute(call("write", "same", file_path="a.md", content="one"))
+    await broker.execute(call("write", "same", file_path="b.md", content="two"))
+    await broker.execute(call("write", "same", file_path="a.md", content="three"))
+    assert (board / "a.md").read_text(encoding="utf-8") == "three"
+    assert (board / "b.md").read_text(encoding="utf-8") == "two"
+    assert len(client.permissions) == 3
+    once = call("write", "same", file_path="a.md", content="one")
+    (board / "a.md").unlink()
+    await broker.execute(once, replay=False)
+    assert (board / "a.md").exists()
+
+
+async def test_bridge_forgets_answers_between_turns(board: Path) -> None:
+    broker = LocalToolBroker(board, mode=ApprovalMode.YOLO)
+    bridge = BridgeBroker(lambda: broker)
+    request = call("write", file_path="a.md", content="x")
+    await bridge.execute(request)
+    (board / "a.md").unlink()
+    await bridge.execute(request)
+    assert not (board / "a.md").exists()  # sent again in the same turn
+    bridge.begin_turn()
+    await bridge.execute(request)
+    assert (board / "a.md").exists()
+
+
+@posix_only
+def test_plan_is_not_written_through_a_dangling_link(board: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    plans = board / ".copperpilot" / "plans"
+    plans.mkdir(parents=True)
+    (plans / "design.plan.md").symlink_to(outside)
+    relative, _ = save_agent_plan(board, "# Design\nPlace U1.", Provider.CLAUDE)
+    assert relative.endswith("design-2.plan.md")
+    assert not outside.exists()
+    # The status line of a plan that became a link is left alone.
+    outside.write_text("overall_status: open\n", encoding="utf-8")
+    set_plan_status(board, ".copperpilot/plans/design.plan.md", "running")
+    assert outside.read_text(encoding="utf-8") == "overall_status: open\n"
+
+
+def test_every_shown_argument_has_the_same_limit(board: Path) -> None:
+    big = "d" * (approval_detail.MAX_ARGUMENT_BYTES + 1)
+    for tool in ("write_file", "edit_file", "delete", "read_file", "mcp:x"):
+        with pytest.raises(NotShowable, match="over the limit"):
+            describe_action(board, tool, {"file_path": "a.md", "note": big})
+    # File content is the exception: shown shortened, covered by the hash.
+    assert describe_action(board, "write_file", {"file_path": "a.md", "content": big})

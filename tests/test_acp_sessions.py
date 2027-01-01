@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,7 @@ from copper_pilot_cli import acp_sessions, copper_acp, sessions
 from copper_pilot_cli.copper_account import account_id, remember_account
 from copper_pilot_cli.copper_acp import CopperAcpAgent
 from copper_pilot_cli.copper_auth import save_credential
+from copper_pilot_cli.copper_config import paths
 from copper_pilot_cli.copper_protocol import ChatRequest, CopperEvent, EventKind
 from copper_pilot_cli.copper_workspace import discover_workspace
 from copper_pilot_cli.turn_journal import JournalStore, TurnJournal
@@ -69,9 +71,7 @@ def sign_in(monkeypatch: pytest.MonkeyPatch, email: str | None) -> None:
     if email is not None:
         remember_account(CREDENTIAL, {"user_email": email})
     else:
-        from copper_pilot_cli.copper_account import forget_account
-
-        forget_account()
+        (paths().state / "account.json").unlink(missing_ok=True)
 
 
 async def connect(*, opt_in: bool = True) -> CopperAcpAgent:
@@ -203,7 +203,7 @@ async def test_chats_from_an_older_cli_have_no_known_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sign_in(monkeypatch, None)
-    session = await chat(await connect(), tmp_path)
+    session = await chat(await connect(opt_in=False), tmp_path)
     sign_in(monkeypatch, YOU)
     agent = await connect()
     assert own((await agent.list_sessions()).sessions[0])["owner"] == "unknown"
@@ -220,6 +220,39 @@ async def test_without_the_opt_in_loading_is_as_before(
     assert (await agent.new_session(cwd=str(tmp_path))).field_meta is None
     loaded = await agent.load_session(cwd=str(board(tmp_path / "x")), session_id=session)
     assert loaded is not None and loaded.field_meta is None
+
+
+async def test_a_session_opened_offline_is_not_taken_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted: type[Hosted]
+) -> None:
+    sign_in(monkeypatch, None)
+    agent = await connect()
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    # No turn without an owner: the chat could not be told apart afterwards.
+    assert await code_of(say(agent, session, "hi")) == (-32602, "account_unknown")
+    assert hosted.requests == [] and await ids(agent) == []
+    # Somebody else signs in.
+    save_credential(replace(CREDENTIAL, api_key="cf_live_other"))
+    sign_in(monkeypatch, YOU)
+    assert await code_of(say(agent, session, "hi")) == (-32602, "not_owner")
+    # Online again with the login it was opened with: it belongs to that account now.
+    save_credential(CREDENTIAL)
+    sign_in(monkeypatch, ME)
+    await say(agent, session, "hi")
+    assert own((await agent.list_sessions()).sessions[0])["owner"] == "verified"
+    sign_in(monkeypatch, YOU)
+    assert await code_of(say(agent, session, "hi")) == (-32602, "not_owner")
+
+
+async def test_a_chat_that_moved_is_listed_under_its_new_folder(tmp_path: Path) -> None:
+    old, new = board(tmp_path / "old"), board(tmp_path / "new")
+    plain = await connect(opt_in=False)
+    session = await chat(plain, old)
+    await plain.load_session(cwd=str(new), session_id=session)
+    await say(plain, session, "here now")
+    agent = await connect()
+    assert await ids(agent, cwd=str(new)) == [session]
+    assert await ids(agent, cwd=str(old)) == []
 
 
 # ------------------------------------------------------------- delete and close
@@ -254,6 +287,102 @@ async def test_a_running_turn_blocks_delete_and_load_but_not_close(
     assert await ids(agent) == [session], "closing keeps the saved chat"
     with pytest.raises(RequestError):
         await agent.close_session(session)
+
+
+async def test_two_prompts_at_once_start_one_turn(tmp_path: Path, hosted: type[Hosted]) -> None:
+    agent = await connect()
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    answers = await asyncio.gather(
+        say(agent, session, "one"), say(agent, session, "two"), return_exceptions=True
+    )
+    assert len(hosted.requests) == 1
+    refused = [item for item in answers if isinstance(item, RequestError)]
+    assert [item.data["code"] for item in refused] == ["session_busy"]
+    assert agent.sessions[session].busy is False
+    await say(agent, session, "three")
+    assert len(hosted.requests) == 2
+
+
+async def test_cancel_while_a_prompt_is_prepared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted: type[Hosted]
+) -> None:
+    agent = await connect()
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    real = agent._announce_commands
+
+    async def cancelled_meanwhile(*args: Any) -> None:
+        await real(*args)
+        await agent.cancel(session)
+
+    monkeypatch.setattr(agent, "_announce_commands", cancelled_meanwhile)
+    assert (await say(agent, session, "hi")).stop_reason == "cancelled"
+    assert hosted.requests == []
+
+
+_HOLD = """
+import asyncio, sys
+from copper_pilot_cli.sessions import chat_lease
+async def main():
+    async with chat_lease(sys.argv[1]):
+        print("held", flush=True)
+        await asyncio.to_thread(sys.stdin.read)
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize("end", ["normal", "killed"])
+async def test_another_process_cannot_touch_a_running_chat(
+    tmp_path: Path, hosted: type[Hosted], end: str
+) -> None:
+    agent = await connect()
+    session = await chat(agent, tmp_path)
+    other = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _HOLD,
+        session,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    assert other.stdin is not None and other.stdout is not None
+    assert (await asyncio.wait_for(other.stdout.readline(), 30)).strip() == b"held"
+    load = {"cwd": str(tmp_path), "session_id": session}
+    for call in (
+        agent.delete_session(session),
+        say(agent, session, "hi"),
+        agent.load_session(**load),
+    ):
+        assert await code_of(call) == (-32600, "session_busy")
+    assert own((await agent.list_sessions()).sessions[0])["busy"] is True
+    if end == "killed":
+        other.kill()
+    else:
+        other.stdin.close()
+    await other.wait()
+    await say(agent, session, "hi")
+    assert len(hosted.requests) == 2
+    assert own(await agent.delete_session(session)) == {"deleted": True}
+
+
+async def test_a_turn_holds_the_chat_for_other_processes(
+    tmp_path: Path, hosted: type[Hosted]
+) -> None:
+    agent = await connect()
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    hosted.hold = asyncio.Event()
+    turn = asyncio.create_task(say(agent, session, "long one"))
+    await until(lambda: len(hosted.requests) == 1)
+    probe = "import sys; from copper_pilot_cli.sessions import chat_in_use as used; "
+    probe += "sys.exit(7 if used(sys.argv[1]) else 0)"
+
+    async def seen_from_outside() -> int:
+        child = await asyncio.create_subprocess_exec(sys.executable, "-c", probe, session)
+        return await child.wait()
+
+    assert await seen_from_outside() == 7
+    hosted.hold.set()
+    await turn
+    assert await seen_from_outside() == 0
 
 
 async def until(ready: Callable[[], bool]) -> None:

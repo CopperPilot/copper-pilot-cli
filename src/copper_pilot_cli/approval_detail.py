@@ -36,6 +36,8 @@ _ACTIONS = {
     "read_file": "read",
     "read_binary_file": "read",
 }
+# The file content in a write; every other argument must fit ``MAX_ARGUMENT_BYTES``.
+_CONTENT_ARGUMENTS = frozenset({"content", "data", "old_string", "new_string"})
 _ACCESS = {"write": "write", "edit": "write", "delete": "delete", "read": "read"}
 
 
@@ -137,6 +139,12 @@ def path_state(workspace: Path, raw: str, access: str) -> PathState:
     return replace(found, state="file", sha256=digest.hexdigest(), size=info.st_size)
 
 
+def _encoded(arguments: dict[str, Any]) -> bytes:
+    return json.dumps(
+        arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    ).encode("utf-8", "surrogatepass")
+
+
 def describe_action(
     workspace: Path,
     tool: str,
@@ -153,9 +161,7 @@ def describe_action(
     workspace = workspace.resolve()
     action = _ACTIONS.get(tool, "other")
     frozen = copy.deepcopy(arguments)
-    encoded = json.dumps(
-        frozen, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
-    ).encode("utf-8", "surrogatepass")
+    encoded = _encoded(frozen)
     command: str | None = None
     if action == "execute":
         raw_command = frozen.get("command")
@@ -168,9 +174,16 @@ def describe_action(
                 f"the command is {size:,} bytes, over the limit of {MAX_COMMAND_BYTES:,} that can "
                 "be shown for approval; write it to a script in the project and run that"
             )
-    if action in {"execute", "other"} and len(encoded) > MAX_ARGUMENT_BYTES:
+    # A write's file content may be longer: it is shown shortened, with its hash.
+    shown = (
+        {key: value for key, value in frozen.items() if key not in _CONTENT_ARGUMENTS}
+        if action in {"write", "edit"}
+        else frozen
+    )
+    shown_bytes = len(encoded) if shown == frozen else len(_encoded(shown))
+    if shown_bytes > MAX_ARGUMENT_BYTES:
         raise NotShowable(
-            f"its arguments are {len(encoded):,} bytes, over the limit of "
+            f"its arguments are {shown_bytes:,} bytes, over the limit of "
             f"{MAX_ARGUMENT_BYTES:,} that can be shown for approval"
         )
     if targets is None:
