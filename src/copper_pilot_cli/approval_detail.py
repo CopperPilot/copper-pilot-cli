@@ -9,7 +9,6 @@ before the action runs, so an answer never applies to something else.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import hashlib
 import json
@@ -17,13 +16,14 @@ import os
 import stat
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from copper_pilot_cli.pinned_files import (
-    Folder,
-    nearest_folder,
+    Chain,
+    HeldFolders,
+    folders_above,
     opened,
     pinned_parent,
     sha256_of,
@@ -68,9 +68,9 @@ class PathState:
     size: int | None = None
     # Directories only: names, sizes and times of everything below.
     tree: str | None = None
-    # Not shown: the folder it is in, or will be created in. Another one under the same
-    # name is another target.
-    folder: Folder | None = None
+    # Not shown: the folders on the way to it. Another one under the same name makes it
+    # another target.
+    folders: Chain = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,8 +87,14 @@ class ActionDetail:
     command: str | None = None
     # False when another agent described its own action and nothing here can check it.
     exact: bool = True
-    # Not shown: which folder ``cwd`` is.
-    home: Folder | None = None
+    # Not shown: ``cwd`` and the folders above it.
+    home: Chain = ()
+    # All these folders, open until ``close``.
+    held: HeldFolders | None = field(default=None, repr=False, compare=False)
+
+    def close(self) -> None:
+        if self.held is not None:
+            self.held.close()
 
 
 def resolve_target(workspace: Path, raw: str) -> Path:
@@ -137,20 +143,20 @@ def path_state(workspace: Path, raw: str, access: str) -> PathState:
         path = resolve_target(workspace, raw)
     except (OSError, RuntimeError, ValueError) as exc:
         raise NotShowable(f"the path {raw!r} cannot be resolved") from exc
-    found = PathState(
-        path=str(path),
-        requested=raw,
-        access=access,
-        inside=path.is_relative_to(workspace),
-        state="missing",
-    )
     try:
-        with pinned_parent(path) as parent:
-            return _look(replace(found, folder=nearest_folder(path, parent)), parent)
-    except (FileNotFoundError, NotADirectoryError):
-        with contextlib.suppress(OSError):
-            return replace(found, folder=nearest_folder(path))
-        return found
+        found = PathState(
+            path=str(path),
+            requested=raw,
+            access=access,
+            inside=path.is_relative_to(workspace),
+            state="missing",
+            folders=folders_above(path),
+        )
+        try:
+            with pinned_parent(path, within=found.folders) as parent:
+                return _look(found, parent)
+        except (FileNotFoundError, NotADirectoryError):
+            return found
     except OSError as exc:
         raise NotShowable(f"{path} cannot be read") from exc
 
@@ -238,6 +244,12 @@ def describe_action(
             "for approval; split it up"
         )
     access = _ACCESS.get(action, "write")
+    states = tuple(path_state(workspace, raw, access) for raw in targets)
+    try:
+        home = folders_above(workspace / "_")
+        held = HeldFolders([home, *(item.folders for item in states)])
+    except OSError as exc:
+        raise NotShowable(f"its folders cannot be held open ({exc.strerror or exc})") from exc
     return ActionDetail(
         action=action,
         tool=tool,
@@ -245,23 +257,22 @@ def describe_action(
         arguments=frozen,
         arguments_sha256=hashlib.sha256(encoded).hexdigest(),
         arguments_bytes=len(encoded),
-        paths=tuple(path_state(workspace, raw, access) for raw in targets),
+        paths=states,
         command=command,
         exact=exact,
-        home=_home(workspace),
+        home=home,
+        held=held,
     )
-
-
-def _home(workspace: Path) -> Folder | None:
-    with contextlib.suppress(OSError):
-        return nearest_folder(workspace / "_")
-    return None
 
 
 def changed_since(workspace: Path, detail: ActionDetail) -> str | None:
     """The first target that is no longer what ``detail`` showed, or None."""
     home = Path(detail.cwd)
-    if str(workspace.resolve()) != detail.cwd or not home.is_dir() or _home(home) != detail.home:
+    try:
+        same = str(workspace.resolve()) == detail.cwd and folders_above(home / "_") == detail.home
+    except OSError:
+        same = False
+    if not same:
         return detail.cwd
     for before in detail.paths:
         try:
