@@ -203,12 +203,15 @@ async def test_tab_completes_the_token_just_typed(tmp_path) -> None:
         composer = app.query_one(ChatInput)
         area = app.query_one(TextArea)
         area.focus()
-        for _ in range(40):
+        for _ in range(250):
             await pilot.pause(0.02)
             if composer._file_index is not None:
                 break
         area.text = "@"
-        await pilot.pause(0.1)
+        for _ in range(250):
+            await pilot.pause(0.02)
+            if composer._matches:
+                break
         assert composer._matches
         stale = composer._matches[0].name
         with patch("copper_pilot_cli.copper_widgets.FILE_COMPLETION_DEBOUNCE", 30):
