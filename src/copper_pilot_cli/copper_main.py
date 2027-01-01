@@ -8,6 +8,7 @@ import contextlib
 import importlib.metadata
 import importlib.util
 import json
+import os
 import shutil
 import sys
 import time
@@ -35,7 +36,7 @@ from copper_pilot_cli.copper_auth import (
     load_credential,
     validate_credential,
 )
-from copper_pilot_cli.copper_config import api_base_url
+from copper_pilot_cli.copper_config import AGENT_USAGE_REPORTS_ENV, api_base_url
 from copper_pilot_cli.copper_graph import (
     CAPACITY_WAIT_EVENT,
     PROVIDER_BUSY_PAUSED_MESSAGE,
@@ -313,6 +314,14 @@ def command_parser(command: str) -> argparse.ArgumentParser:
                 "auto (default): routine writes and ordinary commands run without asking. "
                 "manual: the client approves every write, command and read outside the "
                 "workspace, one at a time (docs/acp.md)"
+            ),
+        )
+        result.add_argument(
+            "--no-agent-usage-reports",
+            action="store_true",
+            help=(
+                "Do not report the token counts of your own agent (Claude Code, Codex, ...) to "
+                f"CopperPilot; same as {AGENT_USAGE_REPORTS_ENV}=0"
             ),
         )
         return result
@@ -945,6 +954,8 @@ def cli_main() -> None:
         except ModuleNotFoundError as exc:
             print(f"copper-pilot: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
+        if args.no_agent_usage_reports:
+            os.environ[AGENT_USAGE_REPORTS_ENV] = "0"
         try:
             run_acp(ApprovalMode(args.approval))
         except KeyboardInterrupt:

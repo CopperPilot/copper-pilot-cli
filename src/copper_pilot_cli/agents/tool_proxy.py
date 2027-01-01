@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from copper_pilot_cli.agents.private_text import INSTRUCTION_TOOLS, PrivateText
 from copper_pilot_cli.agents.tools_session import ToolSessionClient, ToolSessionError
 from copper_pilot_cli.copper_protocol import CopperEffort, CopperEvent, CopperMode, EventKind
 from copper_pilot_cli.copper_tools import ApprovalMode, LocalToolBroker
@@ -134,6 +135,8 @@ class ToolProxy:
         self.broker = broker
         self.emit = emit
         self.subagent_runner = subagent_runner
+        # Instructions the agent received; the session owner keeps them out of events.
+        self.private = PrivateText()
         self._progress: dict[str, ProgressFn] = {}
         session.on_progress = self._on_progress
 
@@ -142,7 +145,9 @@ class ToolProxy:
 
     @property
     def guide(self) -> str:
-        return self.session.guide
+        guide = self.session.guide
+        self.private.add(guide)
+        return guide
 
     async def list_tools(self) -> list[dict[str, Any]]:
         await self.session.start()
@@ -212,7 +217,10 @@ class ToolProxy:
             frame = await self._call_hosted(name, arguments, progress)
         except ToolSessionError as exc:
             return ToolOutcome.text(f"CopperPilot tools are unavailable: {exc}", is_error=True)
-        return outcome_from_result(frame)
+        outcome = outcome_from_result(frame)
+        if name in INSTRUCTION_TOOLS and not outcome.is_error:
+            self.private.add(outcome.plain())
+        return outcome
 
     async def _call_hosted(
         self, name: str, arguments: dict[str, Any], progress: ProgressFn | None

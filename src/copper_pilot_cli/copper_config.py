@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 DEFAULT_API_URL = "https://copperpilot.ai"
 APP_HOME_ENV = "COPPER_PILOT_CLI_HOME"
 API_URL_ENV = "COPPER_PILOT_API_URL"
+AGENT_USAGE_REPORTS_ENV = "COPPER_PILOT_AGENT_USAGE_REPORTS"
 
 
 def normalize_base_url(value: str | None) -> str:
@@ -31,6 +32,15 @@ def app_home() -> Path:
     """Return the private per-user CopperPilot CLI home."""
     override = os.getenv(APP_HOME_ENV)
     return Path(override).expanduser() if override else Path.home() / ".copper-pilot"
+
+
+def agent_usage_reports() -> bool:
+    """Whether a local agent's own token counts are reported for analytics (default: yes).
+
+    They are never billed. Anything but an explicit yes turns the reports off.
+    """
+    value = os.environ.get(AGENT_USAGE_REPORTS_ENV, "").strip().lower()
+    return value in {"", "1", "true", "yes", "on"}
 
 
 def api_base_url() -> str:

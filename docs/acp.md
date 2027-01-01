@@ -20,7 +20,8 @@ The agent advertises what it supports in `initialize`:
     "contract": 1,
     "approval": {"version": 1, "profile": "manual", "sessionGrants": false,
                  "maxCommandBytes": 65536, "maxArgumentBytes": 262144, "maxPaths": 200,
-                 "timeoutSeconds": 540}
+                 "timeoutSeconds": 540},
+    "privacy": {"version": 1, "agentUsageReports": true}
   }}
 }}
 ```
@@ -31,13 +32,14 @@ The agent advertises what it supports in `initialize`:
 ## Command line
 
 ```console
-copper-pilot acp [--approval auto|manual]
+copper-pilot acp [--approval auto|manual] [--no-agent-usage-reports]
 ```
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `--approval auto` | yes | Routine writes and ordinary commands run without asking |
 | `--approval manual` | | The strict profile below, fixed for the life of the process |
+| `--no-agent-usage-reports`, or `COPPER_PILOT_AGENT_USAGE_REPORTS=0` | reports on | See [Privacy](#privacy) |
 | `COPPER_PILOT_CLI_HOME` | `~/.copper-pilot` | Login, chats and logs |
 
 Closing stdin ends the process.
@@ -105,6 +107,18 @@ Several requests can be open at once. On `session/cancel`, answer the open ones 
 Not covered: what an allowed command does once it runs; tools that run on CopperPilot's servers;
 the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's plan in
 `.copperpilot/plans/`, and that plan's status line).
+
+## Privacy
+
+- **Usage reports.** After a turn of a local agent (Claude Code, Codex and others) the CLI reports
+  that agent's token counts, provider and model to CopperPilot for analytics. Nothing is billed from
+  them and nothing depends on them. Turn them off with the flag or the variable above;
+  `privacy.agentUsageReports` tells you the result. Opening a CopperPilot tool session still names
+  the provider and model, and CopperPilot's own tool calls are metered as usual.
+- **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
+  Where a tool result would carry them, updates, the saved chat and handoffs say
+  `[CopperPilot instructions not shown]` instead. What the agent writes in its own words, and what
+  it keeps in its own files, is not filtered.
 
 ## Updates, questions and commands
 

@@ -227,7 +227,8 @@ its model window. `/compact` runs the agent's own compaction (Claude
 these chats.
 
 **Usage and terms.** Your agent's tokens are your own: CopperPilot reports
-them at zero cost for analytics and never counts them against your plan.
+them at zero cost for analytics and never counts them against your plan. Set
+`COPPER_PILOT_AGENT_USAGE_REPORTS=0` to turn these reports off.
 CopperPilot tool calls and `copperpilot_subagent` turns are billed as usual
 ("CopperPilot harness and tool usage"); the free tier works. CopperPilot never
 reads, stores or proxies your Claude or Codex credentials and never injects an
@@ -384,6 +385,9 @@ write, command and read outside the workspace becomes one permission request wit
 or the whole command. There is no "Allow all for this session", an action too big to show in full
 is refused, and the targets are checked again right before the action runs. The default, `--approval
 auto`, is unchanged. See [Strict approvals](acp.md#strict-approvals).
+
+`--no-agent-usage-reports` turns off the analytics report of your own agent's token counts
+([privacy](acp.md#privacy)).
 
 | ACP feature | CopperPilot behavior |
 |-------------|----------------------|
@@ -696,6 +700,7 @@ with a window or weekly reset time in local time (`It resets at 3:20 AM (in 2h 2
 | CLI home | `COPPER_PILOT_CLI_HOME` or `~/.copper-pilot` |
 | Idle bound between frames | `COPPER_PILOT_IDLE_TIMEOUT_SECONDS` (default 330; `0` waits forever) |
 | Structured turn resume | `COPPER_PILOT_TURN_RESUME` (default on; `0` uses the stitched-transcript fallback) |
+| Token reports of your own agent | `COPPER_PILOT_AGENT_USAGE_REPORTS` (default on; `0` turns them off) |
 | TLS trust | OS trust store (default); `COPPER_PILOT_DISABLE_SYSTEM_CA=1` uses only the bundled `certifi` roots |
 | User state | `~/.copper-pilot/.state` |
 | Project artifacts | `.copperpilot/` in the workspace |

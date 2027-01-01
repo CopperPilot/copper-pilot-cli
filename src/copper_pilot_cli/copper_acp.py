@@ -69,6 +69,7 @@ from langchain_core.messages import HumanMessage
 from websockets.exceptions import InvalidStatus
 
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.agents.private_text import scrub_result_text
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
     MAX_ARGUMENT_BYTES,
@@ -106,6 +107,7 @@ from copper_pilot_cli.copper_api import (
     usage_limit_message,
 )
 from copper_pilot_cli.copper_auth import AuthenticationError, DeviceCredential, load_credential
+from copper_pilot_cli.copper_config import agent_usage_reports
 from copper_pilot_cli.copper_features import (
     encode_runtime_context,
     parse_plan,
@@ -1050,6 +1052,7 @@ class CopperAcpAgent:
                     META_KEY: {
                         "contract": CONTRACT_VERSION,
                         "approval": approval_capability(self.strict),
+                        "privacy": {"version": 1, "agentUsageReports": agent_usage_reports()},
                     }
                 },
             ),
@@ -2146,6 +2149,8 @@ def replay_updates(messages: list[Any]) -> list[Any]:
                     )
                 )
         elif kind == "tool":
+            # Chats saved by an older version can hold CopperPilot's instructions.
+            text = scrub_result_text(getattr(message, "name", None), text)
             status = getattr(message, "status", "success")
             updates.append(
                 update_tool_call(
