@@ -244,6 +244,62 @@ async def test_a_session_opened_offline_is_not_taken_over(
     assert await code_of(say(agent, session, "hi")) == (-32602, "not_owner")
 
 
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_a_chat_continued_by_another_account_is_not_used_from_an_old_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hosted: type[Hosted], opt_in: bool
+) -> None:
+    """Two windows have the chat open; the account changes and the other one goes on."""
+    sign_in(monkeypatch, None)
+    session = await chat(await connect(opt_in=False), tmp_path, "nobody's yet")
+    sign_in(monkeypatch, ME)
+    mine = await connect()
+    await mine.load_session(cwd=str(tmp_path), session_id=session)
+    if not opt_in:  # a client that does not ask about owners takes over any chat
+        await say(mine, session, "mine")
+    theirs = await connect(opt_in=opt_in)
+    other = replace(CREDENTIAL, api_key="cf_live_other")
+    save_credential(other)
+    remember_account(other, {"user_email": YOU})
+    await theirs.load_session(cwd=str(tmp_path), session_id=session)
+    await say(theirs, session, "private of the other account")
+    save_credential(CREDENTIAL)
+    sign_in(monkeypatch, ME)
+    sent = len(hosted.requests)
+    assert await ids(mine) == []
+    assert await code_of(say(mine, session, "I am back")) == (-32602, "not_owner")
+    assert await code_of(mine.load_session(cwd=str(tmp_path), session_id=session)) == (
+        -32602,
+        "not_owner",
+    )
+    assert len(hosted.requests) == sent
+    assert "private of the other account" not in str(mine.conn.updates)  # ty: ignore
+    # The account that has it now goes on as before.
+    save_credential(other)
+    remember_account(other, {"user_email": YOU})
+    assert (await say(theirs, session, "next")).stop_reason == "end_turn"
+
+
+async def test_a_chat_is_held_while_it_is_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nobody can take the chat over between the check of its owner and the replay."""
+    agent = await connect()
+    session = await chat(agent, tmp_path)
+    original = copper_acp.create_copper_graph
+    seen: list[bool] = []
+
+    def graph(*args: Any, **kwargs: Any) -> Any:
+        seen.append(sessions.chat_in_use(session))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(copper_acp, "create_copper_graph", graph)
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    assert seen == [True] and not sessions.chat_in_use(session)
+    # Clients without the opt-in load as before, also next to a running turn.
+    await (await connect(opt_in=False)).load_session(cwd=str(tmp_path), session_id=session)
+    assert seen == [True, False]
+
+
 async def test_a_chat_that_moved_is_listed_under_its_new_folder(tmp_path: Path) -> None:
     old, new = board(tmp_path / "old"), board(tmp_path / "new")
     plain = await connect(opt_in=False)

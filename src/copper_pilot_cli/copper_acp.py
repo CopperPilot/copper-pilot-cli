@@ -1213,10 +1213,10 @@ class CopperAcpAgent:
         files = self._named_files(workspace, kwargs)
         credential = self._require_credential()
         account = owner = None
-        if self._opted_in(SESSIONS_FEATURE):
+        own = self._opted_in(SESSIONS_FEATURE)
+        if own:
             self._refuse_running(session_id)
             account = await self._account(credential)
-            owner = await self._check_owner(session_id, account, workspace=workspace)
         if model_selector_enabled():
             await load_chat_model_catalog(credential)
         agent = CopperPilotAgent(
@@ -1225,8 +1225,12 @@ class CopperAcpAgent:
             conversation_id=session_id,
             resume_policy=headless_resume_policy(),
         )
-        async with create_copper_graph(agent) as runtime:
-            state = await runtime.aget_state(runtime.config(session_id, workspace))
+        # Held so that what is read belongs to the owner that was checked.
+        async with self._leased(session_id) if own else contextlib.nullcontext():
+            if own:
+                owner = await self._check_owner(session_id, account, workspace=workspace)
+            async with create_copper_graph(agent) as runtime:
+                state = await runtime.aget_state(runtime.config(session_id, workspace))
         values = getattr(state, "values", None) or {}
         messages = values.get("messages") or []
         if not messages:
@@ -1489,7 +1493,11 @@ class CopperAcpAgent:
             session.reserved = False
 
     async def _claim(self, session: AcpSession, credential: DeviceCredential) -> None:
-        """Make sure the signed-in account may use this session, and bind it to the account."""
+        """Make sure the signed-in account may use this session, and bind it to the account.
+
+        Called with the chat held. The saved owner is read every time: another process may
+        have continued the chat under another account since this one opened it.
+        """
         if not self._opted_in(SESSIONS_FEATURE):
             return
         account = await self._account(credential, needed=session.account is None)
@@ -1498,12 +1506,12 @@ class CopperAcpAgent:
             # must open the chat themselves.
             if session.login != login_id(credential):
                 raise refused("not_owner", "Another CopperPilot login is used now.")
-            await self._check_owner(session.session_id, account)
-            session.account = account
         elif account is None:
             raise refused("account_unknown", _ACCOUNT_UNKNOWN)
         elif account != session.account:
             raise refused("not_owner", "Another CopperPilot account is signed in now.")
+        await self._check_owner(session.session_id, account)
+        session.account = account
 
     async def _prompt(
         self, session: AcpSession, prompt: list[Any], **kwargs: Any

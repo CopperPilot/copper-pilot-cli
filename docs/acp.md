@@ -239,7 +239,8 @@ its provider process, and forgets the session in this process. The saved chat st
 
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
-another account has signed in since. A session opened while nobody could be asked who is signed in
+another account has signed in since, or when another window has continued the chat under another
+account (the saved owner is read again for every prompt). A session opened while nobody could be asked who is signed in
 gets its account with its first prompt: that prompt is refused with `account_unknown` while
 CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
 the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a
