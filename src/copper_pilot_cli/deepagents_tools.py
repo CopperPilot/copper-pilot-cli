@@ -43,6 +43,7 @@ from copper_pilot_cli.pinned_files import (
     WriteGuard,
     guarding,
     read_bytes,
+    sha256_of,
 )
 from copper_pilot_cli.shell_scope import classify_outside_workspace
 
@@ -545,8 +546,9 @@ class LocalToolBroker:
         # batch of edits to one file does not invalidate its own approvals.
         self._strict_write_lock = asyncio.Lock()
         self.background = BackgroundProcessManager()
-        # One list for the chat and its local agent, so that both end together.
-        self.one_background = False
+        # Where the background commands of the chat's local agent are kept, for a client that
+        # wants to see or end them. None: the agent's broker keeps its own, as always.
+        self.agent_background: BackgroundProcessManager | None = None
         self.foreground_seconds = DEFAULT_FOREGROUND_SECONDS
         self._middleware: FilesystemMiddleware[Any, Any] | None = None
         self._native_backend: LocalShellBackend | None = None
@@ -853,7 +855,7 @@ class LocalToolBroker:
             return await self._read_approved(request, canonical_name, target, guard)
         if target.state not in {"file", "missing"} and canonical_name != "delete":
             return {"error": f"{target.path} is not a file."}
-        guard.expected = Expected(target.sha256)
+        guard.expected = Expected(target.sha256, target.folder)
         guard.check = lambda parent: is_still(target, parent)
         result = await self._dispatch(request, canonical_name, arguments, external, guard)
         if isinstance(guard.failure, (TargetMoved, TargetChanged)):
@@ -1040,7 +1042,10 @@ class LocalToolBroker:
             path = self._disk_path(arguments["file_path"], external)
             shown = str(path) if canonical_name == "read_file" else arguments["file_path"]
             try:
-                data = await asyncio.to_thread(read_bytes, path)
+                # Strict: never through a link that was put there after the check.
+                data = await asyncio.to_thread(
+                    lambda: read_bytes(path) if self.strict else path.read_bytes()
+                )
             except FileNotFoundError:
                 return {"error": f"Error: File '{shown}' not found"}
             except OSError as exc:
@@ -1213,8 +1218,9 @@ class LocalToolBroker:
 def file_sha256(path: Path) -> str | None:
     """Hex sha256 of a file's bytes, or None when it cannot be read."""
     try:
-        return hashlib.sha256(read_bytes(path.resolve())).hexdigest()
-    except (OSError, RuntimeError, ValueError):
+        with path.open("rb") as handle:
+            return sha256_of(handle.fileno())
+    except OSError:
         return None
 
 

@@ -1745,6 +1745,16 @@ def exclusive_sessions() -> Generator[None]:
 # ------------------------------------------------------------- one chat
 
 
+class ChatBusyError(LockBusyError):
+    """Somebody else writes to this chat."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This chat is answering in another CopperPilot window or editor. Wait for it to "
+            "finish, or start a new chat."
+        )
+
+
 _held_chats: set[str] = set()
 # Long enough for another process that only looks whether the chat is in use.
 _LEASE_WAIT_SECONDS = 0.5
@@ -1759,43 +1769,35 @@ def _lease_path(thread_id: str) -> Path:
 async def chat_lease(thread_id: str) -> AsyncGenerator[None]:
     """Hold a chat against every other turn or deletion, in any process of this user.
 
+    Take it before reading what the turn goes on from: of two turns that start from the
+    same saved chat, only the one that ends last would be kept. Where there can be no lock
+    file, only the turns of this process are held off.
+
     Raises:
-        LockBusyError: Somebody else holds it.
+        ChatBusyError: Somebody else holds it.
     """
-    if thread_id in _held_chats:
-        raise LockBusyError(thread_id)
+    deadline = time.monotonic() + _LEASE_WAIT_SECONDS
+    while thread_id in _held_chats:
+        if time.monotonic() >= deadline:
+            raise ChatBusyError
+        await asyncio.sleep(0.05)
     _held_chats.add(thread_id)
     try:
-        deadline = time.monotonic() + _LEASE_WAIT_SECONDS
-        while True:
-            lease = file_lock(_lease_path(thread_id), wait=False, remove=True)
-            try:
-                lease.__enter__()
-                break
-            except LockBusyError:
-                if time.monotonic() >= deadline:
-                    raise
-            await asyncio.sleep(0.05)
-        try:
+        with contextlib.ExitStack() as stack:
+            while True:
+                try:
+                    stack.enter_context(file_lock(_lease_path(thread_id), remove=True))
+                    break
+                except LockBusyError as exc:
+                    if time.monotonic() >= deadline:
+                        raise ChatBusyError from exc
+                except OSError as exc:
+                    logger.warning("No lock for this chat (%s)", type(exc).__name__)
+                    break
+                await asyncio.sleep(0.05)
             yield
-        finally:
-            lease.__exit__(None, None, None)
     finally:
         _held_chats.discard(thread_id)
-
-
-@asynccontextmanager
-async def mark_chat_running(thread_id: str | None) -> AsyncGenerator[None]:
-    """Hold the chat for a turn if possible; go on without when somebody else has it."""
-    if not thread_id or thread_id in _held_chats:
-        yield
-        return
-    async with contextlib.AsyncExitStack() as stack:
-        try:
-            await stack.enter_async_context(chat_lease(thread_id))
-        except (LockBusyError, OSError) as exc:
-            logger.warning("The chat is in use elsewhere (%s)", type(exc).__name__)
-        yield
 
 
 def chat_in_use(thread_id: str) -> bool:
@@ -1806,7 +1808,7 @@ def chat_in_use(thread_id: str) -> bool:
     if not path.exists():
         return False
     try:
-        with file_lock(path, wait=False, remove=True):
+        with file_lock(path, remove=True):
             return False
     except LockBusyError:
         return True

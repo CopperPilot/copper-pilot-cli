@@ -603,3 +603,47 @@ def test_every_shown_argument_has_the_same_limit(board: Path) -> None:
             describe_action(board, tool, {"file_path": "a.md", "note": big})
     # File content is the exception: shown shortened, covered by the hash.
     assert describe_action(board, "write_file", {"file_path": "a.md", "content": big})
+
+
+@pytest.mark.parametrize("before", ["new", "same content", "in a new folder"])
+async def test_another_folder_of_the_same_name_is_another_target(board: Path, before: str) -> None:
+    """The folder is renamed and made again while the user decides."""
+    folder = board / "sub"
+    folder.mkdir()
+    name = "sub/deep/a.md" if before == "in a new folder" else "sub/a.md"
+    if before == "same content":
+        (folder / "a.md").write_text("base", encoding="utf-8")
+
+    async def approve(_request: ApprovalRequest) -> bool:
+        folder.rename(board / "old")
+        folder.mkdir()
+        if before == "same content":
+            (folder / "a.md").write_text("base", encoding="utf-8")
+        return True
+
+    broker = LocalToolBroker(board, strict=True, approve=approve)
+    with pytest.raises(ToolRejected, match="changed while the approval was open"):
+        await broker.execute(
+            ToolRequest(
+                tool_call_id="1",
+                tool_name="write_file",
+                arguments={"file_path": name, "content": "new"},
+            )
+        )
+    left = [path.read_text(encoding="utf-8") for path in board.rglob("a.md")]  # noqa: ASYNC240
+    assert left == (["base", "base"] if before == "same content" else [])
+
+
+@posix_only
+async def test_a_command_does_not_run_in_another_project_folder(board: Path) -> None:
+    async def approve(_request: ApprovalRequest) -> bool:
+        board.rename(board.with_name("old"))  # noqa: ASYNC240
+        board.mkdir()  # noqa: ASYNC240
+        return True
+
+    broker = LocalToolBroker(board, strict=True, approve=approve)
+    with pytest.raises(ToolRejected, match="changed while the approval was open"):
+        await broker.execute(
+            ToolRequest(tool_call_id="1", tool_name="execute", arguments={"command": "touch here"})
+        )
+    assert list(board.iterdir()) == []  # noqa: ASYNC240

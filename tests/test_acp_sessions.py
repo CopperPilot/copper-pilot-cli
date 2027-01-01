@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import sys
@@ -17,8 +18,9 @@ import pytest
 from acp import RequestError
 from acp.schema import TextContentBlock
 from acp_fakes import CREDENTIAL, RecordingClient
+from langchain_core.messages import HumanMessage
 
-from copper_pilot_cli import acp_sessions, copper_acp, sessions
+from copper_pilot_cli import acp_sessions, copper_acp, copper_config, sessions
 from copper_pilot_cli.copper_account import account_id, remember_account
 from copper_pilot_cli.copper_acp import CopperAcpAgent
 from copper_pilot_cli.copper_auth import save_credential
@@ -410,18 +412,163 @@ async def test_another_process_cannot_touch_a_running_chat(
     ):
         assert await code_of(call) == (-32600, "session_busy")
     assert own((await agent.list_sessions()).sessions[0])["busy"] is True
-    # A client that knows nothing about this goes on, as it always did.
+    # A client that knows nothing about this can look at the chat, but one of two turns
+    # that go on from the same saved chat would be lost, so it cannot start one.
     older = await connect(opt_in=False)
     await older.load_session(**load)
-    assert (await say(older, session, "hi")).stop_reason == "end_turn"
+    assert await code_of(say(older, session, "hi")) == (-32600, "session_busy")
+    assert await code_of(say(older, session, "/compact")) == (-32600, "session_busy")
+    assert (await say(older, session, "/effort")).stop_reason == "end_turn"
     if end == "killed":
         other.kill()
     else:
         other.stdin.close()
     await other.wait()
+    await say(older, session, "hi")
+    await agent.load_session(**load)
     await say(agent, session, "hi")
     assert len(hosted.requests) == 3
     assert own(await agent.delete_session(session)) == {"deleted": True}
+
+
+# A turn of the terminal app or ``ask``: both run through this runtime.
+_TERMINAL = """
+import asyncio, sys
+from pathlib import Path
+from langchain_core.messages import HumanMessage
+from copper_pilot_cli import langchain
+from copper_pilot_cli.copper_graph import create_copper_graph
+from copper_pilot_cli.copper_protocol import CopperEvent, EventKind
+from copper_pilot_cli.sessions import ChatBusyError
+
+class Hosted:
+    def __init__(self, *_args): pass
+    async def stream(self, _request, _execute):
+        print("running", flush=True)
+        await asyncio.to_thread(sys.stdin.readline)
+        yield CopperEvent(EventKind.TEXT, "terminal answer")
+        yield CopperEvent(EventKind.FINAL, {"success": True})
+    async def cancel(self): pass
+
+langchain.HostedChatClient = Hosted
+
+async def main():
+    root = Path(sys.argv[1])
+    agent = langchain.CopperPilotAgent(root, conversation_id=sys.argv[2])
+    async with create_copper_graph(agent) as runtime:
+        config = runtime.config(sys.argv[2], root)
+        values = {"messages": [HumanMessage(content="terminal question")]}
+        try:
+            async for _ in runtime.astream(values, config):
+                pass
+        except ChatBusyError as exc:
+            print("refused", exc, flush=True)
+            return
+        print("done", flush=True)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize("first", ["editor", "terminal"])
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_a_terminal_and_an_editor_do_not_lose_each_others_turns(
+    tmp_path: Path, hosted: type[Hosted], first: str, opt_in: bool
+) -> None:
+    agent = await connect(opt_in=opt_in)
+    session = await chat(agent, tmp_path, "start")
+    hosted.hold = asyncio.Event()
+    turn: asyncio.Task[Any] | None = None
+    if first == "editor":
+        turn = asyncio.create_task(say(agent, session, "editor question"))
+        await until(lambda: len(hosted.requests) == 2)
+    terminal = await asyncio.create_subprocess_exec(
+        *(sys.executable, "-c", _TERMINAL, str(tmp_path), session),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    assert terminal.stdin is not None and terminal.stdout is not None
+    try:
+        line = (await asyncio.wait_for(terminal.stdout.readline(), 30)).decode()
+        if turn is not None:
+            assert line.startswith("refused This chat is answering in another")
+            hosted.hold.set()
+            await turn
+        else:
+            assert line.strip() == "running"
+            refused = await code_of(say(agent, session, "editor question"))
+            assert refused == (-32600, "session_busy")
+            terminal.stdin.write(b"\n")
+            assert (await terminal.stdout.readline()).strip() == b"done"
+        await asyncio.wait_for(terminal.wait(), 30)
+    finally:
+        if terminal.returncode is None:
+            terminal.kill()
+            await terminal.wait()
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    shown = str(agent.conn.updates)  # ty: ignore[unresolved-attribute]
+    assert f"{first} question" in shown
+
+
+async def test_a_chat_is_let_go_when_its_reader_goes_away(tmp_path: Path) -> None:
+    agent = await connect(opt_in=False)
+    session = await chat(agent, tmp_path)
+    runner = agent._new_agent(agent.sessions[session], CREDENTIAL)
+    values = {"messages": [HumanMessage(content="hi")]}
+    async with copper_acp.create_copper_graph(runner) as runtime:
+        stream = runtime.astream(values, runtime.config(session, tmp_path))
+        await anext(stream)
+        assert sessions.chat_in_use(session)
+    assert not sessions.chat_in_use(session)
+    await stream.aclose()
+
+
+@pytest.mark.parametrize("fault", [errno.ENOLCK, errno.EACCES, errno.ENOSPC])
+@pytest.mark.parametrize("opt_in", [True, False])
+async def test_a_chat_works_without_lock_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: int, opt_in: bool
+) -> None:
+    def no_lock(_path: Path) -> None:
+        raise OSError(fault, "no lock here")
+
+    monkeypatch.setattr(copper_config, "_try_lock", no_lock)
+    agent = await connect(opt_in=opt_in)
+    session = await chat(agent, tmp_path)
+    await say(agent, session, "again")
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    assert await ids(agent) == [session]
+
+
+# ------------------------------------------------------------------ identity
+
+
+async def test_a_chat_is_saved_with_its_account_when_the_account_file_cannot_be(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sign_in(monkeypatch, None)
+    (paths().state / "account.json").mkdir()
+
+    def answer(email: str | None) -> None:
+        async def limits(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {} if email is None else {"user_email": email}
+
+        monkeypatch.setattr(copper_acp, "token_limits", limits)
+
+    answer(ME)
+    mine = await connect()
+    session = await chat(mine, tmp_path, "my secret board")
+    assert own((await mine.list_sessions()).sessions[0])["owner"] == "verified"
+    answer(YOU)
+    save_credential(replace(CREDENTIAL, api_key=CREDENTIAL.api_key + "2"))
+    yours = await connect()
+    assert await ids(yours) == []
+    load = yours.load_session(cwd=str(tmp_path), session_id=session)
+    assert (await code_of(load))[1] == "not_owner"
+    # CopperPilot answers, but does not say who this is.
+    answer(None)
+    opened = (await yours.new_session(cwd=str(tmp_path))).session_id
+    assert (await code_of(say(yours, opened, "hi")))[1] == "account_unknown"
+    assert len(Hosted.requests) == 1
 
 
 async def test_a_turn_holds_the_chat_for_other_processes(

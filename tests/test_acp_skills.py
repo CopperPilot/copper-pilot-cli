@@ -245,6 +245,24 @@ async def test_resuming_an_interrupted_turn_keeps_its_skill(tmp_path: Path) -> N
     assert Hosted.requests[-1].resume and Hosted.requests[-1].workflow == "review"
 
 
+@pytest.mark.parametrize("text", ["/resume", "continue", "/review continue"])
+async def test_a_prompt_with_a_skill_never_resumes(tmp_path: Path, text: str) -> None:
+    agent = await connect("skills")
+    session = await chat(agent, tmp_path, "first")
+    Hosted.hold = asyncio.Event()
+    turn = asyncio.create_task(say(agent, session, "the old request"))
+    await until(lambda: len(Hosted.requests) == 2)
+    await agent.cancel(session)
+    await turn
+    Hosted.hold = None
+    typed = text.startswith("/review")
+    own_meta = {} if typed else {"copperpilot": {"skill": "review"}}
+    await agent.prompt(session, [text_block(text)], **own_meta)
+    request = Hosted.requests[-1]
+    assert (request.query, request.workflow) == (text.removeprefix("/review "), "review")
+    assert not request.resume
+
+
 async def test_a_local_agent_is_told_where_the_instructions_are(tmp_path: Path) -> None:
     project_skill(tmp_path)
     agent = await connect("skills", "providers")

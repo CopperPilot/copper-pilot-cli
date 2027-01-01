@@ -38,7 +38,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.utils import perform_string_replacement
 
 from copper_pilot_cli import pinned_files
-from copper_pilot_cli.pinned_files import TargetMoved, WriteGuard, current_guard
+from copper_pilot_cli.pinned_files import TargetChanged, TargetMoved, WriteGuard, current_guard
 
 
 def _sha256(data: bytes) -> str:
@@ -168,18 +168,27 @@ class GuardedBackend(LocalShellBackend):
 
     def _record(self, guard: WriteGuard | None, file_path: str) -> None:
         if guard is not None:
-            with contextlib.suppress(OSError, RuntimeError, ValueError):
-                guard.digest = _sha256(pinned_files.read_bytes(self._resolve_path(file_path)))
+            with (
+                contextlib.suppress(OSError, RuntimeError, ValueError),
+                self._resolve_path(file_path).open("rb") as handle,
+            ):
+                guard.digest = pinned_files.sha256_of(handle.fileno())
 
     def _replace(
-        self, guard: WriteGuard, file_path: str, change: Callable[[bytes], bytes]
+        self, guard: WriteGuard, file_path: str, change: bytes | Callable[[bytes], bytes]
     ) -> str | None:
-        """Run a guarded write; the error text when nothing was written."""
+        """Run a guarded write; the error text when nothing was written.
+
+        Raises:
+            _Unguarded: The file cannot be pinned, and nobody approved this very write.
+        """
         assert guard.expected is not None
         try:
             target = self._target(guard, file_path)
             guard.digest = _sha256(pinned_files.replace_file(target, guard.expected, change))
         except OSError as exc:
+            if guard.path is None and not isinstance(exc, (TargetMoved, TargetChanged)):
+                raise _Unguarded from exc
             guard.failure = exc
             return str(exc)
         except (RuntimeError, ValueError) as exc:
@@ -189,7 +198,11 @@ class GuardedBackend(LocalShellBackend):
     def write(self, file_path: str, content: str) -> WriteResult:
         guard = current_guard()
         if guard is not None and guard.expected is not None:
-            error = self._replace(guard, file_path, lambda _old: content.encode("utf-8"))
+            try:
+                error = self._replace(guard, file_path, content.encode("utf-8"))
+            except _Unguarded:
+                guard.expected = None
+                return self.write(file_path, content)
             if error is not None:
                 return WriteResult(error=f"Error writing file '{file_path}': {error}")
             return WriteResult(path=file_path)
@@ -233,6 +246,9 @@ class GuardedBackend(LocalShellBackend):
 
         try:
             error = self._replace(guard, file_path, change)
+        except _Unguarded:
+            guard.expected = None
+            return self.edit(file_path, old_string, new_string, replace_all)
         except _NotReplaced as exc:
             return EditResult(error=str(exc))
         if error is not None:
@@ -245,7 +261,11 @@ class GuardedBackend(LocalShellBackend):
             with pinned_files.WRITE_LOCK:
                 return super().delete(file_path)
         try:
-            pinned_files.remove(self._target(guard, file_path), guard.check)
+            pinned_files.remove(
+                self._target(guard, file_path),
+                guard.check,
+                guard.expected.folder if guard.expected is not None else None,
+            )
         except FileNotFoundError:
             return DeleteResult(error=f"Error: '{file_path}' not found")
         except OSError as exc:
@@ -257,13 +277,21 @@ class GuardedBackend(LocalShellBackend):
         guard = current_guard()
         if guard is not None and guard.expected is not None and len(files) == 1:
             file_path, content = files[0]
-            error = self._replace(guard, file_path, lambda _old: content)
+            try:
+                error = self._replace(guard, file_path, content)
+            except _Unguarded:
+                guard.expected = None
+                return self.upload_files(files)
             return [FileUploadResponse(path=file_path, error="invalid_path" if error else None)]
         with pinned_files.WRITE_LOCK:
             responses = super().upload_files(files)
             if len(files) == 1 and not responses[0].error:
                 self._record(guard, files[0][0])
             return responses
+
+
+class _Unguarded(Exception):
+    """This file has to be written the way Deep Agents does."""
 
 
 class _NotReplaced(Exception):

@@ -34,6 +34,7 @@ and stores the context size and any in-turn compaction the server reports.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import operator
@@ -41,7 +42,7 @@ import os
 import random
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -114,8 +115,8 @@ from copper_pilot_cli.copper_status_events import (
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
+    chat_lease,
     get_checkpointer,
-    mark_chat_running,
     prune_checkpoints,
     sessions_open,
 )
@@ -280,9 +281,33 @@ class CopperGraphRuntime:
         self.graph = graph
         self._checkpointer_context = checkpointer_context
         self.agent = agent
+        self._lease = contextlib.AsyncExitStack()
+        # Also true when the front end took the chat itself, for more than the turn.
+        self._holds = getattr(agent, "chat_held", False) is True
 
     async def aclose(self) -> None:
+        # A turn whose reader went away lets go here at the latest.
+        await self._lease.aclose()
         await self._checkpointer_context.__aexit__(None, None, None)
+
+    @contextlib.asynccontextmanager
+    async def holding(self, config: dict[str, Any]) -> AsyncGenerator[None]:
+        """Hold the chat from before it is read until it is written.
+
+        Raises:
+            ChatBusyError: Another process, or another turn in this one, has it.
+        """
+        thread_id = _thread_id(config)
+        if self._holds or not thread_id:
+            yield
+            return
+        await self._lease.enter_async_context(chat_lease(thread_id))
+        self._holds = True
+        try:
+            yield
+        finally:
+            self._holds = False
+            await self._lease.aclose()
 
     def config(self, thread_id: str, workspace: Path) -> dict[str, Any]:
         return {
@@ -298,18 +323,22 @@ class CopperGraphRuntime:
         """Saved with the chat: its account, when known, and what the front end adds."""
         extra = dict(getattr(self.agent, "chat_metadata", None) or {})
         credential = getattr(self.agent, "credential", None)
-        account = known_account(credential) if isinstance(credential, DeviceCredential) else None
+        account = getattr(self.agent, "account", None)
+        if account is None and isinstance(credential, DeviceCredential):
+            account = known_account(credential)
         return {**extra, ACCOUNT_KEY: account} if account else extra
 
     async def astream(self, values: dict[str, Any], config: dict[str, Any]) -> Any:
-        async for item in self.graph.astream(
-            values,
-            config=config,
-            stream_mode=["messages", "updates", "custom"],
-            subgraphs=True,
-        ):
-            yield item
-        await self._prune(config)
+        """Run one turn. Raises ``ChatBusyError`` before anything is read if it cannot."""
+        async with self.holding(config):
+            async for item in self.graph.astream(
+                values,
+                config=config,
+                stream_mode=["messages", "updates", "custom"],
+                subgraphs=True,
+            ):
+                yield item
+            await self._prune(config)
 
     async def _prune(self, config: dict[str, Any]) -> None:
         """Bound the thread's checkpoint history; a failure never fails the turn."""
@@ -332,8 +361,9 @@ class CopperGraphRuntime:
         *,
         as_node: str | None = None,
     ) -> Any:
-        result = await self.graph.aupdate_state(config, values, as_node=as_node)
-        await self._prune(config)
+        async with self.holding(config):
+            result = await self.graph.aupdate_state(config, values, as_node=as_node)
+            await self._prune(config)
         return result
 
     async def acancel(self) -> None:
@@ -1653,7 +1683,9 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
         last = messages[-1] if messages else None
         journal: TurnJournal | None = None
         if isinstance(requested, dict) or (
-            isinstance(last, HumanMessage) and is_resume_request(_message_text(last))
+            isinstance(last, HumanMessage)
+            and is_resume_request(_message_text(last))
+            and not getattr(agent, "new_request", False)
         ):
             journal = load_unfinished_turn(thread_id, dict(state), store=store)
             if (
@@ -1799,13 +1831,8 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
             result[FACTS_KEY] = merge_facts(state.get(FACTS_KEY), journal.carried)
         return result
 
-    async def turn_node(state: CopperState, config: RunnableConfig) -> dict[str, Any]:
-        # So that no other process deletes the chat under a running turn.
-        async with mark_chat_running(_thread_id(config)):
-            return await hosted_node(state, config)
-
     graph = StateGraph(CopperState)  # ty: ignore[invalid-argument-type]
-    graph.add_node("copper_pilot", turn_node)
+    graph.add_node("copper_pilot", hosted_node)
     graph.add_edge(START, "copper_pilot")
     graph.add_edge("copper_pilot", END)
     compiled = graph.compile(checkpointer=checkpointer)

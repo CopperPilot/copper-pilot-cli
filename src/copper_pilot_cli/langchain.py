@@ -108,6 +108,10 @@ class CopperPilotAgent(Runnable[AgentInput, Any]):
         self.context = discover_workspace(self.workspace)
         # Flat strings a front end wants saved with the chat's checkpoints.
         self.chat_metadata: dict[str, str] = {}
+        # The account to save with the chat, when the front end made sure of it.
+        self.account: str | None = None
+        # The front end holds the chat already (``sessions.chat_lease``).
+        self.chat_held = False
         self.credential = credential or load_credential()
         if self.credential is None:
             raise RuntimeError("CopperPilot login is required. Run `copper-pilot auth login`.")
@@ -117,6 +121,9 @@ class CopperPilotAgent(Runnable[AgentInput, Any]):
         self.model = model
         self.workflow = workflow
         self.skill_manifest_id = skill_manifest_id
+        # The client made this turn a request of its own, so that the text "continue" in it
+        # does not pick up an unfinished turn.
+        self.new_request = False
         # Tells the user's own agent which skill to load (``workflow`` is for the service).
         self.skill_note: str | None = None
         self.plan_context = plan_context

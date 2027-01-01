@@ -300,8 +300,8 @@ def main() -> None:
             }
             config |= json.loads(os.environ.get("FAKE_CODEX_CONFIG", "{}"))
             send({"id": identifier, "result": {"config": config, "origins": {}}})
-        elif method == "account/read" and os.environ.get("FAKE_CODEX_LOGIN") == "none":
-            send({"id": identifier, "result": {"account": None, "requiresOpenaiAuth": True}})
+        elif method == "account/read" and "FAKE_CODEX_LOGIN" in os.environ:
+            send({"id": identifier, "result": json.loads(os.environ["FAKE_CODEX_LOGIN"])})
         elif method == "account/read":
             send(
                 {
