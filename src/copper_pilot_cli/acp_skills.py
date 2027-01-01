@@ -118,10 +118,16 @@ class SkillCatalog:
                 logger.info("Could not list CopperPilot's skills (%s)", type(exc).__name__)
                 merged = SkillList(
                     skills=tuple(_project_skill(skill) for skill in local),
-                    diagnostics=(*problems, "CopperPilot's own skills could not be listed."),
+                    diagnostics=(*problems, _unlisted(exc)),
                 )
             self._key, self._at, self._list = key, time.monotonic(), merged
             return merged
+
+
+def _unlisted(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {401, 403}:
+        return "CopperPilot's own skills could not be listed: the login is no longer valid."
+    return "CopperPilot's own skills could not be listed."
 
 
 def _project_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
