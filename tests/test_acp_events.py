@@ -200,6 +200,34 @@ async def test_background_commands_are_listed_until_they_are_gone(tmp_path: Path
     assert "output" not in running[0]
 
 
+async def test_loading_an_open_chat_again_still_reports_its_commands(tmp_path: Path) -> None:
+    agent, session = await started(tmp_path)
+    await say(agent, session.session_id, "hi")
+    command = f'"{sys.executable}" -c "import time; time.sleep(60)"'
+    session.broker.foreground_seconds = 0.1
+    await session.broker._execute_shell({"command": command, "description": "Wait"})
+    await until(lambda: len(events(agent, "background")) == 1)
+    await agent.load_session(cwd=str(tmp_path), session_id=session.session_id)
+    again = agent.sessions[session.session_id]
+    assert again is not session and again.broker.background.has_running()
+    await agent.close_session(session.session_id)
+    await until(lambda: len(events(agent, "background")) == 2)
+    assert events(agent, "background")[-1]["processes"] == []
+    assert not session.sending, "the new session tells it"
+
+
+@pytest.mark.parametrize("feature", ["sessions", "events"])
+async def test_the_todos_of_a_plan_too_big_to_show_still_arrive(
+    tmp_path: Path, feature: str
+) -> None:
+    write_plan(tmp_path, PLAN + "Long. " * 45_000)
+    agent, session = await started(tmp_path, feature)
+    await agent._emit_plan_artifact(session, PLAN_ID)
+    (todos,) = sent(agent, "plan")
+    assert [entry.content for entry in todos.entries] == ["Place F1"]
+    assert events(agent, "plan") == [], "it cannot be shown whole, so it cannot be accepted"
+
+
 async def test_a_plan_is_shown_and_accepted_as_it_was_read(tmp_path: Path) -> None:
     path = write_plan(tmp_path)
     agent, session = await started(tmp_path)
@@ -232,6 +260,21 @@ async def test_a_plan_is_shown_and_accepted_as_it_was_read(tmp_path: Path) -> No
     path.write_text(PLAN + "And delete U2.\n")
     call = agent.prompt(session.session_id, [text_block("go")], **accept)
     assert (await code_of(call))[1] == "plan_changed"
+
+
+async def test_a_cancelled_acceptance_leaves_the_mode(tmp_path: Path, monkeypatch: Any) -> None:
+    digest = hashlib.sha256(write_plan(tmp_path).read_bytes()).hexdigest()
+    agent, session = await started(tmp_path)
+    await agent.set_session_mode(session_id=session.session_id, mode_id="plan")
+
+    async def cancelled_meanwhile(*_args: Any) -> None:
+        await agent.cancel(session.session_id)
+
+    monkeypatch.setattr(agent, "_announce_commands", cancelled_meanwhile)
+    accept = {"copperpilot": {"acceptPlan": {"planId": PLAN_ID, "sha256": digest}}}
+    answer = await agent.prompt(session.session_id, [text_block("")], **accept)
+    assert answer.stop_reason == "cancelled" and session.mode.value == "plan"
+    assert Hosted.requests == []
 
 
 @pytest.mark.parametrize(

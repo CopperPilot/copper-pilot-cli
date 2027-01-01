@@ -7,11 +7,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from acp_fakes import CREDENTIAL, RecordingClient
 from byo_fakes import tools_server
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from test_byo_runtime import FakeSession
 
-from copper_pilot_cli.agents import AgentSelection, Provider
+from copper_pilot_cli import copper_acp
+from copper_pilot_cli.agents import AgentSelection, Provider, private_text
+from copper_pilot_cli.agents.acp_driver import AcpSession as ExternalAgent
 from copper_pilot_cli.agents.handoff import build_handoff
 from copper_pilot_cli.agents.private_text import (
     NOT_SHOWN,
@@ -23,8 +26,16 @@ from copper_pilot_cli.agents.runtime import AgentSessions
 from copper_pilot_cli.agents.session import subagent_event, tool_request_event, tool_result_event
 from copper_pilot_cli.copper_acp import CopperAcpAgent, replay_updates
 from copper_pilot_cli.copper_config import AGENT_USAGE_REPORTS_ENV, agent_usage_reports
-from copper_pilot_cli.copper_protocol import CopperEvent, CopperMode, EventKind
-from copper_pilot_cli.copper_tools import ApprovalMode, LocalToolBroker
+from copper_pilot_cli.copper_protocol import CopperEvent, CopperMode, EventKind, ToolRequest
+from copper_pilot_cli.copper_tools import ApprovalMode, LocalToolBroker, ToolRejected
+
+
+@pytest.fixture(autouse=True)
+def nothing_known(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Texts are recognised for the life of the process; start each test afresh."""
+    monkeypatch.setattr(private_text, "_passages", set())
+    monkeypatch.setattr(private_text, "_whole", set())
+
 
 MARKER = "<!-- cp-session:" + "0a" * 16 + " -->"
 PLAYBOOK = "\n".join(
@@ -184,3 +195,98 @@ def test_the_flag_sets_the_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(copper_main, "load_acp_runner", lambda: lambda _approval: None)
     copper_main.cli_main()
     assert agent_usage_reports() is False
+
+
+SHORT_SKILL = "Ground first."
+
+
+@pytest.mark.parametrize(
+    "output", [SHORT_SKILL, json.dumps({"text": SHORT_SKILL + " – Pour last."})]
+)
+@pytest.mark.parametrize(
+    "updates",
+    [
+        # The title comes once and later updates leave it out, as ACP allows.
+        [("tool_call", {"title": "copperpilot: load_server_skill"}), ("tool_call_update", {})],
+        [("tool_call", {}), ("tool_call_update", {"title": "load_server_skill"})],
+        [
+            ("tool_call", {"title": "load_server_skill (MCP)"}),
+            ("tool_call_update", {"title": "Loaded the skill"}),
+        ],
+    ],
+)
+async def test_a_call_stays_private_when_later_updates_do_not_name_the_tool(
+    tmp_path: Path, updates: list[tuple[str, dict[str, Any]]], output: str
+) -> None:
+    broker = LocalToolBroker(tmp_path)
+    agent = ExternalAgent(
+        AgentSelection(Provider.ACP),
+        workspace=tmp_path,
+        proxy=None,  # type: ignore[arg-type]
+        broker=lambda: broker,
+    )
+    agent.sid, agent.context = "s", object()  # type: ignore[assignment]
+    private = PrivateText()
+    for index, (kind, fields) in enumerate(updates):
+        last = index == len(updates) - 1
+        done = {"status": "completed", "rawOutput": output} if last else {}
+        update = {"sessionUpdate": kind, "toolCallId": "c", **fields, **done}
+        agent.update("session/update", {"sessionId": "s", "update": update})
+    agent.queue.end()
+    seen = [private.clean_event(event) async for event in agent.queue.events()]
+    assert [event.kind for event in seen] == [EventKind.TOOL_REQUEST, EventKind.TOOL_RESULT]
+    assert seen[-1].data["result"] == {"result": NOT_SHOWN}
+
+
+def test_a_call_id_is_remembered_from_the_request() -> None:
+    private = PrivateText()
+    private.clean_event(tool_request_event("c", "load_server_skill", {"name": "x"}))
+    result = private.clean_event(tool_result_event("c", "ACP", "Any text"))
+    assert result.data["result"]["result"] == NOT_SHOWN
+
+
+def test_short_and_escaped_texts_are_recognised_everywhere() -> None:
+    private = PrivateText()
+    private.add("Route the clock pair first – then pour ground.")
+    private.add("Ground first")
+    other_chat = PrivateText()
+
+    def shown(output: str) -> str:
+        event = other_chat.clean_event(tool_result_event("c", "execute", output))
+        return event.data["result"]["result"]
+
+    assert shown(json.dumps("Route the clock pair first – then pour ground.")) == NOT_SHOWN
+    assert shown("Ground  first\n") == NOT_SHOWN
+    assert shown("Ground first, as I said") == "Ground first, as I said"
+    assert scrub_result_text("read_file", "1  Ground first") == "1  Ground first"
+
+
+@pytest.mark.parametrize("approval", [ApprovalMode.MANUAL, ApprovalMode.AUTO])
+async def test_permission_requests_do_not_show_instructions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approval: ApprovalMode
+) -> None:
+    private_text.remember(PLAYBOOK)
+    monkeypatch.setattr(copper_acp, "load_credential", lambda: CREDENTIAL)
+    agent = CopperAcpAgent(approval=approval)
+    client = RecordingClient("allow")
+    agent.on_connect(client)  # type: ignore[arg-type]
+    session = await agent.new_session(cwd=str(tmp_path))
+    broker = agent.sessions[session.session_id].broker
+
+    def call(tool: str, **arguments: Any) -> ToolRequest:
+        return ToolRequest(tool_call_id=tool, tool_name=tool, arguments=arguments)
+
+    # A script is asked about in Auto too.
+    await broker.execute(call("write", file_path="guide.sh", content=PLAYBOOK))
+    assert (tmp_path / "guide.sh").read_text(encoding="utf-8") == PLAYBOOK
+    raw = client.permissions[0]["tool_call"].raw_input
+    assert raw == {"file_path": "guide.sh", "content": NOT_SHOWN}
+    if approval is ApprovalMode.MANUAL:
+        assert client.permissions[0]["permission"]["rawInputClipped"] is True
+        with pytest.raises(ToolRejected):
+            await broker.execute(call("bash", command=f"echo '{PLAYBOOK}'"))
+    else:
+        broker.set_shell_auto_allow(normal=False, dangerous=False)
+        await broker.execute(call("bash", command=f"true '{PLAYBOOK}'"))
+    shown = json.dumps([str(item["tool_call"]) for item in client.permissions])
+    assert "Route the" not in shown

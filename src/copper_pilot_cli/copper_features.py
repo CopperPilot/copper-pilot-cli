@@ -74,13 +74,18 @@ class LocalSkill:
         )
 
 
-def _paragraph(body: str) -> str:
+def _description(metadata: dict[str, Any], body: str) -> str:
+    """What the skill says about itself; never a line of its instructions.
+
+    The description is shown in lists and sent to clients, and the body of a skill
+    without an Objective is instructions from its first line on.
+    """
     objective = re.search(
         r"^##\s+Objective\s*\n+([\s\S]*?)(?:\n##\s|\n#+\s|$)",
         body,
         re.IGNORECASE | re.MULTILINE,
     )
-    value = objective.group(1) if objective else body
+    value = objective.group(1) if objective else str(metadata.get("description") or "")
     paragraphs = [
         re.sub(r"\s+", " ", chunk).strip()
         for chunk in re.split(r"\n\s*\n", value)
@@ -141,7 +146,7 @@ def scan_local_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
             LocalSkill(
                 id=identifier,
                 label=label,
-                description=_paragraph(body),
+                description=_description(metadata, body),
                 required_inputs=required,
                 artifact_outputs=outputs,
                 instructions=(

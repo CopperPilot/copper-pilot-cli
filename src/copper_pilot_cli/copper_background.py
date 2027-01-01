@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from copper_pilot_cli.process_trees import ProcessTree, ProcessTrees
+
 DEFAULT_FOREGROUND_SECONDS = 25.0
 MAX_SHELL_OUTPUT_CHARS = 5_000_000
 OUTPUT_LIMIT_ERROR = "Command output exceeded limit (5MB). Result was truncated before this point."
@@ -95,6 +97,13 @@ async def kill_process_tree(process: asyncio.subprocess.Process) -> None:
         return
 
 
+async def _end(process: asyncio.subprocess.Process, tree: ProcessTree | None) -> None:
+    """End a command; with a ``tree`` also what it left running after it ended itself."""
+    await kill_process_tree(process)
+    if tree is not None:
+        tree.kill()
+
+
 def tool_scripts_dirs() -> list[str]:
     """Console-script directories of the Python environment running the CLI.
 
@@ -149,6 +158,7 @@ class BackgroundTask:
     process: asyncio.subprocess.Process
     buffer: OutputBuffer
     description: str = ""
+    tree: ProcessTree | None = None
     started_at: float = field(default_factory=time.monotonic)
     status: str = "running"
     exit_code: int | None = None
@@ -180,8 +190,11 @@ class BackgroundTask:
 class BackgroundProcessManager:
     """Track background shell tasks for the current hosted turn."""
 
-    def __init__(self) -> None:
+    def __init__(self, trees: ProcessTrees | None = None) -> None:
         self._tasks: dict[str, BackgroundTask] = {}
+        # Set when no command may outlive its chat (ACP): every command is tracked then,
+        # with the programs it leaves running. Brokers of one chat share it.
+        self.trees = trees
         # Called after every change of the list or of a task's state.
         self.on_change: Callable[[], None] | None = None
 
@@ -197,6 +210,7 @@ class BackgroundProcessManager:
         reader: asyncio.Task[None],
         *,
         description: str = "",
+        tree: ProcessTree | None = None,
     ) -> BackgroundTask:
         task = BackgroundTask(
             task_id=uuid.uuid4().hex[:12],
@@ -204,6 +218,7 @@ class BackgroundProcessManager:
             process=process,
             buffer=buffer,
             description=description,
+            tree=tree,
         )
         task._reader = reader
         self._tasks[task.task_id] = task
@@ -253,12 +268,33 @@ class BackgroundProcessManager:
         for task in tasks:
             if task.running:
                 task.status = "killed"
-                await kill_process_tree(task.process)
+                await _end(task.process, task.tree)
                 task.exit_code = task.process.returncode
                 task.done.set()
         self._tasks.clear()
         if tasks:
             self._changed()
+
+    async def close(self) -> None:
+        """End every command, and what commands left running."""
+        await self.kill_all()
+        if self.trees is not None:
+            self.trees.kill_all()
+
+
+_watchers: set[asyncio.Task[None]] = set()
+
+
+def _report_end(
+    process: asyncio.subprocess.Process, trees: ProcessTrees, tree: ProcessTree
+) -> None:
+    async def wait() -> None:
+        await process.wait()
+        trees.ended(tree)
+
+    task = asyncio.create_task(wait())
+    _watchers.add(task)
+    task.add_done_callback(_watchers.discard)
 
 
 async def run_shell(
@@ -278,20 +314,26 @@ async def run_shell(
         process = await spawn_shell(command, cwd)
     except OSError as exc:
         return {"error": f"Could not start command: {exc}"}
+    tree: ProcessTree | None = None
+    if manager.trees is not None:
+        tree = manager.trees.add(process.pid, lambda: process.returncode is not None)
+        _report_end(process, manager.trees, tree)
     buffer = OutputBuffer(output_limit)
     reader = asyncio.create_task(drain(process.stdout, buffer))
     try:
         await asyncio.wait_for(asyncio.shield(process.wait()), foreground_seconds)
     except TimeoutError:
         if buffer.exceeded:
-            await kill_process_tree(process)
+            await _end(process, tree)
             await reader
             return {"error": OUTPUT_LIMIT_ERROR, "timed_out": False, "result": buffer.text()}
         if kill_on_timeout:
-            await kill_process_tree(process)
+            await _end(process, tree)
             await reader
             return {"error": "Command timed out", "timed_out": True, "result": buffer.text()}
-        task = manager.register(command, process, buffer, reader, description=description)
+        task = manager.register(
+            command, process, buffer, reader, description=description, tree=tree
+        )
         initial = buffer.text()
         initial_output = f"\n{initial}" if initial else " (no output yet)"
         return {
@@ -306,13 +348,18 @@ async def run_shell(
             "pid": task.pid,
         }
     except asyncio.CancelledError:
-        await kill_process_tree(process)
+        await _end(process, tree)
         reader.cancel()
         raise
-    await reader
+    try:
+        # Open while anything the command left running still has it.
+        await reader
+    except asyncio.CancelledError:
+        await _end(process, tree)
+        raise
     output = buffer.text()
     if buffer.exceeded:
-        await kill_process_tree(process)
+        await _end(process, tree)
         return {"error": OUTPUT_LIMIT_ERROR, "timed_out": False, "result": output}
     code = process.returncode if process.returncode is not None else -1
     text = output or "<no output>"

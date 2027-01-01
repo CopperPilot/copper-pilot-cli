@@ -18,6 +18,8 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
+from copper_pilot_cli.process_trees import ProcessTree, ProcessTrees
+
 logger = logging.getLogger(__name__)
 
 RequestHandler = Callable[[str, Any], Awaitable[Any]]
@@ -59,7 +61,11 @@ class JsonRpcProcess:
         on_notification: NotificationHandler | None = None,
         env: Mapping[str, str] | None = None,
         cwd: str | None = None,
+        trees: ProcessTrees | None = None,
     ) -> None:
+        # Set when nothing the peer starts may outlive us (see ``process_trees``).
+        self.trees = trees
+        self._tree: ProcessTree | None = None
         self.argv = list(argv)
         self.on_request = on_request
         self.on_notification = on_notification
@@ -88,16 +94,22 @@ class JsonRpcProcess:
         if os.name != "nt":
             # Own process group, so closing kills the agent's whole tree.
             kwargs["start_new_session"] = True
+        env = self.env
+        if self.trees is not None:
+            env = {**(os.environ if env is None else env), **self.trees.environment()}
         self.process = await asyncio.create_subprocess_exec(
             *self.argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=self.env,
+            env=env,
             cwd=self.cwd,
             limit=_LINE_LIMIT,
             **kwargs,
         )
+        if self.trees is not None:
+            process = self.process
+            self._tree = self.trees.add(process.pid, lambda: process.returncode is not None)
         self.exited = asyncio.get_running_loop().create_future()
         self._reader = asyncio.create_task(self._read())
         self._stderr_reader = asyncio.create_task(self._read_stderr())
@@ -247,6 +259,10 @@ class JsonRpcProcess:
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+        if self._tree is not None and self.trees is not None:
+            if process is not None and process.returncode is not None:
+                self.trees.ended(self._tree)
+            self._tree.kill()
 
 
 def kill_tree(process: asyncio.subprocess.Process) -> None:

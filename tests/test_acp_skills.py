@@ -194,6 +194,31 @@ async def test_a_project_skill_names_a_list_the_service_still_knows(
     assert len(Hosted.requests) == asked
 
 
+async def test_a_prompt_holds_the_chat_while_its_skill_is_looked_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looking, go_on = asyncio.Event(), asyncio.Event()
+
+    async def slow(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        looking.set()
+        await go_on.wait()
+        return await Service.resolve(*args, **kwargs)
+
+    agent = await connect("skills", "sessions")
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    monkeypatch.setattr(acp_skills, "resolve_skill_manifest", slow)
+    first = asyncio.create_task(say(agent, session, "/review the board"))
+    await looking.wait()
+    assert (await code_of(say(agent, session, "hi")))[1] == "session_busy"
+    assert (await code_of(agent.delete_session(session)))[1] == "session_busy"
+    await agent.cancel(session)
+    go_on.set()
+    assert (await first).stop_reason == "cancelled"
+    assert Hosted.requests == [], "a prompt that was cancelled in time never starts"
+    await say(agent, session, "/review the board")
+    assert len(Hosted.requests) == 1
+
+
 async def test_what_is_refused(tmp_path: Path) -> None:
     agent = await connect("skills")
     session = (await agent.new_session(cwd=str(tmp_path))).session_id

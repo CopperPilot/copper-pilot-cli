@@ -229,6 +229,51 @@ async def test_byo_turns_persist_switch_with_handoff_and_never_store_the_guide(
     assert b"Query the KiCad design." not in stored.read_bytes()
 
 
+@pytest.mark.parametrize("elsewhere", ["another provider", "another process"])
+async def test_an_agent_that_missed_a_turn_starts_again_with_the_whole_chat(
+    tmp_path: Path, elsewhere: str
+) -> None:
+    created: list[FakeSession] = []
+
+    def factory(selection: AgentSelection, **kwargs: Any) -> FakeSession:
+        created.append(FakeSession(selection, **kwargs))
+        return created[-1]
+
+    async with tools_server() as fake:
+        broker = LocalToolBroker(tmp_path, mode=ApprovalMode.AUTO)
+        agent = CopperPilotAgent(tmp_path, credential=fake.credential, tool_broker=broker)
+        agent.agent_sessions = AgentSessions(  # ty: ignore[missing-attribute]
+            credential=lambda: fake.credential,
+            broker=lambda: broker,
+            factories={Provider.CODEX: factory},
+        )
+        codex = {"copper_provider": "codex", "copper_agent": {}}
+        async with create_copper_graph(agent) as runtime:
+            await _run(runtime, "chat", tmp_path, message="What is U1?", **codex)
+            # A turn this Codex never saw. CopperPilot's own and one of another process
+            # look the same here: they are in the saved chat only.
+            away: dict[str, Any] = {
+                "messages": [
+                    HumanMessage(content="Make R1 4k7", id="h2"),
+                    AIMessage(content="R1 is 4k7 now", id="a2"),
+                ]
+            }
+            if elsewhere == "another provider":
+                away["copper_provider"] = "copperpilot"
+            await runtime.aupdate_state(
+                runtime.config("chat", tmp_path), away, as_node="copper_pilot"
+            )
+            await _run(runtime, "chat", tmp_path, message="Which value has R1?", **codex)
+            await _run(runtime, "chat", tmp_path, message="Thanks", **codex)
+        await agent.agent_sessions.aclose()
+
+    first, second = created
+    assert first.closed and first.prompts == ["What is U1?"]
+    assert "Make R1 4k7" in second.prompts[0] and "R1 is 4k7 now" in second.prompts[0]
+    assert second.prompts[0].endswith("[Current user request]\nWhich value has R1?")
+    assert second.prompts[1:] == ["Thanks"], "nothing was missed, so it goes on"
+
+
 async def test_byo_failure_is_a_clear_error_event(tmp_path: Path) -> None:
     def factory(selection: AgentSelection, **kwargs: Any) -> FakeSession:
         session = FakeSession(selection, **kwargs)

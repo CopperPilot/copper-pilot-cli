@@ -82,6 +82,15 @@ _ISOLATED_TURN = {
     "approvalsReviewer": "user",
     "environments": [],
 }
+# Where an isolated thread sends the chat and CopperPilot's guide: OpenAI, with the
+# user's own login, whatever provider or address ``config.toml`` names. The empty
+# address is Codex's built-in one, which depends on the kind of login.
+OPENAI_PROVIDER = "openai"
+ISOLATED_CONFIG = {
+    "model_provider": OPENAI_PROVIDER,
+    "openai_base_url": "",
+    "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+}
 # Work of Codex's own tools: an isolated thread has none of it.
 _OWN_ACTIONS = frozenset(
     {"commandExecution", "fileChange", "mcpToolCall", "imageView", "collabAgentToolCall"}
@@ -108,8 +117,14 @@ def client_info() -> dict[str, Any]:
     return {"name": CLIENT_NAME, "title": CLIENT_NAME, "version": __version__}
 
 
-def app_server_argv(codex: str) -> list[str]:
-    return [codex, "app-server", "-c", "thread_unload_delay_secs=0"]
+def app_server_argv(codex: str, *, isolated: bool = False) -> list[str]:
+    argv = [codex, "app-server", "-c", "thread_unload_delay_secs=0"]
+    if isolated:
+        for name, value in ISOLATED_CONFIG.items():
+            argv += ["-c", f"{name}={json.dumps(value)}"]
+        # A program of the user's that gets every prompt and answer.
+        argv += ["-c", "notify=[]"]
+    return argv
 
 
 def mcp_server_config(relay_address: str, relay_token: str) -> dict[str, Any]:
@@ -183,11 +198,11 @@ def account_label(payload: Any) -> tuple[bool | None, str]:
     return True, "Authenticated"
 
 
-async def _probe(method: str, params: dict[str, Any]) -> Any:
+async def _probe(method: str, params: dict[str, Any], *, isolated: bool = False) -> Any:
     codex = find_codex()
     if codex is None:
         return None
-    rpc = JsonRpcProcess(app_server_argv(codex))
+    rpc = JsonRpcProcess(app_server_argv(codex, isolated=isolated))
     await rpc.start()
     try:
         await rpc.request(
@@ -201,7 +216,8 @@ async def _probe(method: str, params: dict[str, Any]) -> Any:
         await rpc.aclose()
 
 
-async def codex_status() -> AgentStatus:
+async def codex_status(*, isolated: bool = False) -> AgentStatus:
+    """``isolated``: as the strict profile would use it, with the OpenAI login only."""
     path = find_codex()
     if path is None:
         return AgentStatus(False, None, "not installed (`codex` not on PATH)")
@@ -209,7 +225,7 @@ async def codex_status() -> AgentStatus:
     numbers = _version(printed)
     version = ".".join(map(str, numbers)) if numbers else None
     try:
-        payload = await _probe("account/read", {"refreshToken": False})
+        payload = await _probe("account/read", {"refreshToken": False}, isolated=isolated)
     except (JsonRpcError, ProcessExited, TimeoutError, OSError) as exc:
         return AgentStatus(
             True, None, f"installed; status unavailable ({type(exc).__name__})", path, version
@@ -218,14 +234,23 @@ async def codex_status() -> AgentStatus:
     return AgentStatus(True, logged_in, label, path, version, "" if logged_in else "auth")
 
 
-async def list_codex_models() -> list[AgentModel]:
+async def list_codex_models(*, isolated: bool = False) -> list[AgentModel]:
     """Models from the user's own Codex (``model/list``)."""
     try:
-        payload = await _probe("model/list", {"includeHidden": False})
+        payload = await _probe("model/list", {"includeHidden": False}, isolated=isolated)
     except (JsonRpcError, ProcessExited, TimeoutError, OSError) as exc:
         logger.info("codex model/list failed (%s)", type(exc).__name__)
         return []
     return codex_models(payload)
+
+
+def _not_isolated(why: str) -> agent_errors.AgentError:
+    return agent_errors.AgentError(
+        agent_errors.PROTOCOL,
+        f"Codex cannot be limited the way asking before every action needs: {why}.",
+        provider=Provider.CODEX,
+        retryable=False,
+    )
 
 
 def _error_info_kind(info: Any) -> str | None:
@@ -291,7 +316,7 @@ class CodexSession(AgentSession):
             codex = self.codex_path or find_codex()
             if codex is None:
                 raise agent_errors.not_installed(Provider.CODEX, CODEX_BINARY)
-            argv = app_server_argv(codex)
+            argv = app_server_argv(codex, isolated=self.isolated is not None)
         await self.proxy.start()
         address = await self.relay.start() if self.isolated is None else ""
         self.rpc = JsonRpcProcess(
@@ -300,6 +325,7 @@ class CodexSession(AgentSession):
             on_notification=self._on_notification,
             env=self.env,
             cwd=str(self.workspace),
+            trees=self._broker().background.trees,
         )
         try:
             await self.rpc.start()
@@ -334,6 +360,10 @@ class CodexSession(AgentSession):
             if self.selection.model:
                 params["model"] = self.selection.model
             response = await self.rpc.request("thread/start", params, timeout=120)
+            if self.isolated is not None and (
+                not isinstance(response, dict) or response.get("modelProvider") != OPENAI_PROVIDER
+            ):
+                raise _not_isolated("it started with another model provider")
         except agent_errors.AgentError:
             await self.aclose()
             raise
@@ -371,6 +401,7 @@ class CodexSession(AgentSession):
             )
         return {
             **_ISOLATED_TURN,
+            **await self._isolated_provider(),
             "sandbox": "read-only",
             "isolatedDynamicTools": True,
             "baseInstructions": f"You are Codex, a careful engineering agent. {ISOLATED_NOTE}",
@@ -384,6 +415,38 @@ class CodexSession(AgentSession):
                 for item in await tools.list_tools()
             ],
         }
+
+    async def _isolated_provider(self) -> dict[str, Any]:
+        """Check that the chat goes to OpenAI with the user's login, and to a model it has."""
+        assert self.rpc is not None
+        cwd = {"cwd": str(self.workspace)}
+        answer = await self.rpc.request("config/read", cwd, timeout=60)
+        config = answer.get("config") if isinstance(answer, dict) else None
+        if not isinstance(config, dict):
+            raise _not_isolated("it did not show its configuration")
+        for name, wanted in ISOLATED_CONFIG.items():
+            # Managed settings of a company can win over ours.
+            if (config.get(name) or "") != wanted:
+                raise _not_isolated(f"its configuration sets {name}")
+        account = await self.rpc.request("account/read", {"refreshToken": False}, timeout=60)
+        if account_label(account)[0] is False:
+            raise agent_errors.AgentError(
+                agent_errors.AUTH_REQUIRED,
+                "Asking before every action needs Codex's own OpenAI login; a model provider "
+                "from config.toml is not used then. Run `codex login` in a terminal, then send "
+                "your message again.",
+                provider=Provider.CODEX,
+                retryable=False,
+            )
+        params = {"modelProvider": OPENAI_PROVIDER}
+        if not self.selection.model:
+            listed = await self.rpc.request("model/list", {"includeHidden": True}, timeout=60)
+            models = codex_models(listed)
+            default = next((item.id for item in models if item.is_default), None)
+            # ``config.toml`` may name a model of the provider that is not used here.
+            if default and config.get("model") not in {item.id for item in models}:
+                params["model"] = default
+        return params
 
     def _classify(self, message: str, data: Any = None) -> agent_errors.AgentError:
         lowered = message.lower()
