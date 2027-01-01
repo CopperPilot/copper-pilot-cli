@@ -258,6 +258,14 @@ def file_lock(path: Path, *, seconds: float = 0.0, remove: bool = False) -> Gene
         _release(handle, path, remove=remove)
 
 
+def remove_unused_locks(folder: Path) -> None:
+    """Delete the ``*.lock`` files nobody holds: a process that was killed leaves its own."""
+    for path in folder.glob("*.lock"):
+        with contextlib.suppress(OSError):
+            if (handle := _try_lock(path)) is not None:
+                _release(handle, path, remove=True)
+
+
 @contextlib.contextmanager
 def state_lock(destination: Path) -> Generator[None]:
     """Serialize read-modify-write of a state file across processes (POSIX only)."""

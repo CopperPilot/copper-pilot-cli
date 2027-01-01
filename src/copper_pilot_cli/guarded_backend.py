@@ -185,7 +185,7 @@ class GuardedBackend(LocalShellBackend):
 
     @contextlib.contextmanager
     def _writing(self, file_path: str) -> Generator[str | None]:
-        """One process at a time; yields why an approved change cannot be made now."""
+        """One process at a time; yields why the file cannot be written now, if so."""
         guard = current_guard()
         approved = guard.path if guard is not None else None
         with contextlib.ExitStack() as stack:
@@ -194,8 +194,6 @@ class GuardedBackend(LocalShellBackend):
                 target = approved or self._resolve_path(file_path)
                 stack.enter_context(pinned_files.writing(target, required=approved is not None))
             except TargetBusy as exc:
-                assert guard is not None
-                guard.failure = exc
                 refused = str(exc)
             except (OSError, RuntimeError, ValueError):
                 pass  # not a path: the write itself says so
@@ -329,7 +327,7 @@ class GuardedBackend(LocalShellBackend):
         for file_path, content in files:
             with self._writing(file_path) as refused:
                 responses += (
-                    [FileUploadResponse(path=file_path, error="invalid_path")]
+                    [FileUploadResponse(path=file_path, error=refused)]
                     if refused
                     else self._upload(file_path, content)
                 )
