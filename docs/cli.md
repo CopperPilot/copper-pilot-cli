@@ -377,6 +377,13 @@ exits with status 2. `copper-pilot acp auth login` is accepted as an alias for
 advertised login method by appending its arguments to the agent command. One ACP session is one CopperPilot thread, and the
 session `cwd` is the workspace. Uses the stored device-login credential and
 advertises a terminal auth method that runs `copper-pilot auth login`.
+[acp.md](acp.md) describes everything a client can rely on.
+
+`copper-pilot acp --approval manual` is for clients that decide on every action themselves. Each
+write, command and read outside the workspace becomes one permission request with the exact paths
+or the whole command. There is no "Allow all for this session", an action too big to show in full
+is refused, and the targets are checked again right before the action runs. The default, `--approval
+auto`, is unchanged. See [Strict approvals](acp.md#strict-approvals).
 
 | ACP feature | CopperPilot behavior |
 |-------------|----------------------|

@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -68,6 +69,16 @@ from langchain_core.messages import HumanMessage
 from websockets.exceptions import InvalidStatus
 
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.approval_detail import (
+    APPROVAL_TIMEOUT_SECONDS,
+    MAX_ARGUMENT_BYTES,
+    MAX_COMMAND_BYTES,
+    MAX_PATHS,
+    ActionDetail,
+    NotShowable,
+    changed_since,
+    describe_action,
+)
 from copper_pilot_cli.chat_context import (
     COMPACT_CONFIRM_SECONDS,
     COMPACTION_EVENT,
@@ -478,6 +489,10 @@ def save_attachments(images: list[tuple[bytes, str]], workspace: Path) -> list[d
     if not images:
         return []
     root = workspace / ATTACHMENT_DIR
+    if not root.resolve().is_relative_to(workspace.resolve()):
+        raise RequestError.invalid_params(
+            {"details": f"{ATTACHMENT_DIR.as_posix()} links to a folder outside the workspace."}
+        )
     root.mkdir(parents=True, exist_ok=True)
     attachments: list[dict[str, Any]] = []
     for payload, suffix in images:
@@ -597,7 +612,59 @@ def available_commands() -> list[AvailableCommand]:
     return commands
 
 
-UNFINISHED_META_KEY = "copperpilot"
+# Everything CopperPilot adds to a standard message sits under ``_meta.copperpilot``.
+# docs/acp.md is the contract; raise a feature's version only for incompatible changes.
+META_KEY = "copperpilot"
+CONTRACT_VERSION = 1
+UNFINISHED_META_KEY = META_KEY
+
+
+def approval_capability(strict: bool) -> dict[str, Any]:
+    """``agentCapabilities._meta.copperpilot.approval``."""
+    return {
+        "version": 1,
+        "profile": "manual" if strict else "auto",
+        "sessionGrants": not strict,
+        "maxCommandBytes": MAX_COMMAND_BYTES,
+        "maxArgumentBytes": MAX_ARGUMENT_BYTES,
+        "maxPaths": MAX_PATHS,
+        "timeoutSeconds": int(APPROVAL_TIMEOUT_SECONDS),
+    }
+
+
+def permission_meta(
+    request: ApprovalRequest, detail: ActionDetail, *, clipped: bool, remaining: float
+) -> dict[str, Any]:
+    """``_meta.copperpilot.permission`` of a strict ``session/request_permission``."""
+    expires = datetime.now(UTC) + timedelta(seconds=remaining)
+    return {
+        "version": 1,
+        "requestId": uuid.uuid4().hex,
+        "provider": "copperpilot" if detail.exact else "unknown",
+        "action": detail.action,
+        "tool": detail.tool,
+        "exact": detail.exact,
+        "command": detail.command,
+        "cwd": detail.cwd,
+        "paths": [
+            {
+                "path": item.path,
+                "requested": item.requested,
+                "access": item.access,
+                "inside": item.inside,
+                "state": item.state,
+                "sha256": item.sha256,
+                "size": item.size,
+            }
+            for item in detail.paths
+        ],
+        "outsideWorkspace": request.outside_workspace,
+        "argumentsSha256": detail.arguments_sha256,
+        "argumentsBytes": detail.arguments_bytes,
+        "rawInputClipped": clipped,
+        "singleUse": True,
+        "expiresAt": expires.isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
 
 
 def billed_usage(payload: Any) -> tuple[int, int] | None:
@@ -871,6 +938,8 @@ class CopperAcpAgent:
         default_effort: CopperEffort = CopperEffort.BALANCED,
     ) -> None:
         self.approval = approval
+        # ``--approval manual``: the client decides on every action (docs/acp.md).
+        self.strict = approval is ApprovalMode.MANUAL
         self.default_mode = default_mode
         self.default_effort = default_effort
         self.elicitation_form = False
@@ -934,6 +1003,7 @@ class CopperAcpAgent:
             mode=self.approval,
             always_allow_shell_commands=normal_shell,
             always_allow_dangerous_shell_commands=dangerous_shell,
+            strict=self.strict,
         )
 
     def _register(
@@ -974,7 +1044,14 @@ class CopperAcpAgent:
         return InitializeResponse(
             protocol_version=min(protocol_version, PROTOCOL_VERSION),
             agent_capabilities=AgentCapabilities(
-                load_session=True, prompt_capabilities=PromptCapabilities(image=True)
+                load_session=True,
+                prompt_capabilities=PromptCapabilities(image=True),
+                field_meta={
+                    META_KEY: {
+                        "contract": CONTRACT_VERSION,
+                        "approval": approval_capability(self.strict),
+                    }
+                },
             ),
             auth_methods=[
                 TerminalAuthMethod(
@@ -1746,6 +1823,8 @@ class CopperAcpAgent:
         self, session: AcpSession
     ) -> Callable[[ApprovalRequest], Awaitable[bool]]:
         async def approve(request: ApprovalRequest) -> bool:
+            if self.strict:
+                return await self._approve_strict(session, request)
             title = tool_title(request.tool_name, request.arguments)
             options = [
                 PermissionOption(option_id=OPTION_ALLOW, name="Allow", kind="allow_once"),
@@ -1790,6 +1869,81 @@ class CopperAcpAgent:
             return choice == OPTION_ALLOW
 
         return approve
+
+    async def _approve_strict(self, session: AcpSession, request: ApprovalRequest) -> bool:
+        """Ask about one action, exactly as it will run; only an explicit Allow allows."""
+        canonical = canonical_tool_name(request.tool_name)
+        detail = request.detail
+        described_here = detail is None
+        if detail is None:
+            # A local agent asks for itself: show what it says, marked as not exact.
+            try:
+                detail = await asyncio.to_thread(
+                    describe_action, session.workspace, canonical, request.arguments, exact=False
+                )
+            except NotShowable as exc:
+                logger.warning("Refused %s: %s", request.tool_name, exc)
+                return False
+        remaining = (
+            APPROVAL_TIMEOUT_SECONDS
+            if request.deadline is None
+            else request.deadline - time.monotonic()
+        )
+        if remaining <= 0:
+            return False
+        # Commands are never shortened; file contents are, for display (the hash covers them).
+        limit = (
+            _MAX_ACP_RAW_STRING_CHARS if detail.action in {"write", "edit"} else MAX_ARGUMENT_BYTES
+        )
+        raw_input = acp_raw(detail.arguments, limit)
+        title = detail.command and f"$ {detail.command}"
+        if not title:
+            title = " ".join([canonical, *(item.path for item in detail.paths[:1])])
+        if request.outside_workspace:
+            title = f"Outside the workspace: {title}"
+        try:
+            response = await asyncio.wait_for(
+                self.conn.request_permission(
+                    session_id=session.session_id,
+                    tool_call=ToolCallUpdate(
+                        tool_call_id=request.tool_call_id,
+                        title=title,
+                        kind=tool_kind(canonical),
+                        status="pending",
+                        content=[tool_content(text_block(request.reason))],
+                        locations=[ToolCallLocation(path=item.path) for item in detail.paths]
+                        or None,
+                        raw_input=raw_input,
+                    ),
+                    options=[
+                        PermissionOption(option_id=OPTION_ALLOW, name="Allow", kind="allow_once"),
+                        PermissionOption(
+                            option_id=OPTION_REJECT, name="Reject", kind="reject_once"
+                        ),
+                    ],
+                    **{
+                        META_KEY: {
+                            "permission": permission_meta(
+                                request,
+                                detail,
+                                clipped=raw_input != detail.arguments,
+                                remaining=remaining,
+                            )
+                        }
+                    },
+                ),
+                remaining,
+            )
+        except TimeoutError:
+            logger.warning("No answer to an approval in %.0fs; refusing it", remaining)
+            return False
+        if _selected_option(response) != OPTION_ALLOW:
+            return False
+        # The broker repeats this check for its own actions, next to running them.
+        return (
+            not described_here
+            or await asyncio.to_thread(changed_since, session.workspace, detail) is None
+        )
 
     async def _await_answer(self, request: Coroutine[Any, Any, Any]) -> Any | None:
         """Bound a question to the hosted tool-result window (two minutes).

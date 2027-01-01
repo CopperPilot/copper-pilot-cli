@@ -83,6 +83,7 @@ class BridgeBroker:
             parent.always_allow_shell_commands,
             parent.always_allow_dangerous_shell_commands,
             parent.has_approver,
+            parent.strict,
         )
         if self._broker is None or key != self._key:
             self._broker = LocalToolBroker(
@@ -96,6 +97,7 @@ class BridgeBroker:
                 # Design files written by the agent's CopperPilot edit tools
                 # (inside the workspace) are routine under Auto, like a subagent's.
                 routine_kicad_writes=True,
+                strict=parent.strict,
             )
             self._key = key
         return self._broker
@@ -317,6 +319,10 @@ def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str
     title = (lines[0] if lines else "Agent plan")[:80]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48] or "agent-plan"
     directory = workspace / ".copperpilot" / "plans"
+    if not directory.resolve().is_relative_to(workspace.resolve()):
+        raise agent_errors.AgentError(
+            agent_errors.UNKNOWN, ".copperpilot/plans links to a folder outside the workspace."
+        )
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{slug}.plan.md"
     counter = 2

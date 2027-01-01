@@ -244,7 +244,8 @@ values persist in the thread checkpoint, so `session/load` restores them.
 MCP cannot show the TUI, so Manual is not available there. `ask` and `plan`
 always use Auto. `run` and `resume` default to Auto.
 
-ACP sessions start in Auto. Anything Auto would have prompted for in the TUI
+ACP sessions start in Auto, unless the client starts `copper-pilot acp --approval manual`
+([strict approvals](acp.md#strict-approvals)). Anything Auto would have prompted for in the TUI
 is sent to the editor as `session/request_permission` with Allow, Allow all
 for this session, and Reject. Choosing "Allow all" puts that session in YOLO
 until the server exits. Hosted clarifying questions use ACP form elicitation

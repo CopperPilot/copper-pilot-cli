@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import mimetypes
 import re
 import shlex
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -17,6 +19,13 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import ToolMessage
 
+from copper_pilot_cli.approval_detail import (
+    APPROVAL_TIMEOUT_SECONDS,
+    ActionDetail,
+    NotShowable,
+    changed_since,
+    describe_action,
+)
 from copper_pilot_cli.copper_background import (
     DEFAULT_FOREGROUND_SECONDS,
     BackgroundProcessManager,
@@ -81,6 +90,10 @@ class ApprovalRequest:
     # Set when a shell command reaches outside the workspace. Front ends show
     # it and must not offer an "always allow" for the request.
     outside_workspace: str | None = None
+    # Strict approval only: exactly what will run (see ``approval_detail``).
+    detail: ActionDetail | None = None
+    # Strict approval only: refuse when nobody answered by then (``time.monotonic``).
+    deadline: float | None = None
 
 
 ApprovalHandler = Callable[[ApprovalRequest], Awaitable[bool]]
@@ -490,8 +503,12 @@ class LocalToolBroker:
         routine_kicad_writes: bool = False,
         routine_skill_writes: bool = False,
         cas_writes: bool = True,
+        strict: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
+        # Every write, command and read outside the workspace asks, whatever ``mode``
+        # says, with an exact description that is checked again before it runs.
+        self.strict = strict
         # See ``routine_action``: KiCad design writes from a delegated subagent turn.
         self.routine_kicad_writes = routine_kicad_writes
         # See ``routine_action``: skill installs (standalone MCP server only).
@@ -507,6 +524,9 @@ class LocalToolBroker:
         self._inflight: dict[str, asyncio.Task[Any]] = {}
         # Batched tool calls run concurrently; prompts to the user must not.
         self._prompt_lock = asyncio.Lock()
+        # Strict approval: a write runs before the next one is described, so a
+        # batch of edits to one file does not invalidate its own approvals.
+        self._strict_write_lock = asyncio.Lock()
         self.background = BackgroundProcessManager()
         self.foreground_seconds = DEFAULT_FOREGROUND_SECONDS
         self._middleware: FilesystemMiddleware[Any, Any] | None = None
@@ -693,6 +713,71 @@ class LocalToolBroker:
         if not approved:
             raise ToolRejected(f"blocked: outside the workspace ({scope}); the user declined")
 
+    def _strictly_gated(self, request: ToolRequest, canonical_name: str, external: bool) -> bool:
+        if external:
+            # Other paths outside the workspace are refused by ``_authorized``.
+            return self._is_external_kicad_library_read(request, canonical_name)
+        return canonical_name in _MUTATION_TOOLS or canonical_name == "execute"
+
+    async def _execute_strict(
+        self, request: ToolRequest, canonical_name: str, external: bool
+    ) -> Any:
+        """Ask with the exact action, check that nothing moved, then run that action."""
+        # What is shown is what runs: nobody else holds these arguments.
+        request = request.model_copy(update={"arguments": copy.deepcopy(request.arguments)})
+        # Counted from the arrival: time spent waiting for earlier writes is gone too.
+        deadline = time.monotonic() + APPROVAL_TIMEOUT_SECONDS
+        if canonical_name not in _MUTATION_TOOLS:
+            await self._authorize_strict(request, canonical_name, deadline)
+            return await self._dispatch_strict(request, canonical_name, external)
+        async with self._strict_write_lock:
+            await self._authorize_strict(request, canonical_name, deadline)
+            return await self._dispatch_strict(request, canonical_name, external)
+
+    async def _authorize_strict(
+        self, request: ToolRequest, canonical_name: str, deadline: float
+    ) -> None:
+        try:
+            detail = await asyncio.to_thread(
+                describe_action, self.workspace, canonical_name, request.arguments
+            )
+        except NotShowable as exc:
+            raise ToolRejected(f"{request.tool_name} was refused: {exc}.") from exc
+        scope = (
+            outside_workspace_reason(detail.command, self.workspace)
+            if canonical_name == "execute"
+            else next((f"reads {item.path}" for item in detail.paths if not item.inside), None)
+        )
+        approved = await self.approve(
+            ApprovalRequest(
+                tool_call_id=request.tool_call_id,
+                tool_name=request.tool_name,
+                arguments=copy.deepcopy(request.arguments),
+                reason=f"Outside the workspace: {scope}" if scope else "Local side effect",
+                canonical_name=canonical_name,
+                outside_workspace=scope,
+                detail=detail,
+                deadline=deadline,
+            )
+        )
+        if not approved:
+            raise ToolRejected(f"{request.tool_name} was rejected.")
+        changed = await asyncio.to_thread(changed_since, self.workspace, detail)
+        if changed is not None:
+            raise ToolRejected(
+                f"{changed} changed while the approval was open, so nothing was done. "
+                "Read it again and retry."
+            )
+
+    async def _dispatch_strict(
+        self, request: ToolRequest, canonical_name: str, external: bool
+    ) -> Any:
+        arguments, now_external = self._normalize_arguments(request, canonical_name)
+        arguments.pop("if_match", None)
+        if now_external is not external:
+            raise ToolRejected("The target moved while the approval was open.")
+        return await self._dispatch(request, canonical_name, arguments, external)
+
     def _virtual_path(self, raw: object) -> tuple[str, bool]:
         resolved = _resolve_path(self.workspace, raw)
         if resolved is None:
@@ -794,8 +879,11 @@ class LocalToolBroker:
             refused = self._cas_refusal(request, arguments, external)
             if refused is not None:
                 return refused
-        await self._authorized(request, canonical_name, external=external)
-        result = await self._dispatch(request, canonical_name, arguments, external)
+        if self.strict and self._strictly_gated(request, canonical_name, external):
+            result = await self._execute_strict(request, canonical_name, external)
+        else:
+            await self._authorized(request, canonical_name, external=external)
+            result = await self._dispatch(request, canonical_name, arguments, external)
         if (
             self.cas_writes
             and canonical_name in _CAS_READ_TOOLS | _CAS_WRITE_TOOLS
