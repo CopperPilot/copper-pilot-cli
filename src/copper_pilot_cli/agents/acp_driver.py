@@ -14,6 +14,7 @@ from copper_pilot_cli.agents.claude_driver import AgentStatus
 from copper_pilot_cli.agents.codex_driver import mcp_server_config
 from copper_pilot_cli.agents.jsonrpc import JsonRpcProcess, MethodNotFound
 from copper_pilot_cli.agents.mcp_server import ProxyBackend, RelayServer
+from copper_pilot_cli.agents.private_text import returns_instructions
 from copper_pilot_cli.agents.session import (
     AgentSession,
     TurnContext,
@@ -115,6 +116,7 @@ class AcpSession(AgentSession):
         )
         self.sid = ""
         self.context: TurnContext | None = None
+        self.titles: dict[str, str] = {}
         self.queue = TurnQueue()
 
     @property
@@ -183,22 +185,32 @@ class AcpSession(AgentSession):
             return {"outcome": {"outcome": "selected", "optionId": once["optionId"]}}
         return {"outcome": {"outcome": "cancelled"}}
 
+    def title(self, update: dict[str, Any]) -> str:
+        """What a call is called. Later updates may leave it out or reword it, but a call
+        that returns CopperPilot's instructions stays one (see ``private_text``)."""
+        call_id = update["toolCallId"]
+        known = self.titles.get(call_id, "")
+        if not returns_instructions(known):
+            known = str(update.get("title") or known or "ACP")
+            self.titles[call_id] = known
+        return known
+
     def update(self, method: str, params: Any) -> None:
         if method != "session/update" or params.get("sessionId") != self.sid or not self.context:
             return
         u = params["update"]
         kind = u["sessionUpdate"]
+        if kind in ("tool_call", "tool_call_update"):
+            title = self.title(u)
         if kind == "agent_message_chunk" and u["content"]["type"] == "text":
             self.queue.put(CopperEvent(EventKind.TEXT, u["content"]["text"]))
         if kind == "tool_call":
-            self.queue.put(
-                tool_request_event(u["toolCallId"], u.get("title", "ACP"), u.get("rawInput") or {})
-            )
+            self.queue.put(tool_request_event(u["toolCallId"], title, u.get("rawInput") or {}))
         if kind in ("tool_call", "tool_call_update") and u.get("status") in ("completed", "failed"):
             self.queue.put(
                 tool_result_event(
                     u["toolCallId"],
-                    u.get("title", "ACP"),
+                    title,
                     str(u.get("rawOutput") or u.get("status")),
                     error=u["status"] == "failed",
                 )
@@ -207,6 +219,7 @@ class AcpSession(AgentSession):
     async def run_turn(self, prompt: str, context: TurnContext) -> AsyncIterator[CopperEvent]:
         await self.start()
         self.context = context
+        self.titles = {}
         self.queue = TurnQueue()
         self.proxy.emit = self.queue.put
         # ACP agents can persist prompts. Keep the private guide out of their history.

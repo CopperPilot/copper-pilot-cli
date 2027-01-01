@@ -6,6 +6,7 @@ import contextlib
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,13 @@ DEFAULT_API_URL = "https://copperpilot.ai"
 APP_HOME_ENV = "COPPER_PILOT_CLI_HOME"
 API_URL_ENV = "COPPER_PILOT_API_URL"
 AGENT_USAGE_REPORTS_ENV = "COPPER_PILOT_AGENT_USAGE_REPORTS"
+# "allow" or "refuse" the signed-in user's own ~/.copper-pilot; see `refuse_real_home`.
+REAL_HOME_ENV = "COPPER_PILOT_REAL_HOME"
+_COMMANDS = {"copper-pilot", "copper-pilot-cli"}
+
+
+class RealHomeRefused(RuntimeError):
+    """A test or a development script was about to use the user's own login and chats."""
 
 
 def normalize_base_url(value: str | None) -> str:
@@ -28,10 +36,78 @@ def normalize_base_url(value: str | None) -> str:
     return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
 
 
+def _account_home() -> Path | None:
+    """The user's home folder as the system knows it, whatever HOME says."""
+    if sys.platform == "win32":
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(260)
+        profile = 0x28  # CSIDL_PROFILE
+        failed = ctypes.windll.shell32.SHGetFolderPathW(None, profile, None, 0, buffer)
+        return None if failed else Path(buffer.value)
+    import pwd
+
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return None
+
+
+def _is_real_home(home: Path) -> bool:
+    account = _account_home()
+    if account is None:
+        return False
+    real = account / ".copper-pilot"
+    own = {real.resolve(), (real / ".state").resolve()}
+    used = (home.resolve(), (home / ".state").resolve())
+    return any(path == mine or mine in path.parents for path in used for mine in own)
+
+
+def _started_as_command() -> bool:
+    """Whether this process is the CLI itself, not a script that imports it."""
+    main = sys.modules.get("__main__")
+    spec = getattr(main, "__spec__", None)
+    if spec is not None and spec.name == f"{__package__}.__main__":
+        return True
+    return Path(sys.argv[0] if sys.argv else "").name.removesuffix(".exe") in _COMMANDS
+
+
+def refuse_real_home() -> bool:
+    """Whether this process must stay out of the user's own ~/.copper-pilot.
+
+    True in tests (and in processes they start), and in a script that imports the
+    package from a source checkout. Such code once replaced a login and filled a chat
+    database. `COPPER_PILOT_REAL_HOME` decides when it is set.
+    """
+    wanted = os.environ.get(REAL_HOME_ENV, "").strip().lower()
+    if wanted:
+        return wanted != "allow"
+    if "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ:
+        return True
+    checkout = Path(__file__).resolve().parents[2]
+    return (checkout / "tests" / "conftest.py").is_file() and not _started_as_command()
+
+
+if refuse_real_home():
+    # A CLI started by this process must not do what this process may not.
+    os.environ[REAL_HOME_ENV] = "refuse"
+
+
 def app_home() -> Path:
-    """Return the private per-user CopperPilot CLI home."""
+    """Return the private per-user CopperPilot CLI home.
+
+    Raises:
+        RealHomeRefused: A test or a development script would use the user's own.
+    """
     override = os.getenv(APP_HOME_ENV)
-    return Path(override).expanduser() if override else Path.home() / ".copper-pilot"
+    home = Path(override).expanduser() if override else Path.home() / ".copper-pilot"
+    if refuse_real_home() and _is_real_home(home):
+        raise RealHomeRefused(
+            f"Tests and development scripts must not use {home}, which holds your own login and "
+            f"chats. Set {APP_HOME_ENV} to a temporary folder, or {REAL_HOME_ENV}=allow if you "
+            "mean it."
+        )
+    return home
 
 
 def agent_usage_reports() -> bool:
@@ -98,17 +174,53 @@ def atomic_write_text(destination: Path, text: str, *, mode: int | None = None) 
         raise
 
 
-@contextlib.contextmanager
-def state_lock(destination: Path) -> Generator[None]:
-    """Serialize read-modify-write of a state file across processes (POSIX only)."""
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl
+class LockBusyError(RuntimeError):
+    """Another process holds the lock."""
 
-    with open(destination.with_name(f".{destination.name}.lock"), "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+
+@contextlib.contextmanager
+def file_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+    """Hold an exclusive lock on ``path``; the system releases it if the process dies.
+
+    Not reentrant: a second lock on the same file waits for the first, also here.
+
+    Raises:
+        LockBusyError: It is taken and ``wait`` is false.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if not wait:
+                        raise LockBusyError(str(path)) from exc
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        import fcntl
+
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockBusyError(str(path)) from exc
         try:
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def state_lock(destination: Path) -> Generator[None]:
+    """Serialize read-modify-write of a state file across processes."""
+    with file_lock(destination.with_name(f".{destination.name}.lock")):
+        yield

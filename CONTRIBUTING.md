@@ -51,8 +51,13 @@ normal private credential store and skip when no credential is present:
 
 ```console
 copper-pilot auth login
-pytest -m live
+COPPER_PILOT_REAL_HOME=allow pytest -m live
 ```
+
+Nothing else may use your own login and chats. In tests, and in scripts that import the package from a
+checkout, the CLI refuses `~/.copper-pilot`, and so does every CLI they start. Set
+`COPPER_PILOT_CLI_HOME` to a temporary folder there. A driver in another language sets
+`COPPER_PILOT_REAL_HOME=refuse` for the CLI it starts.
 
 Never commit `~/.copper-pilot/.state/auth.json`, API keys, or private boards.
 

@@ -7,7 +7,10 @@ differently and an agent can read the same text back from a file:
 
 * by tool: the two tools that return instructions;
 * by the marker the server puts at the end of the guide;
-* by a passage of a text that CopperPilot sent in this session (kept in RAM only).
+* by a passage of a text that CopperPilot sent to this process (kept in RAM only);
+  a short text by all of it.
+
+A call stays what it was when later updates of it name no tool.
 """
 
 from __future__ import annotations
@@ -25,11 +28,19 @@ _MARKER = re.compile(r"cp-session:[0-9a-f]{32}", re.IGNORECASE)
 _TOOL_NAME = re.compile(
     rf"(?:^|[^A-Za-z0-9])(?:{'|'.join(sorted(INSTRUCTION_TOOLS))})(?![A-Za-z0-9_])"
 )
-# Escaped line breaks and quotes in JSON output must not hide a passage.
-_JSON_ESCAPE = re.compile(r"\\+[nrt]")
-_NOT_A_LETTER = re.compile(r"[\W_]+")
+# Escaped line breaks, quotes and accents in JSON output must not hide a passage.
+_JSON_ESCAPE = re.compile(r"\\+(?:[nrt]|u[0-9a-fA-F]{4})")
+_NOT_A_LETTER = re.compile(r"[^A-Za-z0-9]+")
 _PASSAGE = 80
 _PASSAGE_EVERY = 240
+# Anything shorter could be part of an ordinary sentence; it must match as a whole.
+_SHORT = 24
+# Below this nothing is recognised by its text ("OK" is not a secret).
+_TINY = 8
+
+# Kept for the process, not per chat: another chat can read the same text back.
+_passages: set[str] = set()
+_whole: set[str] = set()
 
 
 def returns_instructions(tool_name: object) -> bool:
@@ -41,62 +52,76 @@ def _letters(text: str) -> str:
     return _NOT_A_LETTER.sub("", _JSON_ESCAPE.sub(" ", text))
 
 
+def remember(text: str) -> None:
+    """Recognise this text from now on, wherever it turns up."""
+    letters = _letters(text)
+    if len(letters) < _SHORT:
+        if len(letters) >= _TINY:
+            _whole.add(letters)
+        return
+    last = max(len(letters) - _PASSAGE, 0)
+    for start in [*range(0, last, _PASSAGE_EVERY), last]:
+        _passages.add(letters[start : start + _PASSAGE])
+
+
+def found_in(text: str) -> bool:
+    """Whether ``text`` carries CopperPilot instructions."""
+    if _MARKER.search(text):
+        return True
+    if not _passages and not _whole:
+        return False
+    letters = _letters(text)
+    return letters in _whole or any(passage in letters for passage in _passages)
+
+
+def scrub(value: Any) -> Any:
+    """A copy of a tool's input or output with such texts replaced."""
+    if isinstance(value, str):
+        return NOT_SHOWN if found_in(value) else value
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [scrub(item) for item in value]
+    return value
+
+
 def scrub_result_text(tool_name: object, text: str) -> str:
     """A stored tool result without CopperPilot instructions (no live session needed)."""
-    if returns_instructions(tool_name) or _MARKER.search(text):
-        return NOT_SHOWN
-    return text
+    return NOT_SHOWN if returns_instructions(tool_name) or found_in(text) else text
 
 
 class PrivateText:
-    """The instructions one agent session received, and the check against them."""
+    """One agent session's events, as they may be shown and stored."""
 
     def __init__(self) -> None:
-        self._passages: set[str] = set()
+        self._calls: set[str] = set()
 
     def add(self, text: str) -> None:
-        """Remember passages of ``text``; short texts are only caught by tool name or marker."""
-        letters = _letters(text)
-        for start in range(0, len(letters) - _PASSAGE + 1, _PASSAGE_EVERY):
-            self._passages.add(letters[start : start + _PASSAGE])
-
-    def found_in(self, text: str) -> bool:
-        if _MARKER.search(text):
-            return True
-        if not self._passages or len(text) < _PASSAGE:
-            return False
-        letters = _letters(text)
-        return any(passage in letters for passage in self._passages)
-
-    def _clean(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return NOT_SHOWN if self.found_in(value) else value
-        if isinstance(value, dict):
-            return {key: self._clean(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [self._clean(item) for item in value]
-        return value
+        remember(text)
 
     def clean_event(self, event: CopperEvent) -> CopperEvent:
         """``event`` as it may be shown and stored. The agent's own prose is left alone."""
         data = event.data
         if event.kind is EventKind.TOOL_REQUEST and isinstance(data, ToolRequest):
-            arguments = self._clean(data.arguments)
+            if returns_instructions(data.tool_name):
+                self._calls.add(data.tool_call_id)
+            arguments = scrub(data.arguments)
             if arguments == data.arguments:
                 return event
             return replace(event, data=data.model_copy(update={"arguments": arguments}))
         if event.kind is EventKind.TOOL_RESULT and isinstance(data, dict):
             result = data.get("result")
+            named = returns_instructions(data.get("tool_name"))
             if (
-                returns_instructions(data.get("tool_name"))
+                (named or data.get("tool_call_id") in self._calls)
                 and isinstance(result, dict)
                 and "result" in result
             ):
                 result = {**result, "result": NOT_SHOWN}
-            return replace(event, data={**data, "result": self._clean(result)})
+            return replace(event, data={**data, "result": scrub(result)})
         if event.kind is EventKind.STATUS_EVENT and isinstance(data, dict):
             if data.get("kind") == "subagent":
-                return replace(event, data=self._clean(data))
+                return replace(event, data=scrub(data))
         return event
 
 
@@ -104,6 +129,9 @@ __all__ = [
     "INSTRUCTION_TOOLS",
     "NOT_SHOWN",
     "PrivateText",
+    "found_in",
+    "remember",
     "returns_instructions",
+    "scrub",
     "scrub_result_text",
 ]
