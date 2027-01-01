@@ -6,6 +6,10 @@
 turn. Item notifications become CopperPilot events; approvals, user input
 and MCP elicitations go to the TUI. Codex's own login (``codex login``, or
 ``OPENAI_API_KEY``) is used as is: we never read ``auth.json``.
+
+In the strict approval profile (``LocalToolBroker.strict``) the thread is isolated:
+Codex has no tools, rules, hooks, MCP servers or AGENTS.md of its own, and calls ours
+through ``item/tool/call``; see ``isolated.py``.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -26,6 +31,12 @@ from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
 from copper_pilot_cli.agents.catalog import AgentModel, codex_models
 from copper_pilot_cli.agents.claude_driver import AgentStatus
+from copper_pilot_cli.agents.isolated import (
+    ISOLATED_NOTE,
+    IsolatedTools,
+    shown_call,
+    with_mode_note,
+)
 from copper_pilot_cli.agents.jsonrpc import (
     JsonRpcError,
     JsonRpcProcess,
@@ -46,7 +57,7 @@ from copper_pilot_cli.agents.session import (
     tool_request_event,
     tool_result_event,
 )
-from copper_pilot_cli.agents.tool_proxy import SUBAGENT_TOOL, ToolProxy
+from copper_pilot_cli.agents.tool_proxy import SUBAGENT_TOOL, ToolOutcome, ToolProxy
 from copper_pilot_cli.copper_config import API_URL_ENV, APP_HOME_ENV
 from copper_pilot_cli.copper_protocol import CopperEvent, CopperMode, EventKind
 from copper_pilot_cli.copper_tools import (
@@ -63,6 +74,18 @@ CLIENT_NAME = "CopperPilot CLI"
 MCP_SERVER_NAME = "copperpilot"
 TOOL_TIMEOUT_SECONDS = 900
 _STATUS_TIMEOUT = 20.0
+# The first version whose isolated threads we have verified. Older ones ignore the
+# option and would run with all of their own tools.
+MIN_ISOLATED_VERSION = (0, 180, 0)
+_ISOLATED_TURN = {
+    "approvalPolicy": "untrusted",
+    "approvalsReviewer": "user",
+    "environments": [],
+}
+# Work of Codex's own tools: an isolated thread has none of it.
+_OWN_ACTIONS = frozenset(
+    {"commandExecution", "fileChange", "mcpToolCall", "imageView", "collabAgentToolCall"}
+)
 _PLAN_LABELS = {
     "plus": "ChatGPT Plus",
     "pro": "ChatGPT Pro",
@@ -124,6 +147,13 @@ def turn_policy(approval: ApprovalMode, mode: CopperMode) -> dict[str, Any]:
     if approval is ApprovalMode.AUTO:
         return {"approvalPolicy": "on-request", "sandboxPolicy": {"type": "workspaceWrite"}}
     return {"approvalPolicy": "untrusted", "sandboxPolicy": {"type": "readOnly"}}
+
+
+def codex_version(initialized: Any) -> tuple[int, ...] | None:
+    """``(0, 180, 0)`` from the ``userAgent`` of the ``initialize`` answer."""
+    agent = initialized.get("userAgent") if isinstance(initialized, dict) else None
+    found = re.search(r"/(\d+)\.(\d+)\.(\d+)", agent) if isinstance(agent, str) else None
+    return tuple(int(part) for part in found.groups()) if found else None
 
 
 def account_label(payload: Any) -> tuple[bool | None, str]:
@@ -218,6 +248,8 @@ class CodexSession(AgentSession):
         self.argv = argv
         self.env = env
         self.relay = RelayServer(ProxyBackend(proxy))
+        self.isolated = IsolatedTools(proxy, broker, finder=True) if broker().strict else None
+        self._broken = False
         self.rpc: JsonRpcProcess | None = None
         self.thread_id: str | None = None
         self.model: str | None = selection.model
@@ -237,7 +269,7 @@ class CodexSession(AgentSession):
 
     @property
     def alive(self) -> bool:
-        return not self.closed and (self.rpc is None or self.rpc.running)
+        return not self.closed and not self._broken and (self.rpc is None or self.rpc.running)
 
     async def start(self) -> None:
         if self.rpc is not None:
@@ -249,7 +281,7 @@ class CodexSession(AgentSession):
                 raise agent_errors.not_installed(Provider.CODEX, CODEX_BINARY)
             argv = app_server_argv(codex)
         await self.proxy.start()
-        address = await self.relay.start()
+        address = await self.relay.start() if self.isolated is None else ""
         self.rpc = JsonRpcProcess(
             argv,
             on_request=self._on_request,
@@ -262,7 +294,7 @@ class CodexSession(AgentSession):
         except OSError as exc:
             raise agent_errors.not_installed(Provider.CODEX, argv[0]) from exc
         try:
-            await self.rpc.request(
+            initialized = await self.rpc.request(
                 "initialize",
                 {"clientInfo": client_info(), "capabilities": {"experimentalApi": True}},
                 timeout=60,
@@ -273,20 +305,26 @@ class CodexSession(AgentSession):
                 "cwd": str(self.workspace),
                 # The guide: RAM only, never logged or stored.
                 "developerInstructions": self.proxy.guide or None,
-                "config": {
+            }
+            if self.isolated is not None:
+                params |= await self._isolated_thread(self.isolated, initialized)
+            else:
+                params["config"] = {
                     "mcp_servers": {MCP_SERVER_NAME: mcp_server_config(address, self.relay.token)},
                     "features": {"multi_agent": True},
-                },
-                **turn_policy(self._broker().mode, CopperMode.AGENT),
-            }
-            params["sandbox"] = {
-                "readOnly": "read-only",
-                "workspaceWrite": "workspace-write",
-                "dangerFullAccess": "danger-full-access",
-            }[params.pop("sandboxPolicy")["type"]]
+                }
+                params |= turn_policy(self._broker().mode, CopperMode.AGENT)
+                params["sandbox"] = {
+                    "readOnly": "read-only",
+                    "workspaceWrite": "workspace-write",
+                    "dangerFullAccess": "danger-full-access",
+                }[params.pop("sandboxPolicy")["type"]]
             if self.selection.model:
                 params["model"] = self.selection.model
             response = await self.rpc.request("thread/start", params, timeout=120)
+        except agent_errors.AgentError:
+            await self.aclose()
+            raise
         except JsonRpcError as exc:
             await self.aclose()
             raise self._classify(str(exc), exc.data) from exc
@@ -305,6 +343,35 @@ class CodexSession(AgentSession):
             raise agent_errors.AgentError(
                 agent_errors.PROTOCOL, "Codex did not start a thread.", provider=Provider.CODEX
             )
+
+    async def _isolated_thread(self, tools: IsolatedTools, initialized: Any) -> dict[str, Any]:
+        """``thread/start`` options of a thread whose only tools are ours."""
+        version = codex_version(initialized)
+        if version is None or version < MIN_ISOLATED_VERSION:
+            found = ".".join(map(str, version)) if version else "an unknown version"
+            raise agent_errors.AgentError(
+                agent_errors.PROTOCOL,
+                f"Asking before every action needs Codex "
+                f"{'.'.join(map(str, MIN_ISOLATED_VERSION))} or newer, and this is {found}. "
+                "Update Codex, then try again.",
+                provider=Provider.CODEX,
+                retryable=False,
+            )
+        return {
+            **_ISOLATED_TURN,
+            "sandbox": "read-only",
+            "isolatedDynamicTools": True,
+            "baseInstructions": f"You are Codex, a careful engineering agent. {ISOLATED_NOTE}",
+            "dynamicTools": [
+                {
+                    "type": "function",
+                    "name": item["name"],
+                    "description": item["description"],
+                    "inputSchema": item["inputSchema"],
+                }
+                for item in await tools.list_tools()
+            ],
+        }
 
     def _classify(self, message: str, data: Any = None) -> agent_errors.AgentError:
         lowered = message.lower()
@@ -328,8 +395,12 @@ class CodexSession(AgentSession):
         params: dict[str, Any] = {
             "threadId": self.thread_id,
             "input": [{"type": "text", "text": prompt, "text_elements": []}],
-            **turn_policy(context.broker.mode, context.mode),
         }
+        if self.isolated is not None:
+            params["input"][0]["text"] = with_mode_note(prompt, context.mode)
+            params |= {**_ISOLATED_TURN, "sandboxPolicy": {"type": "readOnly"}}
+        else:
+            params |= turn_policy(context.broker.mode, context.mode)
         if self.selection.model:
             params["model"] = self.selection.model
         if self.selection.effort:
@@ -355,6 +426,8 @@ class CodexSession(AgentSession):
             watch.cancel()
             self.proxy.emit = None
             self._turn = None
+            if self.isolated is not None:
+                await self.isolated.stop()
             if not finished:
                 await self.interrupt()
         if translator.failure is not None:
@@ -391,6 +464,8 @@ class CodexSession(AgentSession):
         return "Codex compacted its context."
 
     async def interrupt(self) -> None:
+        if self._broken:
+            return  # its owner kills the process right away
         if self.rpc is None or not self.rpc.running or not self.thread_id or not self._turn_id:
             return
         with contextlib.suppress(Exception):
@@ -422,6 +497,19 @@ class CodexSession(AgentSession):
             return
         if params.get("threadId") not in {None, self.thread_id}:
             return
+        kind = (params.get("item") or {}).get("type") if method == "item/started" else None
+        if self.isolated is not None and kind in _OWN_ACTIONS:
+            self._broken = True
+            turn.fail(
+                agent_errors.AgentError(
+                    agent_errors.PROTOCOL,
+                    f"Codex used a tool of its own ({kind}) although they are switched off, so "
+                    "the turn was stopped. Update Codex and CopperPilot, then try again.",
+                    provider=Provider.CODEX,
+                    retryable=False,
+                )
+            )
+            return
         for event in translator.feed(method, params):
             turn.put(event)
         if translator.done:
@@ -442,6 +530,8 @@ class CodexSession(AgentSession):
     async def _on_request(self, method: str, params: Any) -> Any:
         params = params if isinstance(params, dict) else {}
         broker = self._broker()
+        if self.isolated is not None and method != "item/tool/requestUserInput":
+            return await self._isolated_request(self.isolated, method, params)
         if method == "item/commandExecution/requestApproval":
             return {"decision": await self._approve_command(broker, params)}
         if method == "item/fileChange/requestApproval":
@@ -464,6 +554,30 @@ class CodexSession(AgentSession):
             return {"answers": await self._user_input(broker, params)}
         if method == "mcpServer/elicitation/request":
             return await self._elicitation(broker, params)
+        if method in {"execCommandApproval", "applyPatchApproval"}:
+            return {"decision": "denied"}
+        raise MethodNotFound(method)
+
+    async def _isolated_request(
+        self, tools: IsolatedTools, method: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        if method == "item/tool/call":
+            if self._turn is None or params.get("threadId") != self.thread_id:
+                return _tool_answer(ToolOutcome.text("This turn is over.", is_error=True))
+            arguments = params.get("arguments")
+            outcome = await tools.call_tool(
+                str(params.get("tool") or ""),
+                arguments if isinstance(arguments, dict) else {},
+                call_id=str(params.get("callId") or "") or None,
+            )
+            return _tool_answer(outcome)
+        # Nothing else can be asked for: Codex has no tools of its own here.
+        if method == "item/permissions/requestApproval":
+            return {"permissions": {}, "scope": "turn"}
+        if method == "mcpServer/elicitation/request":
+            return {"action": "decline"}
+        if method in {"item/commandExecution/requestApproval", "item/fileChange/requestApproval"}:
+            return {"decision": "decline"}
         if method in {"execCommandApproval", "applyPatchApproval"}:
             return {"decision": "denied"}
         raise MethodNotFound(method)
@@ -582,6 +696,17 @@ class CodexSession(AgentSession):
                 return {"action": "decline"}
             content[key] = answer
         return {"action": "accept", "content": content}
+
+
+def _tool_answer(outcome: ToolOutcome) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for item in outcome.content:
+        if item.get("type") == "image":
+            url = f"data:{item.get('mimeType') or 'image/png'};base64,{item['data']}"
+            items.append({"type": "inputImage", "imageUrl": url})
+        else:
+            items.append({"type": "inputText", "text": str(item.get("text") or "")})
+    return {"success": not outcome.is_error, "contentItems": items}
 
 
 def _default_content(params: dict[str, Any]) -> dict[str, Any]:
@@ -726,6 +851,10 @@ class _Translator:
             name = tool if server == MCP_SERVER_NAME else f"{server}.{tool}"
             self.tools[identifier] = name
             return [tool_request_event(identifier, name, arguments)]
+        if kind == "dynamicToolCall":
+            name, arguments = shown_call(str(item.get("tool") or ""), item.get("arguments"))
+            self.tools[identifier] = name
+            return [tool_request_event(identifier, name, arguments)]
         if kind == "webSearch":
             self.tools[identifier] = "web_search"
             return [tool_request_event(identifier, "web_search", {"query": item.get("query")})]
@@ -801,6 +930,14 @@ class _Translator:
             if error:
                 return [tool_result_event(identifier, name, _mcp_error(error), error=True)]
             return [tool_result_event(identifier, name, _mcp_text(item.get("result")))]
+        if kind == "dynamicToolCall":
+            text = "\n".join(
+                str(part.get("text") or "") if part.get("type") == "inputText" else "[image]"
+                for part in item.get("contentItems") or []
+                if isinstance(part, dict)
+            )
+            failed = failed or item.get("success") is False
+            return [tool_result_event(identifier, name, text, error=failed)]
         if kind == "webSearch":
             return [tool_result_event(identifier, name, str(item.get("query") or ""))]
         return []

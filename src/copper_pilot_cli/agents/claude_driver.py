@@ -9,6 +9,10 @@ Terms we follow (see the bring-your-own-agent spec):
 * the session is not persisted by Claude (``--no-session-persistence``);
 * agent tokens are reported at zero cost for analytics only.
 
+In the strict approval profile (``LocalToolBroker.strict``) Claude runs without its
+own file, shell and subagent tools and without the user's Claude settings, hooks and
+MCP servers; see ``isolated.py``.
+
 Install with ``pip install "copper-pilot-cli[claude]"``.
 """
 
@@ -29,6 +33,12 @@ from typing import Any
 from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
 from copper_pilot_cli.agents.catalog import compile_claude_selection
+from copper_pilot_cli.agents.isolated import (
+    ISOLATED_NOTE,
+    IsolatedTools,
+    shown_call,
+    with_mode_note,
+)
 from copper_pilot_cli.agents.mcp_server import ProxyBackend, build_mcp_server
 from copper_pilot_cli.agents.session import (
     AgentSession,
@@ -78,6 +88,8 @@ _FREE_TOOLS = frozenset(
         "ReadMcpResourceTool",
     }
 )
+# All Claude keeps of its own in the strict profile: nothing here touches the computer.
+ISOLATED_BUILTINS = ("WebSearch", "TodoWrite", "AskUserQuestion", "ToolSearch")
 PLAN_CAPTURED = "Plan captured; the user will accept or reject it in CopperPilot."
 _EDIT_TOOLS = frozenset({"Edit", "MultiEdit", "Write", "NotebookEdit"})
 _SUBAGENT_TOOLS = frozenset({"Task", "Agent"})
@@ -177,7 +189,7 @@ def permission_mode(mode: CopperMode) -> str:
 def display_tool(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Claude's tool names and inputs as the TUI's tool cards know them."""
     if name.startswith(MCP_PREFIX):
-        return name.removeprefix(MCP_PREFIX), arguments
+        return shown_call(name.removeprefix(MCP_PREFIX), arguments)
     display = _DISPLAY_NAMES.get(name, name)
     if name == "MultiEdit":
         edits = arguments.get("edits")
@@ -254,6 +266,7 @@ class ClaudeSession(AgentSession):
         self._broker = broker
         self.cli_path = cli_path
         self.client_factory = client_factory
+        self.isolated = IsolatedTools(proxy, broker) if broker().strict else None
         self.launch = compile_claude_selection(
             selection.model, selection.effort, selection.fast_mode
         )
@@ -307,7 +320,17 @@ class ClaudeSession(AgentSession):
             if self.launch.fast_mode is not None
             else None
         )
-        server = build_mcp_server(ProxyBackend(self.proxy))
+        server = build_mcp_server(self.isolated or ProxyBackend(self.proxy))
+        guide = self.proxy.guide
+        own: dict[str, Any] = {
+            # The user's own Claude setup: CLAUDE.md, permission rules, MCP
+            # servers, hooks, skills and plugins. Ours is added alongside.
+            "setting_sources": ["user", "project", "local"],
+        }
+        if self.isolated is not None:
+            extra_args["strict-mcp-config"] = None
+            guide = f"{ISOLATED_NOTE}\n\n{guide}"
+            own = {"setting_sources": [], "tools": list(ISOLATED_BUILTINS)}
         return ClaudeAgentOptions(
             cli_path=self.cli_path,
             cwd=str(self.workspace),
@@ -315,7 +338,7 @@ class ClaudeSession(AgentSession):
             system_prompt={
                 "type": "preset",
                 "preset": "claude_code",
-                "append": self.proxy.guide,
+                "append": guide,
             },
             include_partial_messages=True,
             model=self.launch.model,
@@ -325,12 +348,10 @@ class ClaudeSession(AgentSession):
             else None,
             settings=settings,
             permission_mode=permission_mode(CopperMode.AGENT),  # ty: ignore[invalid-argument-type]
-            # The user's own Claude setup: CLAUDE.md, permission rules, MCP
-            # servers, hooks, skills and plugins. Ours is added alongside.
-            setting_sources=["user", "project", "local"],
             can_use_tool=self._can_use_tool,
             mcp_servers={"copperpilot": {"type": "sdk", "name": "copperpilot", "instance": server}},
             extra_args=extra_args,
+            **own,
         )
 
     async def start(self) -> None:
@@ -413,7 +434,10 @@ class ClaudeSession(AgentSession):
         if not self.alive:
             raise agent_errors.process_exited(Provider.CLAUDE)
         self._mode = context.mode
-        if self._client is not None:
+        if self.isolated is not None:
+            # Claude's plan mode needs its own file tools; ``IsolatedTools`` holds the limits.
+            prompt = with_mode_note(prompt, context.mode)
+        elif self._client is not None:
             with contextlib.suppress(Exception):
                 await self._client.set_permission_mode(permission_mode(context.mode))
         turn = TurnQueue()
@@ -433,18 +457,34 @@ class ClaudeSession(AgentSession):
         finally:
             self.proxy.emit = None
             self._turn = None
+            if self.isolated is not None:
+                await self.isolated.stop()
             if not finished:
                 # Cancelled (Stop / Ctrl+C): stop Claude; the owner drains the
                 # rest of this turn before it takes the next one.
                 await self.interrupt()
         if translator.failure is not None:
             raise translator.failure
+        if self.isolated is not None and context.mode is CopperMode.PLAN:
+            if translator.last_text.strip():
+                yield plan_event(translator.last_text.strip())
         usage = translator.usage
         await self._report_usage(usage, context.turn_id)
         event = context_event(usage)
         if event is not None:
             yield event
         yield final_event(usage, model=usage.model or self.launch.model)
+
+    def not_isolated(self, tools: list[str]) -> agent_errors.AgentError:
+        """This Claude Code kept tools we switched off: stop, never run it half-protected."""
+        self._failure = agent_errors.AgentError(
+            agent_errors.PROTOCOL,
+            f"This version of Claude Code keeps its own tools ({', '.join(tools[:5])}), so its "
+            "actions cannot all be shown for approval. Update Claude Code and try again.",
+            provider=Provider.CLAUDE,
+            retryable=False,
+        )
+        return self._failure
 
     async def _report_usage(self, usage: TurnUsage, turn_id: str) -> None:
         await self.proxy.session.send_usage(
@@ -536,12 +576,16 @@ class ClaudeSession(AgentSession):
             if not answers:
                 return PermissionResultDeny(message="The user skipped the question.")
             return PermissionResultAllow(updated_input={**tool_input, "answers": answers})
-        if tool_name == "ExitPlanMode":
+        if tool_name == "ExitPlanMode" and self.isolated is None:
             plan = str(tool_input.get("plan") or "").strip()
             if self._mode is CopperMode.PLAN and plan and self._turn is not None:
                 self._turn.put(plan_event(plan))
                 return PermissionResultDeny(message=PLAN_CAPTURED)
             return PermissionResultAllow()
+        if self.isolated is not None:
+            if tool_name in ISOLATED_BUILTINS:
+                return PermissionResultAllow()
+            return PermissionResultDeny(message=f"{tool_name} is switched off here.")
         writes = tool_name in _EDIT_TOOLS or tool_name == "Bash"
         if self._mode is CopperMode.ASK and writes:
             return PermissionResultDeny(
@@ -644,11 +688,24 @@ class _Translator:
         self.message_id: str | None = None
         self.rate_limit_reset: str | None = None
         self.auth_failed = False
+        self.last_text = ""
 
     def feed(self, message: Any) -> list[CopperEvent]:
         name = type(message).__name__
         handler = getattr(self, f"_on_{name}", None)
         return handler(message) if handler is not None else []
+
+    def _on_SystemMessage(self, message: Any) -> list[CopperEvent]:  # noqa: N802
+        if self.session.isolated is None or message.subtype != "init":
+            return []
+        extra = [
+            str(name)
+            for name in message.data.get("tools") or []
+            if name not in ISOLATED_BUILTINS and not str(name).startswith(MCP_PREFIX)
+        ]
+        if extra:
+            raise self.session.not_isolated(extra)
+        return []
 
     def _on_StreamEvent(self, message: Any) -> list[CopperEvent]:  # noqa: N802
         if message.parent_tool_use_id:
@@ -678,6 +735,8 @@ class _Translator:
         streamed = message.message_id in self.streamed if message.message_id else False
         for block in message.content:
             kind = type(block).__name__
+            if kind == "TextBlock" and block.text:
+                self.last_text = block.text
             if kind == "TextBlock" and not streamed and block.text:
                 events.append(CopperEvent(EventKind.TEXT, block.text))
             elif kind == "ThinkingBlock" and not streamed and block.thinking:

@@ -155,6 +155,10 @@ choice is stored with the thread and the last one per provider in
 `config.json`. You still need a CopperPilot login: the agent uses CopperPilot's
 tools.
 
+Under `copper-pilot acp --approval manual` Claude and Codex run differently: without their own
+tools and settings, so that every write and command can be approved exactly
+([details](acp.md#strict-approvals)). The rest of this section is about the normal case.
+
 **What the agent gets.** The agent keeps its own system prompt, built-in tools,
 settings (Claude loads your user, project and local settings: CLAUDE.md,
 permission rules, hooks, skills and your MCP servers) and native subagents.

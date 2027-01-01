@@ -112,6 +112,14 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
 Several requests can be open at once. On `session/cancel`, answer the open ones with the standard
 `cancelled` outcome.
 
+**Local agents.** A chat can run on the user's own Claude Code or Codex. In this profile they work
+without their own file, shell and subagent tools and get project tools that the CLI runs itself
+(read, list, search, write, edit, delete, run), so their requests are as exact as CopperPilot's own.
+Their user settings, rules, hooks, MCP servers and instruction files are not loaded, and they keep
+only web search, todos and questions. Codex must be 0.180.0 or newer; a version that cannot be
+limited like this is refused. Other ACP agents cannot be limited: they decide themselves what to ask
+about, and those requests have `exact: false`.
+
 Not covered: what an allowed command does once it runs; tools that run on CopperPilot's servers;
 the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's plan in
 `.copperpilot/plans/`, and that plan's status line).
