@@ -15,7 +15,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -87,6 +87,7 @@ from copper_pilot_cli.acp_events import (
     EVENTS_FEATURE,
     PlanRefused,
     accepted_plan,
+    answer_preview,
     background_event,
     capacity_status,
     event_update,
@@ -221,7 +222,14 @@ from copper_pilot_cli.copper_workspace import (
     discover_workspace,
     remember_workspace,
 )
-from copper_pilot_cli.hosted_text import answer_of, as_marks, message_marks, panels
+from copper_pilot_cli.hosted_text import (
+    Mark,
+    answer_of,
+    as_marks,
+    message_marks,
+    panels,
+    status_lines,
+)
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.pinned_files import create_file
 from copper_pilot_cli.process_trees import ProcessTrees
@@ -372,6 +380,8 @@ class AcpSession:
     runtime: Any = None
     cancelled: bool = False
     subagents: dict[str, SubagentStatus] = field(default_factory=dict)
+    # The panels of this turn that the client has.
+    panels: dict[str, tuple[str, str]] = field(default_factory=dict)
     tool_paths: dict[str, str] = field(default_factory=dict)
     last_usage: dict[str, Any] | None = None
     # CopperPilot tokens billed for this prompt (its hosted final usage reports, summed)
@@ -1928,6 +1938,7 @@ class CopperAcpAgent:
             return PromptResponse(stop_reason="cancelled")
         attachments = save_attachments(images, session.workspace)
         session.subagents = {}
+        session.panels = {}
         session.tool_paths = {}
         session.failure = None
         session.unfinished = False
@@ -2447,6 +2458,19 @@ class CopperAcpAgent:
         update = event_update(event) if self._opted_in(EVENTS_FEATURE) else text
         await self.conn.session_update(session_id=session.session_id, update=update)
 
+    async def _send_panels(self, session: AcpSession, text: str, marks: Sequence[Mark]) -> None:
+        """New ones, and those that are not what the preview said."""
+        for key, title, output in panels(text, marks):
+            shown = (title, output[: _MAX_TOOL_OUTPUT_CHARS + 1])
+            known = session.panels.get(key)
+            if known == shown:
+                continue
+            session.panels[key] = shown
+            update = panel_update(key, title, output)
+            if known is not None:
+                update = update_tool_call(update.tool_call_id, title=title, content=update.content)
+            await self.conn.session_update(session_id=session.session_id, update=update)
+
     async def _send_todos(self, session: AcpSession, entries: list[PlanEntry], source: str) -> None:
         update = update_plan(entries)
         session.todos_from = source if entries else None
@@ -2485,26 +2509,31 @@ class CopperAcpAgent:
         session_id = session.session_id
         if kind == EventKind.TEXT.value:
             text = str(payload or "")
-            text = answer_of(text, as_marks(event.get("marks"), len(text)))
+            marks = as_marks(event.get("marks"), len(text))
+            await self._send_panels(session, text, marks)
+            text = answer_of(text, marks)
             if text:
                 await send(session_id=session_id, update=update_agent_message_text(text))
         elif kind == EventKind.REASONING.value:
             if payload:
                 await send(session_id=session_id, update=update_agent_thought_text(str(payload)))
         elif kind == EventKind.STATUS.value:
-            shown = list(
-                panels(str(payload), as_marks(event.get("marks"), len(str(payload or ""))))
-            )
-            for title, output in shown:
-                await send(
-                    session_id=session_id, update=panel_update(uuid.uuid4().hex, title, output)
-                )
-            if payload and not shown:
-                waiting = event.get("title") == "waiting_for_heartbeat"
+            text = str(payload or "")
+            marks = as_marks(event.get("marks"), len(text))
+            await self._send_panels(session, text, marks)
+            waiting = event.get("title") == "waiting_for_heartbeat"
+            rest = answer_of(text, marks)
+            preview = bool(event.get("preview"))
+            for line in [*status_lines(text, marks), *([] if preview else [rest])]:
+                if line:
+                    await self._send_status(
+                        session,
+                        status("reconnecting" if waiting else "working", line),
+                        update_agent_thought_text(line),
+                    )
+            if preview and rest:
                 await self._send_status(
-                    session,
-                    status("reconnecting" if waiting else "working", str(payload)),
-                    update_agent_thought_text(str(payload)),
+                    session, answer_preview(rest), update_agent_thought_text(rest)
                 )
         elif kind == EventKind.STATUS_EVENT.value and isinstance(payload, dict):
             if payload.get("kind") == CONTEXT_USAGE_KIND:
@@ -3011,10 +3040,7 @@ def replay_updates(messages: list[Any], handoffs: list[dict[str, Any]] | None = 
             ]
         elif kind == "ai":
             marks = message_marks(message)
-            updates += [
-                panel_update(f"{getattr(message, 'id', None) or len(updates)}-{n}", title, output)
-                for n, (title, output) in enumerate(panels(text, marks))
-            ]
+            updates += [panel_update(*panel) for panel in panels(text, marks)]
             text = answer_of(text, marks)
             if text:
                 updates.append(update_agent_message_text(text))

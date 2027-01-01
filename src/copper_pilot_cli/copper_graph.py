@@ -42,9 +42,10 @@ import os
 import random
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections import Counter
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
@@ -113,7 +114,7 @@ from copper_pilot_cli.copper_status_events import (
     format_subagent_transcript,
     normalize_subagent_status,
 )
-from copper_pilot_cli.hosted_text import MARKS_KEY, Mark
+from copper_pilot_cli.hosted_text import MARKS_KEY, Mark, as_marks, plain_marks, shifted
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     chat_lease,
@@ -540,10 +541,6 @@ def _tool_result_message(payload: dict[str, Any]) -> ToolMessage:
     )
 
 
-def _plain_marks(marks: Iterable[Mark], at: int = 0) -> list[list[Any]]:
-    return [[mark.start + at, mark.end + at, mark.title] for mark in marks]
-
-
 class _TurnRun:
     """Accumulated state for one logical turn across resumes and continuations."""
 
@@ -564,6 +561,8 @@ class _TurnRun:
         self.text: list[str] = []
         # The marks of each part of ``text`` that has some, by its index.
         self.text_marks: dict[int, tuple[Mark, ...]] = {}
+        # How often each panel came in this attempt, in the preview and in the response.
+        self.panels: Counter[tuple[str, str]] = Counter()
         self.pending_tools: dict[str, str] = {}
         self.completed_tools: list[str] = []
         self.subagents: dict[str, SubagentStatus] = {}
@@ -655,7 +654,9 @@ class _TurnRun:
             payload["resume"] = resume
         if continuation:
             payload["continuation"] = True
-        async for event in self.agent.astream_events_raw(payload):
+        self.panels.clear()
+        async for raw in self.agent.astream_events_raw(payload):
+            event = self._with_panel_ids(raw)
             self.observed = True
             if event.kind in _PROGRESS_KINDS:
                 self._reset_busy_budget()
@@ -673,7 +674,9 @@ class _TurnRun:
                 "resume_attempt": event.resume_attempt,
             }
             if event.marks:
-                projected["marks"] = _plain_marks(event.marks)
+                projected["marks"] = plain_marks(event.marks)
+            if event.preview:
+                projected["preview"] = True
             if event.kind is EventKind.ERROR:
                 # Hold the hosted error until we know whether this attempt is retried.
                 self._stamp(projected)
@@ -783,7 +786,7 @@ class _TurnRun:
                 self.text_marks[len(self.text)] = event.marks
             self.text.append(str(event.data))
             self.text_since_usage.append(str(event.data))
-            self.journal.record_text(str(event.data))
+            self.journal.record_text(str(event.data), event.marks)
             self.persist()
         elif event.kind is EventKind.FINAL and isinstance(event.data, dict):
             usage = parse_context_usage(event.data.get("context_usage"))
@@ -834,8 +837,8 @@ class _TurnRun:
             if not self.text and isinstance(previous, AIMessage) and previous.tool_calls:
                 # A parallel batch: keep its calls on one assistant message so
                 # every call is followed by its result, whatever the order.
-                self.additions[-1] = AIMessage(
-                    content=previous.content, tool_calls=[*previous.tool_calls, call]
+                self.additions[-1] = previous.model_copy(
+                    update={"tool_calls": [*previous.tool_calls, call]}
                 )
             else:
                 self.additions.append(
@@ -862,12 +865,26 @@ class _TurnRun:
 
     def _marks_kwargs(self) -> dict[str, Any]:
         """What tells a client the answer in ``text`` from the output of hosted tools."""
-        found: list[list[Any]] = []
+        found: list[Mark] = []
         at = 0
         for index, part in enumerate(self.text):
-            found += _plain_marks(self.text_marks.get(index, ()), at)
+            found += shifted(self.text_marks.get(index, ()), at)
             at += len(part)
-        return {MARKS_KEY: found} if found else {}
+        return {MARKS_KEY: plain_marks(found)} if found else {}
+
+    def _with_panel_ids(self, event: CopperEvent) -> CopperEvent:
+        """The same panel has the same id in the preview, the response and the saved chat."""
+        if not event.marks:
+            return event
+        marks = []
+        for mark in event.marks:
+            if mark.title is None:
+                marks.append(mark)
+                continue
+            self.panels[event.kind, mark.key] += 1
+            count = self.panels[event.kind, mark.key]
+            marks.append(replace(mark, key=f"{self.journal.root_turn_id}-{mark.key}-{count}"))
+        return replace(event, marks=tuple(marks))
 
     def _note_usage(self, usage: dict[str, Any], *, final: bool = False) -> None:
         self.context_usage = usage
@@ -1733,7 +1750,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
             writer(event)
             return {"copper_resume": None, "copper_events": [event]}
         reason: str | None = None
-        seed_text = ""
+        seed_text, seed_marks = "", ()
         previous: TurnJournal | None = None
         if journal is not None:
             requested_reason = (requested or {}).get("reason")
@@ -1761,6 +1778,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
                 # The app died mid-turn: the partial answer never reached the
                 # checkpoint, so carry it into this turn's transcript.
                 seed_text = journal.assistant_text
+                seed_marks = as_marks(journal.assistant_marks, len(seed_text))
             logger.info(
                 "Resuming unfinished chat turn (root_turn_id=%s, reason=%s, attempt=%s, tools=%s)",
                 journal.root_turn_id,
@@ -1788,7 +1806,12 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
         run = _TurnRun(agent, writer, original, journal=journal, store=store if thread_id else None)
         run.state_len = len(messages)
         if seed_text:
-            run.additions.append(AIMessage(content=seed_text))
+            run.additions.append(
+                AIMessage(
+                    content=seed_text,
+                    additional_kwargs={MARKS_KEY: plain_marks(seed_marks)} if seed_marks else {},
+                )
+            )
         now = _agent_view(
             Provider.COPPERPILOT,
             {"model": getattr(agent, "model", None), "effort": agent.effort.value},
