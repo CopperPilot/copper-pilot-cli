@@ -410,13 +410,17 @@ async def test_another_process_cannot_touch_a_running_chat(
     ):
         assert await code_of(call) == (-32600, "session_busy")
     assert own((await agent.list_sessions()).sessions[0])["busy"] is True
+    # A client that knows nothing about this goes on, as it always did.
+    older = await connect(opt_in=False)
+    await older.load_session(**load)
+    assert (await say(older, session, "hi")).stop_reason == "end_turn"
     if end == "killed":
         other.kill()
     else:
         other.stdin.close()
     await other.wait()
     await say(agent, session, "hi")
-    assert len(hosted.requests) == 2
+    assert len(hosted.requests) == 3
     assert own(await agent.delete_session(session)) == {"deleted": True}
 
 
