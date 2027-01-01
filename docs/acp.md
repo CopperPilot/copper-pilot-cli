@@ -123,8 +123,10 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
   Where a tool result would carry them, updates, the saved chat and handoffs say
-  `[CopperPilot instructions not shown]` instead. What the agent writes in its own words, and what
-  it keeps in its own files, is not filtered.
+  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
+  request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
+  command that contains them cannot be shown whole, so it is refused. What the agent writes in its
+  own words, and what it keeps in its own files, is not filtered.
 
 ## Updates, questions and commands
 

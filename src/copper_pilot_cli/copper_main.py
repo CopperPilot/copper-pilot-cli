@@ -930,8 +930,8 @@ def normalize_argv(argv: list[str]) -> list[str]:
     if argv[:1] != ["acp"]:
         return argv
     index = 1
-    while index < len(argv) and argv[index].startswith("--approval"):
-        index += 1 if "=" in argv[index] else 2
+    while index < len(argv) and argv[index].startswith("--"):
+        index += 2 if argv[index] == "--approval" else 1
     return argv[index:] if argv[index : index + 1] == ["auth"] else argv
 
 
