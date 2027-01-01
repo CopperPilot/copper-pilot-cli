@@ -94,8 +94,14 @@ def _text(content: Any) -> str:
     return json.dumps(content, default=str)
 
 
-def historical_messages(messages: Sequence[BaseMessage]) -> list[HistoricalMessage]:
-    """Our transcript as handoff items: prose, plus each tool call with its result."""
+def historical_messages(
+    messages: Sequence[BaseMessage], *, prose_only: bool = False
+) -> list[HistoricalMessage]:
+    """Our transcript as handoff items: prose, plus each tool call with its result.
+
+    ``prose_only`` keeps what was written and the names of the tools used: no tool
+    arguments, no tool output and no hidden context.
+    """
     results: dict[str, ToolMessage] = {
         str(message.tool_call_id): message
         for message in messages
@@ -111,10 +117,18 @@ def historical_messages(messages: Sequence[BaseMessage]) -> list[HistoricalMessa
         elif isinstance(message, AIMessage):
             text = _text(message.content).strip()
             hidden = message.additional_kwargs.get(COPPER_CONTEXT_KEY)
-            if isinstance(hidden, str) and hidden.strip():
+            if not prose_only and isinstance(hidden, str) and hidden.strip():
                 text = f"{text}\n{hidden.strip()}".strip()
             if text:
                 items.append(HistoricalMessage("assistant", text, item_id, "assistant_message"))
+            if prose_only:
+                names = list(dict.fromkeys(str(call.get("name")) for call in message.tool_calls))
+                if names:
+                    used = f"Tools used: {', '.join(names)}"
+                    items.append(
+                        HistoricalMessage("assistant", used, f"{item_id}-tools", "tool_names")
+                    )
+                continue
             for call in message.tool_calls:
                 call_id = str(call.get("id") or "")
                 arguments = json.dumps(call.get("args") or {}, default=str, ensure_ascii=False)
@@ -219,9 +233,10 @@ def build_handoff(
     thread_id: str | None = None,
     model_context_window: int | None = None,
     token_cap: int = DEFAULT_HANDOFF_TOKEN_CAP,
+    prose_only: bool = False,
 ) -> Handoff | None:
     """The handoff for a fresh agent session, or None when there is no history."""
-    items = historical_messages(messages)
+    items = historical_messages(messages, prose_only=prose_only)
     if not items:
         return None
     budget = handoff_budget(

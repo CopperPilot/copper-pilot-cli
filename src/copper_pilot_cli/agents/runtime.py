@@ -42,6 +42,7 @@ from copper_pilot_cli.copper_protocol import (
     PlanContext,
     ToolRequest,
 )
+from copper_pilot_cli.copper_status_events import HANDOFF_KIND
 from copper_pilot_cli.copper_tools import LocalToolBroker
 
 logger = logging.getLogger(__name__)
@@ -116,11 +117,17 @@ class AgentSessions:
         broker: Callable[[], LocalToolBroker],
         factories: dict[Provider, SessionFactory] | None = None,
         tool_session_factory: ToolSessionFactory = ToolSessionClient,
+        files: dict[str, str] | None = None,
+        prose_handoff: bool = False,
     ) -> None:
         self._credential = credential
         self._broker = broker
         self._factories = factories
         self._tool_session_factory = tool_session_factory
+        # Design files the client named, instead of the discovered ones.
+        self._files = files or {}
+        # Hand over what was written, without tool arguments, output or hidden context.
+        self._prose_handoff = prose_handoff
         self._sessions: dict[str, AgentSession] = {}
         self._tools: dict[str, tuple[ToolSessionClient, ToolProxy]] = {}
         self._active: AgentSession | None = None
@@ -167,6 +174,7 @@ class AgentSessions:
             executor=bridge.execute,
             agent={"provider": selection.provider.value, "model": selection.model or ""},
             turn_end=True,
+            **({"files": self._files} if self._files else {}),
         )
         proxy = ToolProxy(tools, workspace=workspace, broker=self._broker())
         session = factory(selection, workspace=workspace, proxy=proxy, broker=self._broker)
@@ -253,6 +261,7 @@ class AgentSessions:
                 provider_label=PROVIDER_LABELS[selection.provider],
                 thread_id=thread_id,
                 model_context_window=session.context_window,
+                prose_only=self._prose_handoff,
             )
         if handoff is not None:
             logger.info(
@@ -265,6 +274,14 @@ class AgentSessions:
                 EventKind.STATUS,
                 f"Handing the chat to {PROVIDER_LABELS[selection.provider]} "
                 f"({handoff.selected} earlier items)",
+            )
+            yield CopperEvent(
+                EventKind.STATUS_EVENT,
+                {
+                    "kind": HANDOFF_KIND,
+                    "items": handoff.selected,
+                    "omitted": handoff.omitted,
+                },
             )
         context = TurnContext(
             workspace=workspace,

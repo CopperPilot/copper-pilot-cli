@@ -397,6 +397,10 @@ Saved chats can be listed, deleted and closed with the standard `session/list`, 
 `session/close`, and a client can name the project files instead of having them discovered
 ([sessions](acp.md#sessions)).
 
+An editor can let the user pick who runs a chat: CopperPilot, Claude Agent, Codex, OpenCode,
+Antigravity or a custom ACP agent, with that agent's model and effort. It can also ask what is
+installed and how far each one's actions can be held back ([providers](acp.md#providers)).
+
 | ACP feature | CopperPilot behavior |
 |-------------|----------------------|
 | Session modes | `ask`, `plan`, `agent` (default `agent`) |

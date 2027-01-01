@@ -7,6 +7,8 @@ from typing import Any
 
 SUBAGENT_TRANSCRIPT_CHAR_CAP = 12_000
 COPPER_CONTEXT_KEY = "copper_transcript_context"
+# The chat went to another agent session (another provider, other options, a restart).
+HANDOFF_KIND = "agent_handoff"
 SUBAGENT_STATUSES = {"running", "success", "failed", "cancelled"}
 
 

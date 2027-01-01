@@ -107,6 +107,7 @@ from copper_pilot_cli.copper_protocol import (
 )
 from copper_pilot_cli.copper_status_events import (
     COPPER_CONTEXT_KEY,
+    HANDOFF_KIND,
     SubagentStatus,
     format_subagent_transcript,
     normalize_subagent_status,
@@ -257,6 +258,9 @@ class CopperState(TypedDict, total=False):
     # codex) and that provider's own model options (``AgentSelection.options``).
     copper_provider: str
     copper_agent: dict[str, Any] | None
+    # Who ran the last finished turn, and where the chat changed hands (newest last).
+    copper_last_agent: dict[str, Any] | None
+    copper_handoffs: list[dict[str, Any]]
 
 
 class CopperGraphRuntime:
@@ -1719,6 +1723,16 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
         run.state_len = len(messages)
         if seed_text:
             run.additions.append(AIMessage(content=seed_text))
+        now = _agent_view(
+            Provider.COPPERPILOT,
+            {"model": getattr(agent, "model", None), "effort": agent.effort.value},
+        )
+        moved: dict[str, Any] | None = None
+        before = state.get("copper_last_agent")
+        if before is not None and before.get("provider") != Provider.COPPERPILOT:
+            # CopperPilot reads the saved chat itself, so nothing is selected or left out.
+            moved = _handoff(before, now, messages, {"items": None, "omitted": None})
+            run.emit({"type": "copper.status_event", "data": moved, "title": None})
         # The chat's context as this turn sees it, with a pre-turn compaction applied.
         context_values: dict[str, Any] = dict(state)
         compacted: dict[str, Any] = {}
@@ -1773,6 +1787,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
                     await manager.kill_all()
         result = run.result()
         result["copper_provider"] = Provider.COPPERPILOT.value
+        result.update(_agent_result(state, now, moved))
         result["copper_events"] = events_update(state.get("copper_events"), result["copper_events"])
         result.update(_context_result(run, original, context_values, compacted))
         if has_facts(journal.carried):
@@ -1804,6 +1819,50 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
             open_marker.__exit__(None, None, None)
 
 
+MAX_HANDOFFS = 50
+
+
+def _agent_view(provider: Provider, options: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "provider": provider.value,
+        "model": options.get("model"),
+        "effort": options.get("effort"),
+    }
+
+
+def _handoff(
+    before: dict[str, Any] | None,
+    now: dict[str, Any],
+    messages: list[Any],
+    data: dict[str, Any],
+) -> dict[str, Any]:
+    """A handoff marker with who had the chat before, for clients and the transcript."""
+    if before is None:
+        reason = "restarted"
+    elif before.get("provider") != now["provider"]:
+        reason = "provider_changed"
+    else:
+        reason = "restarted" if before == now else "options_changed"
+    return {
+        **data,
+        "kind": HANDOFF_KIND,
+        "from": before,
+        "to": now,
+        "reason": reason,
+        # The user message that started the turn: where a replay shows the marker.
+        "message_id": getattr(messages[-1], "id", None) if messages else None,
+    }
+
+
+def _agent_result(
+    state: CopperState, now: dict[str, Any], moved: dict[str, Any] | None
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"copper_last_agent": now}
+    if moved is not None:
+        result["copper_handoffs"] = [*(state.get("copper_handoffs") or []), moved][-MAX_HANDOFFS:]
+    return result
+
+
 async def _byo_turn(
     agent: Any,
     state: CopperState,
@@ -1828,6 +1887,8 @@ async def _byo_turn(
     )
     run = _TurnRun(agent, writer, messages, journal=journal, store=None)
     sessions = agent.agent_sessions
+    now = _agent_view(selection.provider, selection.options())
+    moved: dict[str, Any] | None = None
     try:
         async for event in sessions.stream_turn(
             thread_id=thread_id or str(getattr(agent, "conversation_id", "") or uuid.uuid4()),
@@ -1843,6 +1904,8 @@ async def _byo_turn(
                 if hasattr(event.data, "model_dump")
                 else (event.data)
             )
+            if isinstance(data, dict) and data.get("kind") == HANDOFF_KIND:
+                data = moved = _handoff(state.get("copper_last_agent"), now, messages, data)
             projected = {
                 "type": f"copper.{event.kind.value}",
                 "data": data,
@@ -1873,6 +1936,7 @@ async def _byo_turn(
         run.mark_interrupted()
         raise
     result = run.result()
+    result.update(_agent_result(state, now, moved))
     result["copper_provider"] = selection.provider.value
     result["copper_agent"] = selection.options()
     result["copper_events"] = events_update(state.get("copper_events"), result["copper_events"])

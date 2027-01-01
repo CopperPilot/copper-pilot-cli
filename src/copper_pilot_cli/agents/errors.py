@@ -23,7 +23,7 @@ PROTOCOL = "agent_protocol"
 UNKNOWN = "agent_error"
 
 _RETRYABLE = frozenset({OVERLOADED, PROCESS_EXITED, TOOL_SOCKET})
-_LOGIN_COMMANDS = {
+LOGIN_COMMANDS = {
     Provider.OPENCODE: "opencode auth login",
     Provider.ANTIGRAVITY: "agy",
     Provider.ACP: "your agent’s login command",
@@ -95,7 +95,7 @@ def auth_required(provider: Provider, detail: str | None = None) -> AgentError:
     extra = " (or set OPENAI_API_KEY)" if provider is Provider.CODEX else ""
     return AgentError(
         AUTH_REQUIRED,
-        f"{_label(provider)} is not logged in. Run `{_LOGIN_COMMANDS[provider]}`{extra} "
+        f"{_label(provider)} is not logged in. Run `{LOGIN_COMMANDS[provider]}`{extra} "
         "in a terminal, then send your message again.",
         provider=provider,
         detail=detail,

@@ -23,7 +23,8 @@ The agent advertises what it supports in `initialize`:
                  "maxCommandBytes": 65536, "maxArgumentBytes": 262144, "maxPaths": 200,
                  "timeoutSeconds": 540},
     "privacy": {"version": 1, "agentUsageReports": true},
-    "sessions": {"version": 1}
+    "sessions": {"version": 1},
+    "providers": {"version": 1}
   }}
 }}
 ```
@@ -31,7 +32,7 @@ The agent advertises what it supports in `initialize`:
 Features that change what an existing client sees wait until the client asks for them:
 
 ```json
-{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1}}}}
+{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1, "providers": 1}}}}
 ```
 
 - A missing key means the feature is not there. Ignore keys you do not know.
@@ -49,6 +50,7 @@ copper-pilot acp [--approval auto|manual] [--no-agent-usage-reports]
 | `--approval manual` | | The strict profile below, fixed for the life of the process |
 | `--no-agent-usage-reports`, or `COPPER_PILOT_AGENT_USAGE_REPORTS=0` | reports on | See [Privacy](#privacy) |
 | `COPPER_PILOT_CLI_HOME` | `~/.copper-pilot` | Login, chats and logs |
+| `COPPER_PILOT_ACP_COMMAND` | unset | JSON argument array that starts the `acp` (custom) provider |
 
 Closing stdin ends the process.
 
@@ -99,7 +101,7 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
 
 | Field | Notes |
 |---|---|
-| `provider` | Who asks: `copperpilot`, or `unknown` for a local agent's own action |
+| `provider` | Who runs the chat: `copperpilot`, `claude`, `codex`, `opencode`, `antigravity` or `acp`. Actions of CopperPilot's tools in that chat count as its own |
 | `requestId` | Unique per question. Key your pending approvals by it: `toolCallId` can repeat |
 | `action` | `write`, `edit`, `delete`, `execute`, `read` or `other` (a tool of the provider's own, for example one of its MCP tools) |
 | `exact` | `true`: what is shown is exactly what runs. `false`: an external ACP agent described its own action and the CLI cannot check it. Never auto-allow `exact: false` |
@@ -218,8 +220,8 @@ Give only the keys you know; the rest are discovered. They are saved with the ch
 **`session/list`** `{cwd?, cursor?}`: newest first, 50 per page, `nextCursor` while there is more.
 Chats of another account are left out. Each entry has `sessionId`, `cwd`, `title` (the first
 prompt, shortened), `updatedAt` and
-`_meta.copperpilot {createdAt, owner, project, loaded, busy, unfinishedTurn}`. `project` holds the
-files the client named. `unfinishedTurn` is a hint here; `session/load` has the final word.
+`_meta.copperpilot {createdAt, provider, owner, project, loaded, busy, unfinishedTurn}`. `project` holds the
+files the client named, and `provider` is `null` for chats saved by an older CLI or the terminal app. `unfinishedTurn` is a hint here; `session/load` has the final word.
 
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
@@ -239,6 +241,60 @@ accounts apart in a client; it does not protect files from the user of the compu
 Send the `resumeWith` text as the next prompt to continue it. Any other prompt starts a new turn and
 gives the old one up. When `stopReason` is `max_turn_requests`, the prompt result says the
 same under `_meta.copperpilot`, as `unfinishedTurn: true` with the fields next to it.
+
+## Providers
+
+Opt in with `"providers": 1`. `session/new`, `session/load` and `session/set_config_option` then
+return these options:
+
+| `id` | Category | Values |
+|---|---|---|
+| `provider` | | `copperpilot`, `claude`, `codex`, `opencode`, `antigravity`, `acp` |
+| `mode` | `mode` | `ask`, `plan`, `agent` |
+| `model` | `model` | The provider's models plus `default` (CopperPilot has no `default`). Absent when there is nothing to choose |
+| `effort` | `thought_level` | The provider's levels plus `default`; for CopperPilot `balanced`, `intelligence` |
+
+- Changing `provider` changes the values of `model` and `effort`, so always redraw from the returned
+  list. The choice is saved with the chat.
+- An unknown or not installed provider is an error. Nothing falls back to CopperPilot silently.
+- `provider`, `model` and `effort` can only change between turns; during a turn the call fails with
+  `session_busy`.
+- A local agent stays alive between the prompts of a session, until `session/close`. A new one starts
+  when the provider, model or effort changes, when the old one died, after another login or after a
+  restart. It begins with a summary of at most 16,000 tokens: what you and the agents wrote, and the
+  names of the tools used. Tool arguments, tool output and hidden context are left out. CopperPilot
+  itself reads the saved chat, as always.
+- While a local agent runs the chat, `/compact` compacts that agent, and `/effort` and `/model` point
+  to these options. Only CopperPilot turns can be resumed.
+
+**`_copperpilot/providers/list`** `{refresh?: bool}` (no session needed; results are kept for five
+minutes unless `refresh`, since finding out starts the agents):
+
+```json
+{"providers": [{
+  "id": "claude", "name": "Claude Agent", "description": "…",
+  "installed": true, "version": "2.1.358",
+  "auth": {"state": "ok", "label": "Authenticated · max", "loginCommand": ["claude", "auth", "login"]},
+  "unavailableReason": null,
+  "models": [{"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "default": true,
+              "efforts": ["low", "medium"], "defaultEffort": "medium"}],
+  "safety": {"profile": "manual", "writes": "asks", "commands": "asks", "outsideReads": "asks",
+             "userSettings": "ignored", "exact": true, "note": "…"}}]}
+```
+
+`auth.state` is `ok`, `required` or `unknown`. A provider with an `unavailableReason` cannot be chosen;
+one that needs a login can, and its turns fail until the user runs `loginCommand` in a terminal.
+
+`safety` describes the approval profile of the running process:
+
+| Value | Meaning |
+|---|---|
+| `asks` | Every such action arrives as a permission request first |
+| `partly` | Some do; `note` says which do not |
+| `agent_decides` | The agent's own rules decide, and the CLI only sees what it chooses to ask |
+
+`userSettings` says whether the user's own rules, hooks and MCP servers for that agent are
+`ignored` or `applied`. Show `agent_decides` and `partly` to the user.
 
 ## Updates, questions and commands
 
@@ -264,4 +320,5 @@ same under `_meta.copperpilot`, as `unfinishedTurn: true` with the fields next t
 | `-32603` | The turn failed |
 
 `data.details` is text for people. `data.code`, when present, is one of `session_busy`, `not_owner`,
-`account_unknown`, `wrong_cwd` or `invalid_project_path`.
+`account_unknown`, `wrong_cwd`, `invalid_project_path`, `unknown_provider`, `provider_unavailable`,
+`unknown_model` or `unknown_effort`.
