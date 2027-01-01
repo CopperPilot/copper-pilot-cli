@@ -924,11 +924,15 @@ def normalize_argv(argv: list[str]) -> list[str]:
 
     ACP clients such as T3 Code run a terminal login method by appending its
     arguments to the agent command, so the advertised ``auth login`` arrives as
-    ``copper-pilot acp auth login``. Treat that spelling as the auth command.
+    ``copper-pilot acp auth login``, or ``copper-pilot acp --approval manual auth
+    login``. Treat that spelling as the auth command.
     """
-    if argv[:2] == ["acp", "auth"]:
-        return argv[1:]
-    return argv
+    if argv[:1] != ["acp"]:
+        return argv
+    index = 1
+    while index < len(argv) and argv[index].startswith("--approval"):
+        index += 1 if "=" in argv[index] else 2
+    return argv[index:] if argv[index : index + 1] == ["auth"] else argv
 
 
 def cli_main() -> None:

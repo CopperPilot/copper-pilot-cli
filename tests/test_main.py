@@ -257,6 +257,12 @@ def test_normalize_argv_maps_acp_auth_onto_auth() -> None:
     # T3 Code appends the login method's args to the agent command.
     assert normalize_argv(["acp", "auth", "login"]) == ["auth", "login"]
     assert normalize_argv(["acp", "auth"]) == ["auth"]
+    # A client appends the sign-in arguments to the command it starts.
+    strict = ["acp", "--approval", "manual", "auth", "login", "--json"]
+    assert normalize_argv(strict) == ["auth", "login", "--json"]
+    assert normalize_argv(["acp", "--approval=manual", "auth", "login"]) == ["auth", "login"]
+    assert normalize_argv(["acp", "--approval", "manual"]) == ["acp", "--approval", "manual"]
+    assert normalize_argv(["acp", "--approval"]) == ["acp", "--approval"]
 
 
 def test_normalize_argv_leaves_other_commands_alone() -> None:
