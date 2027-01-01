@@ -171,13 +171,22 @@ def codex_version(initialized: Any) -> tuple[int, ...] | None:
     return tuple(int(part) for part in found.groups()) if found else None
 
 
-def account_label(payload: Any) -> tuple[bool | None, str]:
-    """(logged_in, label) from ``account/read``."""
+_NO_LOGIN = "not logged in: run `codex login` (or set OPENAI_API_KEY)"
+
+
+def account_label(payload: Any, *, openai: bool = False) -> tuple[bool | None, str]:
+    """(logged_in, label) from ``account/read``.
+
+    ``openai``: only a named ChatGPT or API key login counts. Codex needs none for a model
+    provider of the user's own, and says so in the same answer.
+    """
     if not isinstance(payload, dict):
         return None, "login status unknown"
     account = payload.get("account")
+    kind = account.get("type") if isinstance(account, dict) else None
+    if openai and kind not in {"chatgpt", "apiKey"}:
+        return False, _NO_LOGIN
     if isinstance(account, dict):
-        kind = account.get("type")
         if kind == "chatgpt":
             plan = str(account.get("planType") or "")
             return True, f"Authenticated · {_PLAN_LABELS.get(plan, 'ChatGPT ' + plan).strip()}"
@@ -185,7 +194,7 @@ def account_label(payload: Any) -> tuple[bool | None, str]:
             return True, "Authenticated · API key"
         return True, f"Authenticated · {kind}"
     if payload.get("requiresOpenaiAuth") is True:
-        return False, "not logged in: run `codex login` (or set OPENAI_API_KEY)"
+        return False, _NO_LOGIN
     return True, "Authenticated"
 
 
@@ -218,7 +227,7 @@ async def codex_status(*, isolated: bool = False) -> AgentStatus:
         return AgentStatus(
             True, None, f"installed; status unavailable ({type(exc).__name__})", path
         )
-    logged_in, label = account_label(payload)
+    logged_in, label = account_label(payload, openai=isolated)
     return AgentStatus(True, logged_in, label, path, detail="" if logged_in else "auth")
 
 
@@ -416,7 +425,7 @@ class CodexSession(AgentSession):
             if (config.get(name) or "") != wanted:
                 raise _not_isolated(f"its configuration sets {name}")
         account = await self.rpc.request("account/read", {"refreshToken": False}, timeout=60)
-        if account_label(account)[0] is False:
+        if account_label(account, openai=True)[0] is not True:
             raise agent_errors.AgentError(
                 agent_errors.AUTH_REQUIRED,
                 "Asking before every action needs Codex's own OpenAI login; a model provider "
