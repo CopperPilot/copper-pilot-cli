@@ -684,8 +684,8 @@ token balances, sell credits, or complete checkout.
 
 `copper-pilot usage` prints your plan, the current window, the weekly reset and any block;
 `copper-pilot usage --json` prints them as one JSON object
-([fields](acp.md#login-account-and-usage)). To open a folder that is itself called `usage`, run
-`copper-pilot ./usage`.
+([fields](acp.md#login-account-and-usage)). `copper-pilot usage` used to open a folder of that
+name; that is `copper-pilot ./usage` now.
 
 Inside the interactive app, `/tokens` prints the current window as a
 percentage, the next refresh time, and any additional-usage state.
