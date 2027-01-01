@@ -212,7 +212,8 @@ async def test_closing_a_local_agent_ends_what_it_started(tmp_path: Path) -> Non
     # An agent that starts a program and ends politely when its stdin closes.
     agent = (
         "import subprocess,sys; subprocess.Popen([sys.executable,*sys.argv[1:]],"
-        "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); sys.stdin.read()"
+        "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
+        "stderr=subprocess.DEVNULL); sys.stdin.read()"
     )
     script = str(tmp_path / "waiter.py")
     rpc = JsonRpcProcess([sys.executable, "-c", agent, script, str(mark)], trees=ProcessTrees())
@@ -252,7 +253,8 @@ async def test_commands_an_agent_started_in_a_session_of_their_own_end_too(
     waiter(mark)
     agent = (
         "import subprocess,sys; subprocess.Popen([sys.executable,*sys.argv[1:]],"
-        "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True);"
+        "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,"
+        "stderr=subprocess.DEVNULL,start_new_session=True);"
         "sys.stdin.read()"
     )
     if how == "close":
