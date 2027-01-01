@@ -378,7 +378,8 @@ def set_plan_status(workspace: Path, relative: str, status: str) -> None:
         updated = pattern.sub(f"overall_status: {status}".encode(), text, count=1)
         if updated != text:
             expected = pinned_files.Expected(hashlib.sha256(text).hexdigest())
-            pinned_files.replace_file(path, expected, lambda _old: updated)
+            with pinned_files.writing(path):
+                pinned_files.replace_file(path, expected, updated)
     except (OSError, RuntimeError):
         logger.debug("The plan's status was not saved", exc_info=True)
 

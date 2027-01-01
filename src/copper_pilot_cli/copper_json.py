@@ -64,13 +64,18 @@ def _network_message(exc: httpx.HTTPError) -> str:
 
 
 class _Malformed(ValueError):
-    """An answer of 200 that says nothing."""
+    """An answer of 200 that is not about limits."""
 
 
 async def _limits(credential: DeviceCredential) -> dict[str, Any]:
-    """Raises ``ValueError`` for an answer that is not a JSON object with something in it."""
+    """Raises ``ValueError`` unless the answer has what every limits answer has."""
     limits = await token_limits(credential, request_timeout=_LOOKUP_SECONDS)
-    if not limits:
+    flags = (limits.get(name) for name in ("window_open", "overage_valid", "can_purchase_overage"))
+    if (
+        _percent(limits.get("window_usage_percentage")) is None
+        or not all(isinstance(flag, bool) for flag in flags)
+        or _text(limits.get("week_reset_state")) is None
+    ):
         raise _Malformed
     return limits
 
