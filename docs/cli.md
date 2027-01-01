@@ -213,6 +213,11 @@ folder is a link to outside the workspace), with plain `\n` line ends on every
 system, and the TUI asks Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
 the plan (`overall_status` open → running → done), like `/build`.
 
+**Private instructions.** The agent gets CopperPilot's guide, playbook and skill
+instructions in full. Transcripts, replays, handoffs and permission requests say
+`[CopperPilot instructions not shown]` instead, also for chats saved by an older
+version.
+
 **Transcript and switching.** The agent writes nothing to disk for these
 sessions (Claude `--no-session-persistence`, Codex `thread/start {ephemeral:
 true}`); the CLI's `sessions.db` is the transcript. One agent session stays
