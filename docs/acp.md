@@ -130,7 +130,11 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   Where a tool result would carry them, updates, the saved chat and handoffs say
   `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
   request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
-  command that contains them cannot be shown whole, so it is refused. What the agent writes in its
+  command or path that contains them cannot be shown whole, so it is refused. They are recognised by their
+  letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
+  one by any 320 letters in a row. An instruction of fewer than 12 letters or 3 words ("Ground
+  first") is recognised only on its own, not inside a longer text, because ordinary commands contain
+  such words. This is no barrier against an agent that rewords or splits them up. What the agent writes in its
   own words, and what it keeps in its own files, is not filtered.
 
 ## Updates, questions and commands
