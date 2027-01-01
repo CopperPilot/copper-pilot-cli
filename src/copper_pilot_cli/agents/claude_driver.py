@@ -28,6 +28,7 @@ from typing import Any
 
 from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
+from copper_pilot_cli.agents.approval import AgentAction, agent_policy
 from copper_pilot_cli.agents.catalog import compile_claude_selection
 from copper_pilot_cli.agents.mcp_server import ProxyBackend, build_mcp_server
 from copper_pilot_cli.agents.session import (
@@ -45,13 +46,7 @@ from copper_pilot_cli.agents.session import (
 )
 from copper_pilot_cli.agents.tool_proxy import ToolProxy
 from copper_pilot_cli.copper_protocol import CopperEvent, CopperMode, EventKind
-from copper_pilot_cli.copper_tools import (
-    ApprovalMode,
-    ApprovalRequest,
-    LocalToolBroker,
-    dangerous_shell_command,
-    outside_workspace_reason,
-)
+from copper_pilot_cli.copper_tools import ApprovalRequest, LocalToolBroker
 
 logger = logging.getLogger(__name__)
 
@@ -580,54 +575,25 @@ class ClaudeSession(AgentSession):
         self, broker: LocalToolBroker, tool_name: str, tool_input: dict[str, Any]
     ) -> tuple[str, str | None]:
         """("allow" | "ask", outside-the-workspace reason) under the CLI's approval settings."""
-        yolo = broker.mode is ApprovalMode.YOLO
-        outside_ok = yolo or (
-            broker.mode is ApprovalMode.AUTO and broker.always_allow_dangerous_shell_commands
-        )
-        if tool_name in _FREE_TOOLS:
-            return "allow", None
-        if tool_name in _READ_TOOLS:
-            raw = (
-                tool_input.get("file_path")
-                or tool_input.get("path")
-                or tool_input.get("notebook_path")
-            )
-            if raw is None or self._inside_workspace(raw):
-                return "allow", None
-            return ("allow" if outside_ok else "ask"), f"reads {raw}"
-        if tool_name == "Bash":
-            command = tool_input.get("command")
-            outside = outside_workspace_reason(command, self.workspace)
-            if outside is not None:
-                return ("allow" if outside_ok else "ask"), outside
-            if yolo:
-                return "allow", None
-            if broker.mode is ApprovalMode.AUTO:
-                danger = dangerous_shell_command(command)
-                if (danger and broker.always_allow_dangerous_shell_commands) or (
-                    not danger and broker.always_allow_shell_commands
-                ):
-                    return "allow", None
-            return "ask", None
-        if tool_name in _EDIT_TOOLS:
-            raw = tool_input.get("file_path") or tool_input.get("notebook_path")
-            if not self._inside_workspace(raw):
-                return ("allow" if outside_ok else "ask"), f"writes {raw}"
-            return ("allow" if broker.mode is not ApprovalMode.MANUAL else "ask"), None
-        # Anything else (the user's own MCP tools, new built-ins): YOLO runs it.
-        return ("allow" if yolo else "ask"), None
+        return agent_policy(broker, self.workspace, claude_action(tool_name, tool_input))
 
-    def _inside_workspace(self, raw: Any) -> bool:
-        if not isinstance(raw, str) or not raw:
-            return False
-        try:
-            path = Path(raw).expanduser()
-            if not path.is_absolute():
-                path = self.workspace / path
-            path.resolve(strict=False).relative_to(self.workspace.resolve())
-        except (OSError, ValueError, RuntimeError):
-            return False
-        return True
+
+def claude_action(tool_name: str, tool_input: dict[str, Any]) -> AgentAction:
+    """A Claude tool call, classified for ``agent_policy``."""
+    if tool_name in _FREE_TOOLS:
+        return AgentAction("free")
+    if tool_name in _READ_TOOLS:
+        return AgentAction(
+            "read",
+            tool_input.get("file_path")
+            or tool_input.get("path")
+            or tool_input.get("notebook_path"),
+        )
+    if tool_name == "Bash":
+        return AgentAction("execute", tool_input.get("command"))
+    if tool_name in _EDIT_TOOLS:
+        return AgentAction("edit", tool_input.get("file_path") or tool_input.get("notebook_path"))
+    return AgentAction("other")
 
 
 class _Translator:
