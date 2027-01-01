@@ -579,6 +579,10 @@ gets the tool error `blocked: outside the workspace (<reason>); ask the user
 first`. This is a heuristic, not a sandbox: in-project commands with relative
 paths (`kicad-cli sch erc board.kicad_sch`, `grep -rn VCC .`) are left alone.
 
+KiCad library files outside the workspace can be read without asking when CopperPilot asks for
+them. The file that is really opened must be a library file too: a link called `part.kicad_sym`
+to something else is refused.
+
 ## Turn durability
 
 Every front-end (TUI, headless, MCP, ACP) runs a hosted turn through the same
