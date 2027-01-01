@@ -239,7 +239,7 @@ files the client named. `unfinishedTurn` is a hint here; `session/load` has the 
 filters on the folder of the chat's last turn.
 
 **One turn per chat.** While a turn runs, a second `session/prompt`, `session/load` (with the opt-in)
-and `session/delete` of that chat are refused with `session_busy`. This holds across processes, for
+and `session/delete` of that chat are refused with `session_busy`. With the opt-in this holds across processes, for
 example two editor windows with a CLI each, and `busy` in `session/list` covers them too. If the
 other process dies, the chat is free again at once.
 
