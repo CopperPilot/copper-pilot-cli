@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -91,11 +92,10 @@ def _tree_fingerprint(root: Path, parent: int | None) -> str:
     digest = hashlib.sha256()
     entries = 0
     top = str(root) if parent is None else root.name
-    walk = (
-        ((current, dirs, files, None) for current, dirs, files in os.walk(top))
-        if parent is None
-        else os.fwalk(top, dir_fd=parent)
-    )
+    if sys.platform == "win32" or parent is None:
+        walk = ((current, dirs, files, None) for current, dirs, files in os.walk(top))
+    else:
+        walk = os.fwalk(top, dir_fd=parent)
     for current, dirs, files, folder in walk:
         dirs.sort()
         for name in sorted([*dirs, *files]):
