@@ -261,6 +261,14 @@ def file_lock(path: Path, *, seconds: float = 0.0, remove: bool = False) -> Gene
         _release(handle, path, remove=remove)
 
 
+def remove_unused_locks(folder: Path) -> None:
+    """Delete the ``*.lock`` files nobody holds: a process that was killed leaves its own."""
+    for path in folder.glob("*.lock"):
+        with contextlib.suppress(OSError):
+            if (handle := _try_lock(path)) is not None:
+                _release(handle, path, remove=True)
+
+
 # These writes take milliseconds; whoever holds the lock longer hangs.
 _STATE_LOCK_SECONDS = 5.0
 

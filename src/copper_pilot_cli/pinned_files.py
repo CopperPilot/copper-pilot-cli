@@ -26,7 +26,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from copper_pilot_cli.copper_config import LockBusyError, file_lock, paths
+from copper_pilot_cli.copper_config import (
+    LockBusyError,
+    file_lock,
+    paths,
+    remove_unused_locks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +61,7 @@ class TargetMoved(OSError):
 
 
 class TargetBusy(OSError):
-    """Another CopperPilot process may be writing the file."""
-
-    def __init__(self, path: Path | str) -> None:
-        super().__init__(f"{path} could not be reserved for this write; nothing was done")
+    """Another CopperPilot process is writing the file, or may be."""
 
 
 class TargetChanged(OSError):
@@ -306,17 +308,28 @@ def writing(path: Path, *, required: bool = False) -> Generator[None]:
     """Hold off the writes of other CopperPilot processes to the real path ``path``.
 
     The lock is a file of our own in the state folder: a lock on the user's file would meet
-    the locks of other programs. Without it the write goes on as it did before there was
-    one; only ``required`` raises ``TargetBusy``.
+    the locks of other programs. Where there can be none (a read-only or full disk, some
+    network folders) the write goes on as it did before there was one, unless it is
+    ``required``.
+
+    Raises:
+        TargetBusy: Another process is still writing, or the lock is required and there is none.
     """
     name = hashlib.sha256(os.path.normcase(path).encode("utf-8", "surrogatepass")).hexdigest()
     with contextlib.ExitStack() as stack:
         try:
             lock = paths().state / "writing" / f"{name[:32]}.lock"
             stack.enter_context(file_lock(lock, seconds=_WRITE_LOCK_SECONDS, remove=True))
-        except (LockBusyError, OSError) as exc:
+            remove_unused_locks(lock.parent)
+        except LockBusyError as exc:
+            raise TargetBusy(
+                f"another CopperPilot process is still writing {path}; nothing was done, try again"
+            ) from exc
+        except OSError as exc:
             if required:
-                raise TargetBusy(path) from exc
+                raise TargetBusy(
+                    f"{path} could not be reserved for this write; nothing was done"
+                ) from exc
             logger.debug("Writing without a lock (%s)", type(exc).__name__)
         yield
 
