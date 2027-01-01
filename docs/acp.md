@@ -233,10 +233,13 @@ prompt, shortened), `updatedAt` and
 files the client named. `unfinishedTurn` is a hint here; `session/load` has the final word. `cwd`
 filters on the folder of the chat's last turn.
 
-**One turn per chat.** While a turn runs, a second `session/prompt`, `session/load` (with the opt-in)
-and `session/delete` of that chat are refused with `session_busy`. With the opt-in this holds across processes, for
-example two editor windows with a CLI each, and `busy` in `session/list` covers them too. If the
-other process dies, the chat is free again at once.
+**One turn per chat.** While a turn runs, a second `session/prompt` and a `session/delete` of that
+chat are refused with `session_busy`; with the opt-in so is `session/load`. This holds across
+processes: two editor windows with a CLI each, the terminal app and `copper-pilot -r`. The turn that
+comes second is the one refused, before anything of it is saved or sent. `busy` in `session/list`
+covers other processes too. If the other process dies, the chat is free again at once. Where the CLI
+cannot make its lock files (a read-only folder, some network drives) only turns of the same process
+are kept apart.
 
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
@@ -247,12 +250,14 @@ its provider process, and forgets the session in this process. The saved chat st
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
 another account has signed in since, or when another window has continued the chat under another
-account (the saved owner is read again for every prompt). A session opened while nobody could be asked who is signed in
-gets its account with its first prompt: that prompt is refused with `account_unknown` while
-CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
-the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a
-client without the opt-in while nobody could be asked: they load, and it is the client's choice to trust them. This keeps
-accounts apart in a client; it does not protect files from the user of the computer.
+account (the saved owner is read again for every prompt). Every prompt needs to know who is signed
+in: it is refused with `account_unknown` when nobody could be asked yet or the answer names no
+account. A session opened in that state gets its account with its first prompt, or is refused with
+`not_owner` after a new login. The account is saved with every turn. `session/delete` always checks
+the account. A chat belongs to the account of its last turn. `owner` is `unknown` for chats saved by
+an older CLI, or without the opt-in while nobody could be asked: they load, and it is the client's
+choice to trust them. This keeps accounts apart in a client; it does not protect files from the user
+of the computer.
 
 **Unfinished turns.** When a turn stopped early, `unfinishedTurn` is
 `{"resumable": true, "resumeWith": "/resume", "reason", "errorType", "rootTurnId", "startedAt"}`.

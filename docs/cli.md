@@ -546,6 +546,10 @@ at least the database's size and twice its live data. `--dry-run` reports what
 would be removed and changes nothing. It prompts unless `-y` / `--yes` is
 passed.
 
+One chat answers in one place at a time. If it is open in an editor as well and
+a turn runs there, a message from the terminal is refused until that turn ends,
+and the other way round. Before, the turn that ended first was lost.
+
 ```console
 copper-pilot threads list
 copper-pilot threads list --all --limit 50

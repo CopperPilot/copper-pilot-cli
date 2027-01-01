@@ -1681,18 +1681,20 @@ class CopperPilotApp(App[None]):
         await self._start_loading()
         self._update_status("Compacting context")
         try:
-            state = await self.runtime.aget_state(self._config())
-            values = dict(getattr(state, "values", {}) or {})
-            result = await compact_history(
-                self.runtime.agent,
-                values,
-                trigger="manual",
-                model=turn_model(self.catalog, self.copper_effort, self.copper_model),
-                instructions=focus,
-                workspace=self.workspace,
-                policy=self.catalog.context_policy,
-            )
-            await self.runtime.aupdate_state(self._config(), result.updates, as_node="copper_pilot")
+            config = self._config()
+            async with self.runtime.holding(config):
+                state = await self.runtime.aget_state(config)
+                values = dict(getattr(state, "values", {}) or {})
+                result = await compact_history(
+                    self.runtime.agent,
+                    values,
+                    trigger="manual",
+                    model=turn_model(self.catalog, self.copper_effort, self.copper_model),
+                    instructions=focus,
+                    workspace=self.workspace,
+                    policy=self.catalog.context_policy,
+                )
+                await self.runtime.aupdate_state(config, result.updates, as_node="copper_pilot")
         except NothingToCompact as exc:
             await self._mount(AssistantMessage(str(exc)))
             return
