@@ -107,6 +107,7 @@ from copper_pilot_cli.acp_providers import (
     choose_model,
     describe,
     parse_provider,
+    parse_providers,
     provider_option,
 )
 from copper_pilot_cli.acp_skills import (
@@ -1165,7 +1166,11 @@ class CopperAcpAgent:
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == PROVIDERS_LIST_METHOD:
-            found = await self.providers.all(refresh=params.get("refresh") is True)
+            try:
+                only = parse_providers(params.get("providers"))
+            except UnknownChoice as exc:
+                raise refused(exc.code, str(exc)) from exc
+            found = await self.providers.all(only=only, refresh=params.get("refresh") is True)
             return {"providers": [describe(item, strict=self.strict) for item in found]}
         if method == SKILLS_LIST_METHOD:
             session = self._session(str(params.get("sessionId") or ""))
