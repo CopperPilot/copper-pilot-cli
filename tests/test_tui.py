@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -1924,6 +1925,9 @@ class ContextRuntime(FakeRuntime):
 
     async def unfinished_turn(self, _config):
         return None
+
+    def holding(self, _config):
+        return contextlib.nullcontext()
 
 
 def chat_values(**extra: Any) -> dict[str, Any]:
