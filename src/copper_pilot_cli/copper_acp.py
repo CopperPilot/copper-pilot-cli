@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -2445,7 +2445,6 @@ class CopperAcpAgent:
         """Ask about one action, exactly as it will run; only an explicit Allow allows."""
         canonical = canonical_tool_name(request.tool_name)
         detail = request.detail
-        described_here = detail is None
         if detail is None:
             # A local agent asks for itself: show what it says, marked as not exact.
             try:
@@ -2455,6 +2454,12 @@ class CopperAcpAgent:
             except NotShowable as exc:
                 logger.warning("Refused %s: %s", request.tool_name, exc)
                 return False
+            with contextlib.closing(detail):
+                allowed = await self._approve_strict(session, replace(request, detail=detail))
+                # The broker does this for its own actions, next to running them.
+                return allowed and (
+                    await asyncio.to_thread(changed_since, session.workspace, detail) is None
+                )
         remaining = (
             APPROVAL_TIMEOUT_SECONDS
             if request.deadline is None
@@ -2516,13 +2521,7 @@ class CopperAcpAgent:
         except TimeoutError:
             logger.warning("No answer to an approval in %.0fs; refusing it", remaining)
             return False
-        if _selected_option(response) != OPTION_ALLOW:
-            return False
-        # The broker repeats this check for its own actions, next to running them.
-        return (
-            not described_here
-            or await asyncio.to_thread(changed_since, session.workspace, detail) is None
-        )
+        return _selected_option(response) == OPTION_ALLOW
 
     async def _await_answer(self, request: Coroutine[Any, Any, Any]) -> Any | None:
         """Bound a question to the hosted tool-result window (two minutes).
