@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
+from copper_pilot_cli import sessions
 from copper_pilot_cli.copper_graph import create_copper_graph
 from copper_pilot_cli.copper_protocol import CopperEffort, CopperEvent, CopperMode, EventKind
 from copper_pilot_cli.copper_status_events import COPPER_CONTEXT_KEY
@@ -183,3 +184,23 @@ async def test_graph_persists_hidden_subagent_context_and_plan_handoff(
     )
     assert state.values["copper_mode"] == "plan"
     assert state.values["copper_effort"] == "intelligence"
+
+
+async def test_a_closed_chat_never_keeps_the_database_locked(monkeypatch) -> None:
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    monkeypatch.setattr(sessions, "_db_path", None)
+
+    def config(thread: str) -> dict:
+        return {"configurable": {"thread_id": thread, "checkpoint_ns": ""}}
+
+    async with sessions.get_checkpointer() as saver:
+        await saver.aput(config("one"), empty_checkpoint(), {}, {})
+        # What a cancelled turn leaves: a write without its commit, and a live cursor.
+        await saver.conn.execute("DELETE FROM checkpoints")
+        cursor = await saver.conn.execute("SELECT 1 UNION SELECT 2")
+        await cursor.fetchone()
+    async with sessions.get_checkpointer() as saver:
+        await saver.conn.execute("PRAGMA busy_timeout = 100")
+        await saver.aput(config("two"), empty_checkpoint(), {}, {})
+    assert await sessions.thread_exists("one") and await sessions.thread_exists("two")

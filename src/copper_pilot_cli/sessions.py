@@ -1560,7 +1560,13 @@ async def get_checkpointer() -> AsyncGenerator[AsyncSqliteSaver]:
     conn = _new_connection()
     try:
         async with conn as opened:
-            yield AsyncSqliteSaver(opened)
+            try:
+                yield AsyncSqliteSaver(opened)
+            finally:
+                # A cancelled turn can leave a write open, and SQLite keeps the lock of
+                # a closed connection for as long as any cursor of it is alive.
+                with contextlib.suppress(sqlite3.Error, ValueError):
+                    await opened.rollback()
     finally:
         await _drain_aiosqlite_worker(conn)
 
