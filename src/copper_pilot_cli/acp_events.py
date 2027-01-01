@@ -16,7 +16,7 @@ from acp.schema import SessionInfoUpdate
 
 from copper_pilot_cli.copper_features import parse_plan, plan_file
 from copper_pilot_cli.copper_protocol import CAPACITY_WAITING_PHASES, PlanContext
-from copper_pilot_cli.pinned_files import read_bytes
+from copper_pilot_cli.pinned_files import as_text, read_bytes
 
 EVENTS_FEATURE = "events"
 MAX_TITLE_CHARS = 500
@@ -118,7 +118,7 @@ def read_plan(plan_id: str, workspace: Path) -> tuple[PlanContext, str]:
         raw = read_bytes(path)
         if len(raw) > MAX_PLAN_BYTES:
             raise PlanRefused("unknown_plan", "The plan is too big to show in full.")
-        plan = parse_plan(path, workspace, text=raw.decode("utf-8"))
+        plan = parse_plan(path, workspace, text=as_text(raw))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise PlanRefused("unknown_plan", "There is no such plan in this project.") from exc
     return plan, hashlib.sha256(raw).hexdigest()

@@ -351,3 +351,13 @@ async def test_a_local_agents_plan_is_proposed(tmp_path: Path, monkeypatch: Any)
     prompt = LocalAgent.made[-1].prompts[-1]
     assert prompt.startswith("do it") and prompt.endswith(event["body"])
     await asyncio.sleep(0)
+
+
+def test_a_plan_with_windows_line_endings_has_the_hash_of_the_file(tmp_path: Path) -> None:
+    raw = b"---\r\nname: USB-C\r\n---\r\nPlace J1.\r\nRoute it.\r\n"
+    file = tmp_path / ".copperpilot/plans/a.plan.md"
+    file.parent.mkdir(parents=True)
+    file.write_bytes(raw)
+    plan, digest = acp_events.read_plan(".copperpilot/plans/a.plan.md", tmp_path)
+    assert (plan.name, plan.body) == ("USB-C", "Place J1.\nRoute it.")
+    assert digest == hashlib.sha256(raw).hexdigest()
