@@ -208,8 +208,9 @@ apply staged edits (Altium), and shows the note it answers with, if any, as a
 status line.
 
 **Plan mode.** When the agent finishes a plan (Claude `ExitPlanMode`, a Codex
-plan), it is saved as `.copperpilot/plans/<name>.plan.md` and the TUI asks
-Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
+plan), it is saved as `.copperpilot/plans/<name>.plan.md` (not when that
+folder is a link to outside the workspace), with plain `\n` line ends on every
+system, and the TUI asks Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
 the plan (`overall_status` open → running → done), like `/build`.
 
 **Transcript and switching.** The agent writes nothing to disk for these
@@ -582,6 +583,10 @@ With nobody to ask (headless `-n`, MCP), the command is refused and the agent
 gets the tool error `blocked: outside the workspace (<reason>); ask the user
 first`. This is a heuristic, not a sandbox: in-project commands with relative
 paths (`kicad-cli sch erc board.kicad_sch`, `grep -rn VCC .`) are left alone.
+
+KiCad library files outside the workspace can be read without asking when CopperPilot asks for
+them. The file that is really opened must be a library file too: a link called `part.kicad_sym`
+to something else is refused.
 
 ## Turn durability
 

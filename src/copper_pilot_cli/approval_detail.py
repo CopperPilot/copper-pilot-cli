@@ -9,6 +9,7 @@ before the action runs, so an answer never applies to something else.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -20,7 +21,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from copper_pilot_cli.pinned_files import opened, pinned_parent, sha256_of
+from copper_pilot_cli.pinned_files import (
+    Folder,
+    nearest_folder,
+    opened,
+    pinned_parent,
+    sha256_of,
+)
 
 MAX_COMMAND_BYTES = 64 * 1024
 MAX_ARGUMENT_BYTES = 256 * 1024
@@ -61,6 +68,9 @@ class PathState:
     size: int | None = None
     # Directories only: names, sizes and times of everything below.
     tree: str | None = None
+    # Not shown: the folder it is in, or will be created in. Another one under the same
+    # name is another target.
+    folder: Folder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +87,8 @@ class ActionDetail:
     command: str | None = None
     # False when another agent described its own action and nothing here can check it.
     exact: bool = True
+    # Not shown: which folder ``cwd`` is.
+    home: Folder | None = None
 
 
 def resolve_target(workspace: Path, raw: str) -> Path:
@@ -134,8 +146,10 @@ def path_state(workspace: Path, raw: str, access: str) -> PathState:
     )
     try:
         with pinned_parent(path) as parent:
-            return _look(found, parent)
+            return _look(replace(found, folder=nearest_folder(path, parent)), parent)
     except (FileNotFoundError, NotADirectoryError):
+        with contextlib.suppress(OSError):
+            return replace(found, folder=nearest_folder(path))
         return found
     except OSError as exc:
         raise NotShowable(f"{path} cannot be read") from exc
@@ -234,12 +248,20 @@ def describe_action(
         paths=tuple(path_state(workspace, raw, access) for raw in targets),
         command=command,
         exact=exact,
+        home=_home(workspace),
     )
+
+
+def _home(workspace: Path) -> Folder | None:
+    with contextlib.suppress(OSError):
+        return nearest_folder(workspace / "_")
+    return None
 
 
 def changed_since(workspace: Path, detail: ActionDetail) -> str | None:
     """The first target that is no longer what ``detail`` showed, or None."""
-    if str(workspace.resolve()) != detail.cwd or not Path(detail.cwd).is_dir():
+    home = Path(detail.cwd)
+    if str(workspace.resolve()) != detail.cwd or not home.is_dir() or _home(home) != detail.home:
         return detail.cwd
     for before in detail.paths:
         try:
