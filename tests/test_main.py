@@ -252,6 +252,12 @@ async def test_no_stream_headless_uses_checkpointed_runtime_state(tmp_path, caps
     assert "checkpointed response" in output
     assert "[/ETH_TRD2_N]" in output
     assert '"thread_id": "thread"' in output
+    refused = SimpleNamespace(tool_broker=SimpleNamespace(unanswered=2))
+    runtime.agent = refused
+    assert await _headless(runtime, tmp_path, "thread", "Review", args) == 0
+    printed = capsys.readouterr()
+    assert "2 action(s) were not run" in printed.err and "--auto-approve" in printed.err
+    assert "not run" not in printed.out
 
 
 def test_normalize_argv_maps_acp_auth_onto_auth() -> None:

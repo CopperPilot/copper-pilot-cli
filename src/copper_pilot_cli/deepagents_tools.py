@@ -505,6 +505,8 @@ class LocalToolBroker:
         self.always_allow_dangerous_shell_commands = always_allow_dangerous_shell_commands
         self._results: dict[str, Any] = {}
         self._inflight: dict[str, asyncio.Task[Any]] = {}
+        # Actions refused because nobody could answer the approval (headless, MCP).
+        self.unanswered = 0
         # Batched tool calls run concurrently; prompts to the user must not.
         self._prompt_lock = asyncio.Lock()
         self.background = BackgroundProcessManager()
@@ -645,6 +647,13 @@ class LocalToolBroker:
                 skill_writes=self.routine_skill_writes,
             ):
                 return
+        if not self.has_approver:
+            # Say why: the agent must not take this for a missing program or file.
+            self.unanswered += 1
+            raise ToolRejected(
+                f"{request.tool_name} was not run: it needs approval in {self.mode.value} mode "
+                "and nobody can answer here."
+            )
         async with self._prompt_lock:
             approved = await self.approve(
                 ApprovalRequest(
