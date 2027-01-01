@@ -244,14 +244,16 @@ async def _auto_commands(tmp_path: Path, how: str, opt_in: bool) -> None:
 async def test_a_command_is_over_when_its_first_process_is(tmp_path: Path, session: Any) -> None:
     """Its number may be given away while something it left still holds the output open."""
     _agent, chat = session
-    chat.broker.foreground_seconds = 0.3
-    await chat.broker.execute(command(f"{waiter(tmp_path / 'pid')} &"))
+    # Answered only when the output closes if the shell is done before anybody waits for it.
+    turn = asyncio.create_task(chat.broker.execute(command(f"{waiter(tmp_path / 'pid')} &")))
     pid = await started(tmp_path / "pid")
     [tree] = chat.broker.background.trees._trees.values()
     async with asyncio.timeout(5):
         while not tree._reported:  # noqa: ASYNC110 - polled by the code under test
             await asyncio.sleep(0.05)
     assert running(pid) and tree.alive()
+    await chat.broker.cancel_all()
+    await asyncio.gather(turn, return_exceptions=True)
 
 
 _OWNER = """
