@@ -74,7 +74,10 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
 5. Right before the action runs, the CLI resolves the paths again and compares each target with
    what you were shown. If one changed, the call is refused and the agent is told to try again.
    The write or read then opens the path you were shown, follows no link on the way, and compares
-   the content once more on the open file. On Windows this is checked right after opening.
+   the content once more on the open file. A folder on the way that was swapped for a link or for
+   another folder counts as a change too. Reads inside the project ask nobody; they stay in the
+   folder they started in. On Windows and macOS this is checked before and after a listing or
+   search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
 
 ```json
@@ -260,7 +263,8 @@ same process keeps its commands.
 
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
-another account has signed in since. A session opened while nobody could be asked who is signed in
+another account has signed in since, or when another window has continued the chat under another
+account (the saved owner is read again for every prompt). A session opened while nobody could be asked who is signed in
 gets its account with its first prompt: that prompt is refused with `account_unknown` while
 CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
 the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a

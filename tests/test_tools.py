@@ -12,6 +12,7 @@ from langchain_core.messages import ToolMessage
 from copper_pilot_cli.copper_protocol import ToolRequest
 from copper_pilot_cli.copper_tools import (
     ApprovalMode,
+    ApprovalRequest,
     LocalToolBroker,
     ToolRejected,
     dangerous_shell_command,
@@ -653,3 +654,22 @@ async def test_internal_reads_return_the_file_bytes_exactly(tmp_path) -> None:
         tool("1", "read_file", file_path="crlf.kicad_sch", purpose="kicad_workspace_schematic")
     )
     assert result == {"result": body.decode()}
+
+
+async def test_without_an_approver_the_refusal_says_why(tmp_path) -> None:
+    """A probe such as `which kicad-cli` must not look like a missing program."""
+    command = {"command": "echo found"}
+    headless = LocalToolBroker(tmp_path, mode=ApprovalMode.MANUAL)
+    with pytest.raises(ToolRejected, match="needs approval in manual mode and nobody can answer"):
+        await headless.execute(
+            ToolRequest(tool_call_id="1", tool_name="execute", arguments=command)
+        )
+    assert headless.unanswered == 1
+
+    async def decline(_request: ApprovalRequest) -> bool:
+        return False
+
+    asked = LocalToolBroker(tmp_path, mode=ApprovalMode.MANUAL, approve=decline)
+    with pytest.raises(ToolRejected, match="execute was rejected"):
+        await asked.execute(ToolRequest(tool_call_id="1", tool_name="execute", arguments=command))
+    assert asked.unanswered == 0

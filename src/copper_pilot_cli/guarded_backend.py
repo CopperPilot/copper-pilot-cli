@@ -5,6 +5,10 @@ swapped for a link in between. ``guarding`` hands the decision down to the write
 approved path is opened without following links and its content is compared on the open
 file (``pinned_files``). Writes without a guard work as Deep Agents does them.
 
+With ``pin_reads`` the reads that nobody is asked about (``read``, ``ls``, ``glob``,
+``grep``) stay in the folder they started in: Deep Agents checks that a path is in the
+workspace and then uses the path again, which may lead elsewhere by then.
+
 Import this only when a tool runs: Deep Agents takes about 0.6 s to load.
 """
 
@@ -12,28 +16,152 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-from collections.abc import Callable
+import os
+import sys
+from collections.abc import Callable, Generator
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from deepagents.backends import LocalShellBackend
 from deepagents.backends.protocol import (
     DeleteResult,
     EditResult,
     FileUploadResponse,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
     WriteResult,
 )
 from deepagents.backends.utils import perform_string_replacement
 
 from copper_pilot_cli import pinned_files
-from copper_pilot_cli.pinned_files import WriteGuard, current_guard
+from copper_pilot_cli.pinned_files import TargetMoved, WriteGuard, current_guard
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# Where an open folder has a name of its own. Elsewhere the path is checked afterwards.
+_HAS_FD_NAMES = sys.platform == "linux" and os.path.isdir("/proc/self/fd")
+
+
+@dataclass(slots=True)
+class _Pins:
+    """What one read resolved: open descriptors and what each path was."""
+
+    # Reads of one file: pin its folder, since Deep Agents refuses a link as the file.
+    by_folder: bool = False
+    descriptors: list[int] = field(default_factory=list)
+    seen: list[tuple[Path, os.stat_result | None]] = field(default_factory=list)
+
+
+_PINS: ContextVar[_Pins | None] = ContextVar("read_pins", default=None)
+
+
+def _identity(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def _pinning(*, by_folder: bool = False) -> Generator[None]:
+    """Pin every path resolved inside; ``TargetMoved`` at the end if one leads elsewhere."""
+    pins = _Pins(by_folder=by_folder)
+    token = _PINS.set(pins)
+    try:
+        yield
+        for path, before in pins.seen:
+            now = _identity(path)
+            if before is None and now is None:
+                continue
+            if (
+                before is None
+                or now is None
+                or not os.path.samestat(before, now)
+                or not pinned_files.still_canonical(path)
+            ):
+                raise TargetMoved(path)
+    finally:
+        _PINS.reset(token)
+        for descriptor in pins.descriptors:
+            os.close(descriptor)
+
+
 class GuardedBackend(LocalShellBackend):
     """``LocalShellBackend`` whose writes honour the current ``WriteGuard``."""
+
+    # Set for the strict profile; otherwise reads are exactly Deep Agents' own.
+    pin_reads = False
+
+    def _resolve_path(self, key: str) -> Path:
+        path = super()._resolve_path(key)
+        pins = _PINS.get()
+        if pins is None:
+            return path
+        pins.seen.append((path, _identity(path)))
+        if not _HAS_FD_NAMES:
+            return path
+        by_folder = pins.by_folder or not path.is_dir()
+        descriptor = pinned_files.pin(path.parent if by_folder else path)
+        if descriptor is None:
+            # Not there: a path that cannot appear in the meantime.
+            return Path(f"/proc/{os.getpid()}/fd/missing")
+        pins.descriptors.append(descriptor)
+        pinned = Path(f"/proc/{os.getpid()}/fd/{descriptor}")
+        return pinned / path.name if by_folder else pinned
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        if not self.pin_reads:
+            return super().read(file_path, offset, limit)
+        try:
+            with _pinning(by_folder=True):
+                return super().read(file_path, offset, limit)
+        except OSError as exc:
+            return ReadResult(error=f"Error reading file '{file_path}': {exc}")
+
+    def ls(self, path: str) -> LsResult:
+        if not self.pin_reads:
+            return super().ls(path)
+        try:
+            with _pinning():
+                return super().ls(path)
+        except OSError as exc:
+            return LsResult(error=f"Cannot list '{path}': {exc}", entries=None)
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        if not self.pin_reads:
+            return super().glob(pattern, path)
+        try:
+            with _pinning():
+                # "." is the workspace too, but goes through ``_resolve_path``.
+                return super().glob(pattern, "." if path in {None, "/"} else path)
+        except OSError as exc:
+            return GlobResult(error=f"Error globbing path '{path}': {exc}", matches=[])
+
+    def grep(self, *args: Any, **kwargs: Any) -> GrepResult:
+        if not self.pin_reads:
+            return super().grep(*args, **kwargs)
+        try:
+            with _pinning():
+                return super().grep(*args, **kwargs)
+        except OSError as exc:
+            return GrepResult(error=f"Error searching: {exc}", matches=[])
+
+    def _read_grep_context(self, *args: Any, **kwargs: Any) -> tuple[dict[int, str], bool]:
+        # One file at a time, so that many matches do not hold many descriptors.
+        if _PINS.get() is None:
+            return super()._read_grep_context(*args, **kwargs)
+        try:
+            with _pinning(by_folder=True):
+                return super()._read_grep_context(*args, **kwargs)
+        except OSError:
+            return {}, False
 
     def _target(self, guard: WriteGuard, file_path: str) -> Path:
         return guard.path or self._resolve_path(file_path)
