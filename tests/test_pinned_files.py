@@ -6,6 +6,7 @@ import asyncio
 import errno
 import hashlib
 import os
+import subprocess
 import sys
 import tracemalloc
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from copper_pilot_cli import deepagents_tools, pinned_files
-from copper_pilot_cli.copper_config import LockBusyError, paths
+from copper_pilot_cli.copper_config import paths
 from copper_pilot_cli.copper_protocol import ToolRequest
 from copper_pilot_cli.copper_tools import ApprovalMode, ApprovalRequest, LocalToolBroker
 from copper_pilot_cli.pinned_files import (
@@ -227,8 +228,7 @@ print(result.get("code") or result.get("error") or "written", flush=True)
 
 @pytest.mark.parametrize("patience", ["patient", "plain", "impatient", "strict"])
 async def test_two_processes_with_the_same_if_match_write_once(root: Path, patience: str) -> None:
-    """Then it compares, if it has anything to compare. After a while, only the strict
-    profile gives up: otherwise a write never failed for this, and still does not."""
+    """Then it compares, if it has anything to compare. After a while it gives up."""
     target = root / "board.kicad_pcb"
     target.write_bytes(b"base")
 
@@ -255,12 +255,9 @@ async def test_two_processes_with_the_same_if_match_write_once(root: Path, patie
         if waits:
             await asyncio.sleep(0.7)  # it has written by now if nothing holds it
             assert target.read_bytes() == b"base", "others can still read the file"
-        elif patience == "strict":
-            assert "could not be reserved for this write; nothing was done" in await answer
-            assert target.read_bytes() == b"base"
         else:
-            assert await answer == "written"
-            assert target.read_bytes() == b"two"
+            assert "another CopperPilot process is still writing" in await answer
+            assert target.read_bytes() == b"base"
         assert first.stdin is not None
         first.stdin.write(b"\n")
         assert await line(first) == "written"
@@ -313,7 +310,7 @@ def change_request(tool: str) -> ToolRequest:
     )
 
 
-@pytest.mark.parametrize("broken", ["lock", "pin", "held"])
+@pytest.mark.parametrize("broken", ["lock", "pin"])
 @pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file", "delete"])
 async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
     root: Path, monkeypatch: pytest.MonkeyPatch, tool: str, broken: str
@@ -321,11 +318,7 @@ async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
     """Network folders and the like: then it is written as it always was."""
 
     def fail(*_args: object, **_kwargs: object) -> None:
-        raise {
-            "lock": OSError(errno.ENOLCK, "no locks"),
-            "held": LockBusyError("x"),
-            "pin": PermissionError(errno.EACCES, "no"),
-        }[broken]
+        raise OSError(errno.ENOLCK if broken == "lock" else errno.EACCES, "no")
 
     monkeypatch.setattr(pinned_files, "_open_directory" if broken == "pin" else "file_lock", fail)
     (root / "a.txt").write_bytes(b"base")
@@ -337,6 +330,64 @@ async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
         return
     assert result["content_sha256"] == sha(b"AAAA")
     assert (root / "a.txt").read_bytes() == b"AAAA"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("cas", [False, True])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file", "delete"])
+async def test_no_write_while_another_process_writes(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tool: str, cas: bool, strict: bool
+) -> None:
+    monkeypatch.setattr(pinned_files, "_WRITE_LOCK_SECONDS", 0.1)
+
+    async def approve(_request: ApprovalRequest) -> bool:
+        return True
+
+    (root / "a.txt").write_bytes(b"base")
+    broker = LocalToolBroker(root, mode=ApprovalMode.YOLO, strict=strict, approve=approve)
+    request = change_request(tool)
+    if not cas:
+        request.if_match = None
+    with pinned_files.writing(root / "a.txt"):
+        result = await broker.execute(request)
+    assert "another CopperPilot process is still writing" in result["error"]
+    assert (root / "a.txt").read_bytes() == b"base"
+    assert not (await broker.execute(request.model_copy(update={"tool_call_id": "2"}))).get("error")
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file", "delete"])
+async def test_strict_does_not_write_without_a_lock(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    async def approve(_request: ApprovalRequest) -> bool:
+        return True
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr(pinned_files, "file_lock", full)
+    (root / "a.txt").write_bytes(b"base")
+    broker = LocalToolBroker(root, mode=ApprovalMode.YOLO, strict=True, approve=approve)
+    result = await broker.execute(change_request(tool))
+    assert "could not be reserved for this write" in result["error"]
+    assert (root / "a.txt").read_bytes() == b"base"
+
+
+def test_the_locks_of_killed_processes_are_removed(root: Path) -> None:
+    script = """
+import os, sys
+from pathlib import Path
+from copper_pilot_cli.pinned_files import writing
+with writing(Path(sys.argv[1])):
+    os._exit(0)
+"""
+    for name in ("one", "two"):
+        subprocess.run([sys.executable, "-c", script, str(root / name)], check=True)  # noqa: S603
+    folder = paths().state / "writing"
+    assert len(list(folder.iterdir())) == 1, "the second one removed the first one's"
+    with pinned_files.writing(root / "three"), pinned_files.writing(root / "four"):
+        assert len(list(folder.iterdir())) == 2, "locks in use stay"
+    assert not list(folder.iterdir())
 
 
 @pytest.mark.parametrize("act", ["hash", "write"])
