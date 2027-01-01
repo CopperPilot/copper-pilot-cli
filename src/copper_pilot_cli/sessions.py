@@ -1768,7 +1768,7 @@ async def chat_lease(thread_id: str) -> AsyncGenerator[None]:
     try:
         deadline = time.monotonic() + _LEASE_WAIT_SECONDS
         while True:
-            lease = file_lock(_lease_path(thread_id), wait=False, remove=True)
+            lease = file_lock(_lease_path(thread_id), remove=True)
             try:
                 lease.__enter__()
                 break
@@ -1806,7 +1806,7 @@ def chat_in_use(thread_id: str) -> bool:
     if not path.exists():
         return False
     try:
-        with file_lock(path, wait=False, remove=True):
+        with file_lock(path, remove=True):
             return False
     except LockBusyError:
         return True

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import os
+import sys
+import tracemalloc
 from pathlib import Path
 
 import pytest
 
-from copper_pilot_cli import deepagents_tools
+from copper_pilot_cli import deepagents_tools, pinned_files
 from copper_pilot_cli.copper_protocol import ToolRequest
 from copper_pilot_cli.copper_tools import ApprovalMode, ApprovalRequest, LocalToolBroker
 from copper_pilot_cli.pinned_files import (
@@ -189,3 +192,118 @@ async def test_guarded_edit_matches_the_ordinary_edit(root: Path) -> None:
             )
             outcomes.append((result, (root / "a.txt").read_bytes()))
         assert outcomes[0] == outcomes[1]
+
+
+_WRITER = """
+import asyncio, sys
+from pathlib import Path
+from copper_pilot_cli import pinned_files
+from copper_pilot_cli.copper_protocol import ToolRequest
+from copper_pilot_cli.copper_tools import ApprovalMode, LocalToolBroker
+root, text, digest, pause = sys.argv[1:]
+write = pinned_files._write_all
+def slowly(descriptor, data):
+    if pause == "yes":
+        print("writing", flush=True)
+        sys.stdin.readline()
+    write(descriptor, data)
+pinned_files._write_all = slowly
+request = ToolRequest(
+    tool_call_id="1", tool_name="write_file", if_match=digest,
+    arguments={"file_path": "board.kicad_pcb", "content": text},
+)
+print("started", flush=True)
+broker = LocalToolBroker(Path(root), mode=ApprovalMode.YOLO)
+print(asyncio.run(broker.execute(request)).get("code", "written"), flush=True)
+"""
+
+
+async def test_two_processes_with_the_same_if_match_write_once(root: Path) -> None:
+    """The second one compares only after the first has written."""
+    target = root / "board.kicad_pcb"
+    target.write_bytes(b"base")
+
+    async def writer(text: str, pause: str) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            *(sys.executable, "-c", _WRITER, str(root), text, sha(b"base"), pause),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+
+    async def line(process: asyncio.subprocess.Process) -> str:
+        assert process.stdout is not None
+        return (await asyncio.wait_for(process.stdout.readline(), 30)).decode().strip()
+
+    first = await writer("one", "yes")
+    second = None
+    try:
+        assert [await line(first), await line(first)] == ["started", "writing"]
+        second = await writer("two", "no")
+        assert await line(second) == "started"
+        answer = asyncio.create_task(line(second))
+        await asyncio.sleep(0.7)  # it has compared by now if nothing holds it
+        assert target.read_bytes() == b"base", "others can still read the file"
+        assert first.stdin is not None
+        first.stdin.write(b"\n")
+        assert await line(first) == "written"
+        assert await answer == deepagents_tools.FILE_CHANGED_CODE
+    finally:
+        for process in (first, second):
+            if process is not None:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+    assert target.read_bytes() == b"one"
+
+
+@pytest.mark.parametrize("broken", ["lock", "held", "pin"])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file"])
+async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tool: str, broken: str
+) -> None:
+    """Network folders and the like: then it is written as it always was."""
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise {
+            "lock": OSError(errno.ENOLCK, "no locks"),
+            "held": pinned_files.TargetBusy("x"),
+            "pin": PermissionError(errno.EACCES, "no"),
+        }[broken]
+
+    hook = {"lock": "_lock_now", "held": "_locked", "pin": "_open_directory"}[broken]
+    monkeypatch.setattr(pinned_files, hook, fail)
+    (root / "a.txt").write_bytes(b"base")
+    arguments = {
+        "write_file": {"content": "AAAA"},
+        "edit_file": {"old_string": "base", "new_string": "AAAA"},
+        "write_binary_file": {"data": "QUFBQQ=="},
+    }[tool]
+    broker = LocalToolBroker(root, mode=ApprovalMode.YOLO)
+    result = await broker.execute(
+        ToolRequest(
+            tool_call_id="1",
+            tool_name=tool,
+            arguments={"file_path": "a.txt", **arguments},
+            if_match=sha(b"base"),
+        )
+    )
+    assert not result.get("error") and result["content_sha256"] == sha(b"AAAA")
+    assert (root / "a.txt").read_bytes() == b"AAAA"
+
+
+@pytest.mark.parametrize("act", ["hash", "write"])
+def test_a_big_board_is_hashed_in_pieces(root: Path, act: str) -> None:
+    file = root / "large.kicad_pcb"
+    with file.open("wb") as handle:
+        handle.truncate(12 * 1024**2)
+    digest = deepagents_tools.file_sha256(file)
+    tracemalloc.start()
+    try:
+        if act == "hash":
+            assert deepagents_tools.file_sha256(file) == digest
+        else:
+            replace_file(file, Expected(digest), b"new")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024**2

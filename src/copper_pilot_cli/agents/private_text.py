@@ -8,7 +8,8 @@ differently and an agent can read the same text back from a file:
 * by tool: the two tools that return instructions;
 * by the marker the server puts at the end of the guide;
 * by a passage of a text that CopperPilot sent to this process (kept in RAM only);
-  a short text by all of it.
+  a short text by all of it, also inside a longer one when it is a phrase and not
+  just a word.
 
 A call stays what it was when later updates of it name no tool.
 """
@@ -16,6 +17,7 @@ A call stays what it was when later updates of it name no tool.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import replace
 from typing import Any
 
@@ -35,8 +37,12 @@ _JSON_LETTERS = re.compile(r"(?:\\+u[0-9a-fA-F]{4})+")
 _NOT_A_LETTER = re.compile(r"[\W_]+")
 _PASSAGE = 80
 _PASSAGE_EVERY = 240
-# Anything shorter could be part of an ordinary sentence; it must match as a whole.
+# From here on a text is recognised inside a longer one.
 _SHORT = 24
+# A shorter one too, if it is a phrase: "Keep U1 grounded" in a command gives the
+# instruction away, while "decoupling" or "git diff" is in many ordinary commands.
+_PHRASE, _PHRASE_WORDS = 12, 3
+# Anything else must match as a whole.
 # Below this nothing is recognised by its text ("OK" is not a secret).
 _TINY = 8
 
@@ -59,10 +65,19 @@ def _letters(text: str) -> str:
     return _NOT_A_LETTER.sub("", _JSON_ESCAPE.sub(" ", _JSON_LETTERS.sub(_unescaped, text)))
 
 
+def _is_phrase(text: str, letters: str) -> bool:
+    if len(letters) < _PHRASE:
+        return False
+    # Letters without upper and lower case: most of these scripts do not separate words.
+    if any(unicodedata.category(letter) == "Lo" for letter in letters):
+        return True
+    return len(_NOT_A_LETTER.sub(" ", _JSON_ESCAPE.sub(" ", text)).split()) >= _PHRASE_WORDS
+
+
 def remember(text: str) -> None:
     """Recognise this text from now on, wherever it turns up."""
     letters = _letters(text)
-    if len(letters) < _SHORT:
+    if len(letters) < _SHORT and not _is_phrase(text, letters):
         if len(letters) >= _TINY:
             _whole.add(letters)
         return

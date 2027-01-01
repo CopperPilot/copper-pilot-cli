@@ -208,9 +208,15 @@ apply staged edits (Altium), and shows the note it answers with, if any, as a
 status line.
 
 **Plan mode.** When the agent finishes a plan (Claude `ExitPlanMode`, a Codex
-plan), it is saved as `.copperpilot/plans/<name>.plan.md` and the TUI asks
-Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
+plan), it is saved as `.copperpilot/plans/<name>.plan.md` (not when that
+folder is a link to outside the workspace), with plain `\n` line ends on every
+system, and the TUI asks Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
 the plan (`overall_status` open → running → done), like `/build`.
+
+**Private instructions.** The agent gets CopperPilot's guide, playbook and skill
+instructions in full. Transcripts, replays, handoffs and permission requests say
+`[CopperPilot instructions not shown]` instead, also for chats saved by an older
+version.
 
 **Transcript and switching.** The agent writes nothing to disk for these
 sessions (Claude `--no-session-persistence`, Codex `thread/start {ephemeral:
@@ -593,6 +599,10 @@ gets the tool error `blocked: outside the workspace (<reason>); ask the user
 first`. This is a heuristic, not a sandbox: in-project commands with relative
 paths (`kicad-cli sch erc board.kicad_sch`, `grep -rn VCC .`) are left alone.
 
+KiCad library files outside the workspace can be read without asking when CopperPilot asks for
+them. The file that is really opened must be a library file too: a link called `part.kicad_sym`
+to something else is refused.
+
 ## Turn durability
 
 Every front-end (TUI, headless, MCP, ACP) runs a hosted turn through the same
@@ -678,8 +688,8 @@ token balances, sell credits, or complete checkout.
 
 `copper-pilot usage` prints your plan, the current window, the weekly reset and any block;
 `copper-pilot usage --json` prints them as one JSON object
-([fields](acp.md#login-account-and-usage)). To open a folder that is itself called `usage`, run
-`copper-pilot ./usage`.
+([fields](acp.md#login-account-and-usage)). `copper-pilot usage` used to open a folder of that
+name; that is `copper-pilot ./usage` now.
 
 Inside the interactive app, `/tokens` prints the current window as a
 percentage, the next refresh time, and any additional-usage state.

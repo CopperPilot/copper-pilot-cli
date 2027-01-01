@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import signal
@@ -11,12 +12,13 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
-from copper_pilot_cli import copper_json, copper_main
+from copper_pilot_cli import copper_config, copper_json, copper_main
 from copper_pilot_cli.copper_account import (
     account_id,
     forget_account,
@@ -31,7 +33,7 @@ from copper_pilot_cli.copper_auth import (
     load_credential,
     save_credential,
 )
-from copper_pilot_cli.copper_config import paths
+from copper_pilot_cli.copper_config import LockBusyError, file_lock, paths
 
 KEY = "cf_live_very_secret_key"
 LIMITS = {
@@ -56,13 +58,13 @@ class Service:
 
     def __init__(self) -> None:
         self.poll: tuple[int, dict[str, Any]] = (409, {"error_code": "FLOW_PENDING"})
-        self.limits: tuple[int, dict[str, Any]] = (200, LIMITS)
+        self.limits: tuple[int, dict[str, Any] | str] = (200, LIMITS)
         self.expires_in = 60
         service = self
 
         class Handler(BaseHTTPRequestHandler):
-            def _answer(self, status: int, body: dict[str, Any]) -> None:
-                payload = json.dumps(body).encode()
+            def _answer(self, status: int, body: dict[str, Any] | str) -> None:
+                payload = (body if isinstance(body, str) else json.dumps(body)).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -357,3 +359,79 @@ def test_logins_in_several_processes_always_leave_the_account_of_the_stored_one(
     assert credential is not None
     name = credential.api_key.split("_")[2]
     assert known_account(credential) == account_id("https://example.test", f"{name}@example.test")
+
+
+@pytest.mark.parametrize("answer", ["<html>Sign in to the Wi-Fi</html>", "[]", "{}", "null", ""])
+async def test_an_answer_that_makes_no_sense_is_an_error(service: Service, answer: str) -> None:
+    sign_in(service)
+    service.limits = (200, answer)
+    out: list[dict[str, Any]] = []
+    assert await copper_json.status_json(True, emit=out.append) == 0
+    assert (out[0]["valid"], out[0]["error"]) == (None, "network")
+    assert await copper_json.usage_command(as_json=True, emit=out.append) == 1
+    assert out[1]["error"]["code"] == "internal"
+    service.approve()
+    _code, events = await login(force=True)
+    assert [event["event"] for event in events] == ["starting", "waiting", "approved"]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "x", None, [], 10**400])
+def test_usage_is_always_json(value: Any) -> None:
+    names = [*LIMITS, "overage_usage_percentage", "block_reason"]
+    view = copper_json.usage_view({**dict.fromkeys(names, value), "overage_valid": True}, None)
+    json.dumps(view, allow_nan=False)
+
+
+class _Unusable:
+    """A state folder where one helper file cannot be made, changed or deleted."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        self.path = paths().state / name
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.mkdir()  # no open, replace or unlink works on it, for root and Windows too
+        (self.path / "keep").touch()
+        monkeypatch.setattr(copper_config, "_STATE_LOCK_SECONDS", 0.1)
+
+
+@pytest.mark.parametrize("name", [".auth.json.lock", "account.json"])
+async def test_signing_in_and_out_needs_no_helper_files(
+    service: Service, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    broken = _Unusable(monkeypatch, name)
+    service.approve()
+    code, events = await login()
+    assert (code, events[-1]["event"]) == (0, "approved")
+    assert events[-1]["accountId"] == account_id(service.url, "someone@example.test")
+    assert load_credential() is not None
+    out: list[dict[str, Any]] = []
+    assert copper_json.logout_json(out.append) == 0
+    assert out == [{"loggedOut": True}] and load_credential() is None
+    assert (broken.path / "keep").exists()
+
+
+def test_a_lock_that_cannot_be_had_does_not_stop_a_login(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Somebody holds it and hangs, there are no locks here, or releasing it fails."""
+    monkeypatch.setattr(copper_config, "_STATE_LOCK_SECONDS", 0.1)
+
+    def no_locks(_path: Path) -> None:
+        raise OSError(errno.ENOLCK, "no locks available")
+
+    for broken in (lambda _path: None, no_locks):
+        with monkeypatch.context() as patch:
+            patch.setattr(copper_config, "_try_lock", broken)
+            sign_in(service)
+            assert clear_credential() is True
+    with file_lock(paths().auth.with_name(".auth.json.lock")):
+        sign_in(service)
+
+    def fails(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError(errno.EACCES, "no")
+
+    with monkeypatch.context() as patch:
+        with file_lock(paths().state / "other.lock", remove=True):
+            patch.setattr(Path, "unlink", fails)
+    with pytest.raises(LockBusyError):
+        with file_lock(paths().state / "a.lock"), file_lock(paths().state / "a.lock"):
+            pass
