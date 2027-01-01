@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import sys
 import tempfile
@@ -10,7 +11,10 @@ import time
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_API_URL = "https://copperpilot.ai"
 APP_HOME_ENV = "COPPER_PILOT_CLI_HOME"
@@ -178,49 +182,99 @@ class LockBusyError(RuntimeError):
     """Another process holds the lock."""
 
 
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(path: Path) -> IO[str] | None:
+        handle = open(path, "a")  # noqa: SIM115 - open for as long as the lock is held
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            handle.close()
+            return None
+        except BaseException:
+            handle.close()
+            raise
+        return handle
+
+    def _release(handle: IO[str], path: Path, *, remove: bool) -> None:
+        with contextlib.suppress(OSError):
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        with contextlib.suppress(OSError):
+            handle.close()
+        if remove:
+            with contextlib.suppress(OSError):  # somebody else has it open by now
+                path.unlink()
+
+else:
+    import fcntl
+
+    def _try_lock(path: Path) -> IO[str] | None:
+        while True:
+            handle = open(path, "a")  # noqa: SIM115 - open for as long as the lock is held
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.path.samestat(os.fstat(handle.fileno()), path.stat()):
+                    return handle
+            except BlockingIOError:
+                handle.close()
+                return None
+            except FileNotFoundError:
+                pass
+            except BaseException:
+                handle.close()
+                raise
+            handle.close()  # the last holder removed this file; lock the new one
+
+    def _release(handle: IO[str], path: Path, *, remove: bool) -> None:
+        if remove:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            handle.close()
+
+
 @contextlib.contextmanager
-def file_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+def file_lock(path: Path, *, seconds: float = 0.0, remove: bool = False) -> Generator[None]:
     """Hold an exclusive lock on ``path``; the system releases it if the process dies.
 
-    Not reentrant: a second lock on the same file waits for the first, also here.
+    Not reentrant. ``remove`` deletes the file afterwards, for locks that come in large
+    numbers. What goes wrong while releasing is ignored: the work is done by then.
 
     Raises:
-        LockBusyError: It is taken and ``wait`` is false.
+        LockBusyError: It is still taken after ``seconds``.
+        OSError: There can be no lock here (a read-only or some network folders).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as handle:
-        if sys.platform == "win32":
-            import msvcrt
+    deadline = time.monotonic() + seconds
+    while (handle := _try_lock(path)) is None:
+        if time.monotonic() >= deadline:
+            raise LockBusyError(str(path))
+        time.sleep(0.02)
+    try:
+        yield
+    finally:
+        _release(handle, path, remove=remove)
 
-            while True:
-                handle.seek(0)
-                try:
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if not wait:
-                        raise LockBusyError(str(path)) from exc
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            return
-        import fcntl
 
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LockBusyError(str(path)) from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+# These writes take milliseconds; whoever holds the lock longer hangs.
+_STATE_LOCK_SECONDS = 5.0
 
 
 @contextlib.contextmanager
 def state_lock(destination: Path) -> Generator[None]:
-    """Serialize read-modify-write of a state file across processes."""
-    with file_lock(destination.with_name(f".{destination.name}.lock")):
+    """Serialize read-modify-write of a state file across processes, where that is possible.
+
+    Without a lock the write still happens: signing in or out must not depend on it.
+    """
+    with contextlib.ExitStack() as stack:
+        try:
+            lock = destination.with_name(f".{destination.name}.lock")
+            stack.enter_context(file_lock(lock, seconds=_STATE_LOCK_SECONDS))
+        except (LockBusyError, OSError) as exc:
+            logger.debug("Writing %s without a lock (%s)", destination.name, type(exc).__name__)
         yield

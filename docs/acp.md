@@ -127,15 +127,15 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   `privacy.agentUsageReports` tells you the result. Opening a CopperPilot tool session still names
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
-  Where a tool result would carry them, updates, the saved chat and handoffs say
-  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
-  request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
-  command or path that contains them cannot be shown whole, so it is refused. They are recognised by their
+  Where a tool result would carry them, updates, the saved chat and handoffs say `[CopperPilot
+  instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
+  `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A command or
+  path that contains them cannot be shown whole, so it is refused. They are recognised by their
   letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
   one by any 320 letters in a row. An instruction of fewer than 12 letters or 3 words ("Ground
   first") is recognised only on its own, not inside a longer text, because ordinary commands contain
-  such words. This is no barrier against an agent that rewords or splits them up. What the agent writes in its
-  own words, and what it keeps in its own files, is not filtered.
+  such words. This is no barrier against an agent that rewords or splits them up. What the agent
+  writes in its own words, and what it keeps in its own files, is not filtered.
 
 ## Login, account and usage
 
@@ -162,11 +162,12 @@ does SIGTERM. `message` is one of the CLI's own fixed texts, never the server's.
  "accountId": "acct_…", "valid": true, "error": null}
 ```
 
-`valid` is `null` when it was not checked, or when CopperPilot could not be asked
-(`error` is then `network`). `error` is `unreadable` when the stored login is damaged.
+`valid` is `null` when it was not checked, or when CopperPilot could not be asked or its answer
+makes no sense (`error` is then `network`). `error` is `unreadable` when the stored login is damaged.
 Exit status is `0` when logged in and not known to be invalid, else `1`.
 
-**`copper-pilot auth logout --json`** prints `{"loggedOut": true}` (`false`: was not logged in).
+**`copper-pilot auth logout --json`** prints `{"loggedOut": true}` (`false`: was not logged in). If the
+login cannot be deleted it adds `error` with `code` and `message`, exit status `1`.
 
 **`copper-pilot usage [--json]`**
 
