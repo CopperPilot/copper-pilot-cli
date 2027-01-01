@@ -19,6 +19,7 @@ import sys
 import sysconfig
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -166,6 +167,7 @@ class BackgroundTask:
         return {
             "task_id": self.task_id,
             "command": self.command,
+            "description": self.description,
             "pid": self.pid,
             "status": self.status,
             "exit_code": self.exit_code,
@@ -180,6 +182,12 @@ class BackgroundProcessManager:
 
     def __init__(self) -> None:
         self._tasks: dict[str, BackgroundTask] = {}
+        # Called after every change of the list or of a task's state.
+        self.on_change: Callable[[], None] | None = None
+
+    def _changed(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
 
     def register(
         self,
@@ -200,6 +208,7 @@ class BackgroundProcessManager:
         task._reader = reader
         self._tasks[task.task_id] = task
         asyncio.create_task(self._watch(task))
+        self._changed()
         return task
 
     async def _watch(self, task: BackgroundTask) -> None:
@@ -214,6 +223,7 @@ class BackgroundProcessManager:
         if task.status == "running":
             task.exit_code = code
             task.status = "killed" if code is not None and code < 0 else "completed"
+            self._changed()
         task.done.set()
 
     def has_running(self) -> bool:
@@ -234,6 +244,8 @@ class BackgroundProcessManager:
         finished = [task for task in self._tasks.values() if not task.running]
         for task in finished:
             self._tasks.pop(task.task_id, None)
+        if finished:
+            self._changed()
         return [task.snapshot() for task in finished]
 
     async def kill_all(self) -> None:
@@ -245,6 +257,8 @@ class BackgroundProcessManager:
                 task.exit_code = task.process.returncode
                 task.done.set()
         self._tasks.clear()
+        if tasks:
+            self._changed()
 
 
 async def run_shell(

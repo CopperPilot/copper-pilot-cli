@@ -203,13 +203,20 @@ def _load_frontmatter(text: str) -> Any:
         return yaml.safe_load("\n".join(quoted)) or {}
 
 
-def parse_plan(path: Path, workspace: Path) -> PlanContext:
-    """Parse a `.copperpilot/plans/*.plan.md` artifact."""
+def plan_file(path: Path, workspace: Path) -> Path:
+    """The real path of a `.copperpilot/plans/*.plan.md` artifact."""
     resolved = path.resolve()
     plans = (workspace / ".copperpilot" / "plans").resolve()
     if plans not in resolved.parents or not resolved.name.endswith(".plan.md"):
         raise ValueError("Plan must be a .copperpilot/plans/*.plan.md file.")
-    text = resolved.read_text(encoding="utf-8")
+    return resolved
+
+
+def parse_plan(path: Path, workspace: Path, *, text: str | None = None) -> PlanContext:
+    """Parse a plan artifact; ``text`` is its content when it was already read."""
+    resolved = plan_file(path, workspace)
+    if text is None:
+        text = resolved.read_text(encoding="utf-8")
     match = FRONTMATTER.match(text)
     metadata: dict[str, Any] = {}
     if match:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import logging
 import re
 import time
@@ -81,6 +82,20 @@ from websockets.exceptions import InvalidStatus
 
 from copper_pilot_cli import acp_sessions
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.acp_events import (
+    EVENTS_FEATURE,
+    PlanRefused,
+    accepted_plan,
+    background_event,
+    capacity_status,
+    event_update,
+    handoff_event,
+    plan_event,
+    read_plan,
+    resume_status,
+    retry_status,
+    status,
+)
 from copper_pilot_cli.acp_providers import (
     PROVIDER_CONFIG_ID,
     PROVIDERS_FEATURE,
@@ -110,6 +125,7 @@ from copper_pilot_cli.agents import (
 )
 from copper_pilot_cli.agents.private_text import scrub_result_text
 from copper_pilot_cli.agents.runtime import AgentSessions
+from copper_pilot_cli.agents.session import PLAN_READY_KIND
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
     MAX_ARGUMENT_BYTES,
@@ -151,7 +167,6 @@ from copper_pilot_cli.copper_auth import AuthenticationError, DeviceCredential, 
 from copper_pilot_cli.copper_config import agent_usage_reports
 from copper_pilot_cli.copper_features import (
     encode_runtime_context,
-    parse_plan,
     path_first_attachment,
 )
 from copper_pilot_cli.copper_graph import (
@@ -185,6 +200,7 @@ from copper_pilot_cli.copper_protocol import (
     normalize_effort,
 )
 from copper_pilot_cli.copper_status_events import (
+    HANDOFF_KIND,
     SubagentStatus,
     normalize_subagent_status,
 )
@@ -369,6 +385,8 @@ class AcpSession:
     # What the client can offer as skills, and the skill of a turn that may be resumed.
     skills: SkillCatalog | None = None
     skill: Skill | None = None
+    # Events on their way to the client, sent from callbacks.
+    sending: set[asyncio.Future[None]] = field(default_factory=set)
     # When /compact last warned about active subagent workers (monotonic).
     compact_warned_at: float | None = None
 
@@ -1192,6 +1210,21 @@ class CopperAcpAgent:
             raise refused("skill_in_plan_mode", "CopperPilot does not use skills in Plan mode.")
         return skill, typed
 
+    @staticmethod
+    async def _accepted_plan(session: AcpSession, meta: Any) -> PlanContext | None:
+        """The plan this prompt accepts, if its file is still the one the client showed."""
+        wanted = meta.get("acceptPlan") if isinstance(meta, dict) else None
+        if wanted is None:
+            return None
+        if meta.get("skill") is not None:
+            raise RequestError.invalid_params(
+                {"details": "Accept a plan or use a skill, not both."}
+            )
+        try:
+            return await asyncio.to_thread(accepted_plan, wanted, session.workspace)
+        except PlanRefused as exc:
+            raise refused(exc.code, str(exc)) from exc
+
     async def _use_skill(
         self, agent: Any, session: AcpSession, credential: DeviceCredential, skill: Skill
     ) -> None:
@@ -1285,6 +1318,8 @@ class CopperAcpAgent:
         )
         session.broker.approve = self._approval_handler(session)
         session.broker.ask_user = self._question_handler(session)
+        if self._opted_in(EVENTS_FEATURE):
+            self._watch_background(session)
         self.sessions[session_id] = session
         return session
 
@@ -1318,6 +1353,7 @@ class CopperAcpAgent:
                         SESSIONS_FEATURE: {"version": 1},
                         PROVIDERS_FEATURE: {"version": 1},
                         SKILLS_FEATURE: {"version": 1},
+                        EVENTS_FEATURE: {"version": 1},
                     }
                 },
             ),
@@ -1422,12 +1458,14 @@ class CopperAcpAgent:
                 values.get("copper_provider"), values.get("copper_agent")
             ),
         )
-        for update in replay_updates(messages):
+        moves = values.get("copper_handoffs") if self._opted_in(EVENTS_FEATURE) else None
+        for update in replay_updates(messages, moves or []):
             await self.conn.session_update(session_id=session_id, update=update)
         if current_compaction(values) is not None:
-            await self.conn.session_update(
-                session_id=session_id,
-                update=update_agent_message_text(f"\n\n*{COMPACTED_NOTE}*\n\n"),
+            await self._send_status(
+                session,
+                status("compacted", COMPACTED_NOTE),
+                update_agent_message_text(f"\n\n*{COMPACTED_NOTE}*\n\n"),
             )
         await self._send_stored_usage(session, values)
         await self._announce_commands(session, credential)
@@ -1679,11 +1717,23 @@ class CopperAcpAgent:
         message = prompt_text(prompt)
         images = prompt_images(prompt)
         first_block = first_text_block(prompt)
-        skill, typed = await self._chosen_skill(session, credential, meta, first_block)
-        if not message and not images and skill is None:
+        plan = await self._accepted_plan(session, meta)
+        skill, typed = (
+            (None, None)
+            if plan is not None
+            else await self._chosen_skill(session, credential, meta, first_block)
+        )
+        if not message and not images and skill is None and plan is None:
             raise RequestError.invalid_params({"details": "The prompt has no text or images."})
         await self._announce_commands(session, credential)
-        if skill is None:
+        if plan is not None:
+            message = message or f"Build the attached plan: {plan.name}"
+            if session.mode is not CopperMode.AGENT:
+                session.mode = CopperMode.AGENT
+                await self.conn.session_update(
+                    session_id=session_id, update=update_current_mode(session.mode.value)
+                )
+        elif skill is None:
             if await self._answer_command(session, credential, first_block):
                 return PromptResponse(stop_reason="end_turn")
         elif typed is not None:
@@ -1706,9 +1756,10 @@ class CopperAcpAgent:
                 query,
                 attachments,
                 resume=None
-                if images or skill is not None or self._runs_local_agent(session)
+                if images or skill or plan or self._runs_local_agent(session)
                 else resume_request(first_block),
                 skill=skill,
+                plan=plan,
             )
         )
         try:
@@ -1747,6 +1798,8 @@ class CopperAcpAgent:
         finally:
             session.turn = None
             session.runtime = None
+            if session.sending:
+                await asyncio.wait(set(session.sending))
         return PromptResponse(
             stop_reason="cancelled" if session.cancelled else "end_turn",
             field_meta=with_billed_usage(None, session),
@@ -1827,10 +1880,13 @@ class CopperAcpAgent:
         *,
         resume: str | None = None,
         skill: Skill | None = None,
+        plan: PlanContext | None = None,
     ) -> None:
         agent = self._new_agent(
             session, credential, runtime_context=encode_runtime_context(attachments=attachments)
         )
+        if plan is not None:
+            agent.plan_context = plan
         failure: str | None = None
         chosen: dict[str, Any] = {}
         if self._opted_in(PROVIDERS_FEATURE):
@@ -2164,15 +2220,46 @@ class CopperAcpAgent:
     async def _emit_plan_artifact(self, session: AcpSession, path: str) -> None:
         """Publish the todos of a freshly written plan file as an ACP plan."""
         try:
-            plan = parse_plan(session.workspace / path, session.workspace)
-        except (OSError, ValueError) as exc:
+            plan, digest = await asyncio.to_thread(read_plan, path, session.workspace)
+        except PlanRefused as exc:
             logger.debug("Plan artifact %s not published: %s", path, exc)
             return
         entries = plan_entries_from_plan(plan)
         if entries:
-            await self.conn.session_update(
-                session_id=session.session_id, update=update_plan(entries)
-            )
+            await self._send_todos(session, entries, "plan_file")
+        if self._opted_in(EVENTS_FEATURE):
+            await self._send_event(session, plan_event(plan, digest))
+
+    async def _send_event(self, session: AcpSession, event: dict[str, Any]) -> None:
+        await self.conn.session_update(session_id=session.session_id, update=event_update(event))
+
+    async def _send_status(self, session: AcpSession, event: dict[str, Any], text: Any) -> None:
+        """A status line: an event for clients that asked, else ``text`` in the chat."""
+        update = event_update(event) if self._opted_in(EVENTS_FEATURE) else text
+        await self.conn.session_update(session_id=session.session_id, update=update)
+
+    async def _send_todos(self, session: AcpSession, entries: list[PlanEntry], source: str) -> None:
+        update = update_plan(entries)
+        if self._opted_in(EVENTS_FEATURE):
+            update.field_meta = {META_KEY: {"source": source}}
+        elif not entries:
+            return
+        await self.conn.session_update(session_id=session.session_id, update=update)
+
+    def _watch_background(self, session: AcpSession) -> None:
+        """Tell the client about every change of the commands that go on in the background."""
+        manager = session.broker.background
+
+        async def send(event: dict[str, Any]) -> None:
+            with contextlib.suppress(Exception):  # the client is gone
+                await self._send_event(session, event)
+
+        def changed() -> None:
+            sending = asyncio.ensure_future(send(background_event(manager.processes())))
+            session.sending.add(sending)
+            sending.add_done_callback(session.sending.discard)
+
+        manager.on_change = changed
 
     async def _emit(self, session: AcpSession, event: dict[str, Any]) -> str | None:
         """Translate one hosted event into ACP session updates; return an error."""
@@ -2183,43 +2270,60 @@ class CopperAcpAgent:
         if kind == EventKind.TEXT.value:
             if payload:
                 await send(session_id=session_id, update=update_agent_message_text(str(payload)))
-        elif kind in {EventKind.REASONING.value, EventKind.STATUS.value}:
+        elif kind == EventKind.REASONING.value:
             if payload:
                 await send(session_id=session_id, update=update_agent_thought_text(str(payload)))
+        elif kind == EventKind.STATUS.value:
+            if payload:
+                waiting = event.get("title") == "waiting_for_heartbeat"
+                await self._send_status(
+                    session,
+                    status("reconnecting" if waiting else "working", str(payload)),
+                    update_agent_thought_text(str(payload)),
+                )
         elif kind == EventKind.STATUS_EVENT.value and isinstance(payload, dict):
             if payload.get("kind") == CONTEXT_USAGE_KIND:
                 await self._send_context_usage(session, payload, throttle=True)
             elif payload.get("kind") == CONTEXT_COMPACTED_KIND:
                 compaction = payload.get("compaction")
                 record = compaction if isinstance(compaction, dict) else None
-                await send(
-                    session_id=session_id,
-                    update=update_agent_message_text(f"\n\n*{compaction_notice(record)}*\n\n"),
+                notice = compaction_notice(record)
+                await self._send_status(
+                    session,
+                    status("compacted", notice),
+                    update_agent_message_text(f"\n\n*{notice}*\n\n"),
                 )
             elif payload.get("kind") == "subagent":
                 identifier = str(payload.get("id") or "")
                 previous = session.subagents.get(identifier)
-                status = normalize_subagent_status(payload, previous)
-                if status is not None:
-                    session.subagents[status.id] = status
+                worker = normalize_subagent_status(payload, previous)
+                if worker is not None:
+                    session.subagents[worker.id] = worker
                     await send(
                         session_id=session_id,
-                        update=subagent_tool_update(status, started=previous is not None),
+                        update=subagent_tool_update(worker, started=previous is not None),
                     )
             elif payload.get("kind") == "todo_list":
-                entries = plan_entries_from_todo_list(payload)
-                if entries:
-                    await send(session_id=session_id, update=update_plan(entries))
+                await self._send_todos(session, plan_entries_from_todo_list(payload), "todos")
             elif payload.get("kind") == "plan_mode_switch":
-                await send(
-                    session_id=session_id, update=update_agent_thought_text("Switched to Plan mode")
+                title = "Switched to Plan mode"
+                await self._send_status(
+                    session, status("mode_changed", title), update_agent_thought_text(title)
                 )
+            elif payload.get("kind") == HANDOFF_KIND:
+                if self._opted_in(EVENTS_FEATURE):
+                    await self._send_event(session, handoff_event(payload))
+            elif payload.get("kind") == PLAN_READY_KIND:
+                if self._opted_in(EVENTS_FEATURE):
+                    await self._emit_plan_artifact(session, str(payload.get("file_path") or ""))
             elif is_model_fallback_event(payload):
                 # No ACP system-message type exists; surface the server copy in the
                 # transcript so the user knows which model answered.
                 notice = model_fallback_notice(payload, self.catalog)
-                await send(
-                    session_id=session_id, update=update_agent_message_text(f"\n\n*{notice}*\n\n")
+                await self._send_status(
+                    session,
+                    status("model_changed", notice, model=payload.get("to_model")),
+                    update_agent_message_text(f"\n\n*{notice}*\n\n"),
                 )
         elif kind == EventKind.USAGE.value and isinstance(payload, dict):
             charged = billed_usage(payload)
@@ -2278,14 +2382,17 @@ class CopperAcpAgent:
         elif event.get("type") == COMPACTION_EVENT and isinstance(payload, dict):
             stage = payload.get("stage")
             if stage == "started":
-                await send(
-                    session_id=session_id,
-                    update=update_agent_message_text(f"*{COMPACTING_MESSAGE}*\n\n"),
+                await self._send_status(
+                    session,
+                    status("compacting", COMPACTING_MESSAGE),
+                    update_agent_message_text(f"*{COMPACTING_MESSAGE}*\n\n"),
                 )
             elif stage in {"completed", "failed"}:
                 title = str(event.get("title") or compaction_notice(None))
-                await send(
-                    session_id=session_id, update=update_agent_message_text(f"*{title}*\n\n")
+                await self._send_status(
+                    session,
+                    status("compacted" if stage == "completed" else "compaction_failed", title),
+                    update_agent_message_text(f"*{title}*\n\n"),
                 )
                 record = payload.get("record")
                 if stage == "completed" and isinstance(record, dict):
@@ -2295,7 +2402,11 @@ class CopperAcpAgent:
         elif event.get("type") == CAPACITY_WAIT_EVENT:
             # Progress, not an error: the hosted model is waiting for capacity.
             label = str(event.get("title") or "High demand — waiting to continue")
-            await send(session_id=session_id, update=update_agent_thought_text(f"{label}\n"))
+            await self._send_status(
+                session,
+                capacity_status(label, payload if isinstance(payload, dict) else {}),
+                update_agent_thought_text(f"{label}\n"),
+            )
         elif event.get("type") == RESUME_EVENT and isinstance(payload, dict):
             if not payload.get("will_retry"):
                 session.unfinished = bool(payload.get("manual_resume")) and (
@@ -2305,6 +2416,9 @@ class CopperAcpAgent:
                 session.provider_busy = (
                     session.unfinished and payload.get("reason") == "provider_busy"
                 )
+                if session.unfinished and self._opted_in(EVENTS_FEATURE):
+                    title = str(event.get("title") or "Turn unfinished")
+                    await self._send_event(session, resume_status(title, payload))
             elif payload.get("reason") in {
                 "server_restarting",
                 "socket_rotation",
@@ -2314,7 +2428,11 @@ class CopperAcpAgent:
             }:
                 # Error-driven resumes already show their retry line.
                 label = str(event.get("title") or "Resuming the turn")
-                await send(session_id=session_id, update=update_agent_thought_text(f"{label}\n"))
+                await self._send_status(
+                    session,
+                    resume_status(label, payload),
+                    update_agent_thought_text(f"{label}\n"),
+                )
         elif event.get("type") == RETRY_EVENT:
             data = payload if isinstance(payload, dict) else {}
             if data.get("stage") == "failed" and not data.get("will_retry"):
@@ -2323,7 +2441,9 @@ class CopperAcpAgent:
                 return None
             label = str(event.get("title") or "Retrying the hosted turn")
             # Thought chunks are concatenated by clients; keep each retry line separate.
-            await send(session_id=session_id, update=update_agent_thought_text(f"{label}\n"))
+            await self._send_status(
+                session, retry_status(label, data), update_agent_thought_text(f"{label}\n")
+            )
         elif kind == EventKind.FINAL.value and isinstance(payload, dict):
             if payload.get("context_usage"):
                 await self._send_context_usage(session, payload.get("context_usage"))
@@ -2640,8 +2760,11 @@ def _turn_error(message: str, *, auth: bool = False) -> RequestError:
     return RequestError(code, message, {"details": message})
 
 
-def replay_updates(messages: list[Any]) -> list[Any]:
-    """Project checkpointed messages into ACP history updates for session/load."""
+def replay_updates(messages: list[Any], handoffs: list[dict[str, Any]] | None = None) -> list[Any]:
+    """Project checkpointed messages into ACP history updates for session/load.
+
+    ``handoffs`` are shown after the user message that started the turn they belong to.
+    """
     updates: list[Any] = []
     for message in messages:
         kind = getattr(message, "type", None)
@@ -2650,6 +2773,12 @@ def replay_updates(messages: list[Any]) -> list[Any]:
         if kind == "human":
             if text:
                 updates.append(update_user_message_text(text))
+            here = getattr(message, "id", None)
+            updates += [
+                event_update(handoff_event(move))
+                for move in handoffs or []
+                if here is not None and move.get("message_id") == here
+            ]
         elif kind == "ai":
             if text:
                 updates.append(update_agent_message_text(text))
