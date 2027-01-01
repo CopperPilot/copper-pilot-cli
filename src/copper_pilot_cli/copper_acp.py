@@ -1486,8 +1486,11 @@ class CopperAcpAgent:
             raise refused("session_busy", "A turn is already running.", busy=True)
         session.reserved = True
         session.cancelled = False
+        # Other clients go on as before when another process has the chat; the turn itself
+        # holds it if it can (``mark_chat_running``).
+        own = self._opted_in(SESSIONS_FEATURE)
         try:
-            async with self._leased(session_id):
+            async with self._leased(session_id) if own else contextlib.nullcontext():
                 return await self._prompt(session, prompt, **kwargs)
         finally:
             session.reserved = False
