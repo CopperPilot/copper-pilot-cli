@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -272,6 +273,46 @@ async def test_an_agent_that_missed_a_turn_starts_again_with_the_whole_chat(
     assert "Make R1 4k7" in second.prompts[0] and "R1 is 4k7 now" in second.prompts[0]
     assert second.prompts[0].endswith("[Current user request]\nWhich value has R1?")
     assert second.prompts[1:] == ["Thanks"], "nothing was missed, so it goes on"
+
+
+async def test_a_stopped_turn_does_not_count_as_missed(tmp_path: Path) -> None:
+    """Stop ends the turn, not the agent: it knows what was asked and goes on."""
+    created: list[FakeSession] = []
+    waiting = asyncio.Event()
+
+    class Slow(FakeSession):
+        async def run_turn(self, prompt: str, context: Any) -> Any:
+            if prompt.endswith("Slow one"):
+                self.prompts.append(prompt)
+                waiting.set()
+                await asyncio.sleep(60)
+            async for event in super().run_turn(prompt, context):
+                yield event
+
+    def factory(selection: AgentSelection, **kwargs: Any) -> FakeSession:
+        created.append(Slow(selection, **kwargs))
+        return created[-1]
+
+    async with tools_server() as fake:
+        broker = LocalToolBroker(tmp_path, mode=ApprovalMode.AUTO)
+        agent = CopperPilotAgent(tmp_path, credential=fake.credential, tool_broker=broker)
+        agent.agent_sessions = AgentSessions(  # ty: ignore[missing-attribute]
+            credential=lambda: fake.credential,
+            broker=lambda: broker,
+            factories={Provider.CODEX: factory},
+        )
+        codex = {"copper_provider": "codex", "copper_agent": {}}
+        async with create_copper_graph(agent) as runtime:
+            await _run(runtime, "chat", tmp_path, message="First", **codex)
+            turn = asyncio.create_task(_run(runtime, "chat", tmp_path, message="Slow one", **codex))
+            await asyncio.wait_for(waiting.wait(), 20)
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+            await _run(runtime, "chat", tmp_path, message="Next", **codex)
+        await agent.agent_sessions.aclose()
+
+    [only] = created
+    assert only.prompts == ["First", "Slow one", "Next"]
 
 
 async def test_byo_failure_is_a_clear_error_event(tmp_path: Path) -> None:
