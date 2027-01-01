@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import ToolMessage
 
+from copper_pilot_cli import kicad_probe
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
     ActionDetail,
@@ -1003,6 +1004,10 @@ class LocalToolBroker:
         arguments: dict[str, Any],
         external: bool,
     ) -> Any:
+        if canonical_name == "execute":
+            known = kicad_probe.remembered(arguments.get("command"), self.workspace)
+            if known is not None:  # nothing runs, so nobody is asked
+                return known
         guard = WriteGuard()
         arguments.pop("if_match", None)
         target = str(arguments.get("file_path") or "")
@@ -1115,7 +1120,7 @@ class LocalToolBroker:
         kill_on_timeout = (
             arguments.get("kill_on_timeout") is True or arguments.get("background") is False
         )
-        return await run_shell(
+        result = await run_shell(
             command,
             self.workspace,
             manager=self.background,
@@ -1123,6 +1128,8 @@ class LocalToolBroker:
             kill_on_timeout=kill_on_timeout,
             description=str(arguments.get("description") or ""),
         )
+        await asyncio.to_thread(kicad_probe.remember, command, self.workspace, result)
+        return result
 
     @staticmethod
     def _is_external_kicad_library_read(

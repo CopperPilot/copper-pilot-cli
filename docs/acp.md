@@ -71,7 +71,10 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    any other mediated path outside the project is refused without asking).
 2. Options are `allow` (`allow_once`) and `reject` (`reject_once`). There is no session option, and
    any answer that was not offered counts as reject.
-3. One answer covers one call. Nothing is remembered.
+3. One answer covers one call. Nothing is remembered, except what KiCad is installed: CopperPilot
+   sends `which kicad-cli` and `kicad-cli --version` before every check. You are asked about each the
+   first time; after that the CLI repeats the answer and runs nothing, until the program changes, a
+   command with it fails or the CLI ends. A `kicad-cli` inside the project is asked about every time.
 4. Paths are canonical and absolute and the command is complete. A request over the limits in
    `approval` is refused and never sent; it is never shortened. `maxArgumentBytes` holds for every
    tool and counts all arguments except the file content of a write.

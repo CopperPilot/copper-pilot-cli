@@ -590,6 +590,10 @@ KiCad as missing. Use `--auto-approve` there; the run says on stderr when it ref
 
 `--yolo` wins over `--auto-approve`. Saved preferences never enable YOLO.
 
+CopperPilot sends `which kicad-cli` and `kicad-cli --version` before every check. The CLI runs each
+once and then repeats the answer until the program changes, a command with it fails or the CLI ends,
+so they are asked about once at most.
+
 ### Outside the workspace
 
 Some shell commands reach beyond the project folder. They count as dangerous
