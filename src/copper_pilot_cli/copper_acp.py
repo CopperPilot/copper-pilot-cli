@@ -1987,6 +1987,8 @@ class CopperAcpAgent:
         agent = self._new_agent(
             session, credential, runtime_context=encode_runtime_context(attachments=attachments)
         )
+        # What the user chose is a new request, whatever the text with it says.
+        agent.new_request = skill is not None
         failure: str | None = None
         chosen: dict[str, Any] = {}
         if self._opted_in(PROVIDERS_FEATURE):

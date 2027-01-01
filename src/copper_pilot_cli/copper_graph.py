@@ -1683,7 +1683,9 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
         last = messages[-1] if messages else None
         journal: TurnJournal | None = None
         if isinstance(requested, dict) or (
-            isinstance(last, HumanMessage) and is_resume_request(_message_text(last))
+            isinstance(last, HumanMessage)
+            and is_resume_request(_message_text(last))
+            and not getattr(agent, "new_request", False)
         ):
             journal = load_unfinished_turn(thread_id, dict(state), store=store)
             if (

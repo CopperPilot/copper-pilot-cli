@@ -398,7 +398,8 @@ sent as it is, even if it looks like a command. Errors: `unknown_skill`; `skill_
 skill needs CopperPilot to be reachable); `skill_in_plan_mode` (CopperPilot does not use skills in Plan
 mode, local agents do). A slash command that is neither a command nor a skill is an ordinary message.
 
-`/resume` keeps the skill of the turn it resumes, unless the process was restarted in between.
+`/resume` keeps the skill of the turn it resumes, unless the process was restarted in between. A prompt
+with a skill is always a new request: "continue" or "/resume" as its text resumes nothing.
 
 ## Updates, questions and commands
 
