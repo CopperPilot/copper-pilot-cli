@@ -369,7 +369,7 @@ def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str
 
 def set_plan_status(workspace: Path, relative: str, status: str) -> None:
     """``overall_status`` of a saved plan (open → running → done)."""
-    pattern = re.compile(rb"^overall_status: .*$", re.MULTILINE)
+    pattern = re.compile(rb"^overall_status: [^\r\n]*", re.MULTILINE)
     try:
         path = (workspace / relative).resolve()
         if not path.is_relative_to(workspace.resolve() / ".copperpilot" / "plans"):
