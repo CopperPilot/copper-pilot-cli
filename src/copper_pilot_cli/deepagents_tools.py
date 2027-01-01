@@ -38,6 +38,7 @@ from copper_pilot_cli.copper_config import app_home
 from copper_pilot_cli.copper_protocol import MAX_TOOL_RESULT_BYTES, ToolRequest
 from copper_pilot_cli.pinned_files import (
     Expected,
+    TargetBusy,
     TargetChanged,
     TargetMoved,
     WriteGuard,
@@ -860,6 +861,8 @@ class LocalToolBroker:
         result = await self._dispatch(request, canonical_name, arguments, external, guard)
         if isinstance(guard.failure, (TargetMoved, TargetChanged)):
             raise ToolRejected(_changed_while_asking(target.path)) from guard.failure
+        if isinstance(guard.failure, TargetBusy):
+            return {"error": f"{guard.failure}; nothing was done, try again"}
         return result
 
     async def _read_approved(
@@ -1007,6 +1010,8 @@ class LocalToolBroker:
             result = await self._dispatch(request, canonical_name, arguments, external, guard)
             if isinstance(guard.failure, (TargetMoved, TargetChanged)):
                 raise _Stale from guard.failure
+            if isinstance(guard.failure, TargetBusy):
+                return {"error": f"{guard.failure}; nothing was done, try again"}
         if (
             self.cas_writes
             and canonical_name in _CAS_READ_TOOLS | _CAS_WRITE_TOOLS
