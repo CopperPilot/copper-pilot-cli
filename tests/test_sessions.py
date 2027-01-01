@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from dataclasses import dataclass
 
 import pytest
@@ -204,3 +206,32 @@ async def test_a_closed_chat_never_keeps_the_database_locked(monkeypatch) -> Non
         await saver.conn.execute("PRAGMA busy_timeout = 100")
         await saver.aput(config("two"), empty_checkpoint(), {}, {})
     assert await sessions.thread_exists("one") and await sessions.thread_exists("two")
+
+
+async def test_closing_waits_for_a_write_in_the_background(monkeypatch) -> None:
+    """LangGraph may still save a cancelled turn's last writes while the chat closes."""
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    monkeypatch.setattr(sessions, "_db_path", None)
+    config = {"configurable": {"thread_id": "t", "checkpoint_ns": "", "checkpoint_id": "c"}}
+    halfway = asyncio.Event()
+    async with sessions.get_checkpointer() as saver:
+        await saver.setup()
+        cursor = saver.conn.cursor
+
+        @contextlib.asynccontextmanager
+        async def slow_cursor():
+            async with cursor() as found:
+                halfway.set()
+                await asyncio.sleep(0.05)  # the chat closes between the cursor and its write
+                yield found
+
+        monkeypatch.setattr(saver.conn, "cursor", slow_cursor)
+        write = asyncio.create_task(saver.aput_writes(config, [("channel", "value")], "task"))
+        await halfway.wait()
+    await write
+    async with sessions.get_checkpointer() as saver:
+        await saver.conn.execute("PRAGMA busy_timeout = 100")
+        await saver.aput(config, empty_checkpoint(), {}, {})
+        rows = await (await saver.conn.execute("SELECT count(*) FROM writes")).fetchone()
+    assert tuple(rows) == (1,), "the write is saved, not lost"
