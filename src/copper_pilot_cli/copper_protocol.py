@@ -18,12 +18,12 @@ from urllib.parse import urlparse, urlunparse
 
 import certifi
 import httpx
-from markdownify import markdownify
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.hosted_text import Mark, clip_marks, render
 from copper_pilot_cli.tool_batch import (
     PARALLEL_TOOL_REQUESTS_CAPABILITY,
     parallel_tools_enabled,
@@ -437,10 +437,11 @@ class CopperEvent:
     turn_id: str | None = None
     sequence: int | None = None
     resume_attempt: int | None = None
+    # Where a hosted text or status has status lines and the output of the service's tools.
+    marks: tuple[Mark, ...] = ()
 
 
 _DATA_URI = re.compile(r"data:([^;,]+)?(?:;[^,]*)?,([A-Za-z0-9+/=\\s]+)")
-_TERMINAL_ESCAPE = re.compile(r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 def _strip_data_uris(text: str) -> str:
@@ -584,21 +585,15 @@ def websocket_url(base_url: str, *, agentic: bool = True) -> str:
 
 
 def sanitize_status(value: str, limit: int = MAX_STATUS_BYTES) -> str:
-    """Convert hosted status HTML to bounded terminal-safe plain markdown."""
-    safe = re.sub(
-        r"<(?:script|style)\b[^>]*>[\s\S]*?</(?:script|style)>",
-        "",
-        value,
-        flags=re.IGNORECASE,
-    )
-    text = (
-        markdownify(safe, escape_underscores=False).strip()
-        if re.search(r"</?[A-Za-z][^>]*>", safe)
-        else safe.strip()
-    )
-    text = _TERMINAL_ESCAPE.sub("", text)
-    text = "".join(character for character in text if character in "\n\t" or ord(character) >= 32)
-    return _truncate_utf8(text, limit)
+    """Hosted text as bounded Markdown that is safe to print; its HTML is converted."""
+    return marked_text(value, limit)[0]
+
+
+def marked_text(value: str, limit: int = MAX_STATUS_BYTES) -> tuple[str, tuple[Mark, ...]]:
+    """``sanitize_status``, and where the status lines and tool panels are in it."""
+    full, marks = render(value)
+    text = _truncate_utf8(full, limit)
+    return text, clip_marks(marks, len(full), len(text)) if text != full else marks
 
 
 def usage_reset_time(frame: dict[str, Any]) -> str | None:
@@ -1044,11 +1039,8 @@ class HostedChatClient:
                         "resume_attempt": response.resume_attempt,
                     }
                     if response.response and not _echoes_resumable_error(frame_type, response):
-                        yield CopperEvent(
-                            EventKind.TEXT,
-                            sanitize_status(response.response, MAX_RESPONSE_TEXT_BYTES),
-                            **metadata,
-                        )
+                        text, marks = marked_text(response.response, MAX_RESPONSE_TEXT_BYTES)
+                        yield CopperEvent(EventKind.TEXT, text, marks=marks, **metadata)
                     if response.reasoning_update:
                         yield CopperEvent(
                             EventKind.REASONING,
@@ -1059,9 +1051,8 @@ class HostedChatClient:
                             **metadata,
                         )
                     if response.status_update:
-                        yield CopperEvent(
-                            EventKind.STATUS, sanitize_status(response.status_update), **metadata
-                        )
+                        text, marks = marked_text(response.status_update)
+                        yield CopperEvent(EventKind.STATUS, text, marks=marks, **metadata)
                     hold = capacity_hold_seconds(response.status_event)
                     if hold != capacity_hold:
                         if hold:

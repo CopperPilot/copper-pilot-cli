@@ -455,6 +455,11 @@ reject a plan, do nothing. The CLI does not edit the plan file.
   `tool_call`, `tool_call_update`, `plan`, `usage_update`, `current_mode_update`, `session_info_update`,
   `config_option_update`, `available_commands_update`. Tool output is shortened to 4,000 characters
   and long strings in raw input and output to 2,000.
+- **The answer** is Markdown, exactly as the agent wrote it. Tools that run at CopperPilot (net lists,
+  component data, rule checks) each come as one finished `tool_call`: the id starts with `panel-`, the
+  title says what was looked up, and the content is the output as Markdown, at most 4,000 characters.
+  Their output is never in a message or a thought. `session/load` sends them before the message of their
+  turn, with other ids; in turns saved by CLI 1.0.10 or older the output is still part of the message.
 - **Billing** of a prompt is in its result under `_meta.copperpilot.usage`.
 - **Commands**: `/effort`, `/usage`, `/compact`, `/context`, `/resume`.
 

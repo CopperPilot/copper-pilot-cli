@@ -42,7 +42,7 @@ import os
 import random
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +113,7 @@ from copper_pilot_cli.copper_status_events import (
     format_subagent_transcript,
     normalize_subagent_status,
 )
+from copper_pilot_cli.hosted_text import MARKS_KEY, Mark
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     chat_lease,
@@ -539,6 +540,10 @@ def _tool_result_message(payload: dict[str, Any]) -> ToolMessage:
     )
 
 
+def _plain_marks(marks: Iterable[Mark], at: int = 0) -> list[list[Any]]:
+    return [[mark.start + at, mark.end + at, mark.title] for mark in marks]
+
+
 class _TurnRun:
     """Accumulated state for one logical turn across resumes and continuations."""
 
@@ -557,6 +562,8 @@ class _TurnRun:
         self.additions: list[Any] = []
         self.recorded_events: list[dict[str, Any]] = []
         self.text: list[str] = []
+        # The marks of each part of ``text`` that has some, by its index.
+        self.text_marks: dict[int, tuple[Mark, ...]] = {}
         self.pending_tools: dict[str, str] = {}
         self.completed_tools: list[str] = []
         self.subagents: dict[str, SubagentStatus] = {}
@@ -665,6 +672,8 @@ class _TurnRun:
                 "sequence": event.sequence,
                 "resume_attempt": event.resume_attempt,
             }
+            if event.marks:
+                projected["marks"] = _plain_marks(event.marks)
             if event.kind is EventKind.ERROR:
                 # Hold the hosted error until we know whether this attempt is retried.
                 self._stamp(projected)
@@ -728,6 +737,7 @@ class _TurnRun:
         # final; keep it out of the partial answer carried into a resume.
         if self.text and self.text[-1].strip() == message.strip():
             self.text.pop()
+            self.text_marks.pop(len(self.text), None)
         self.journal.drop_trailing_text(message)
 
     def _resumable_end(self, data: dict[str, Any]) -> ProtocolError:
@@ -769,6 +779,8 @@ class _TurnRun:
 
     def _track(self, event: CopperEvent) -> None:
         if event.kind is EventKind.TEXT:
+            if event.marks:
+                self.text_marks[len(self.text)] = event.marks
             self.text.append(str(event.data))
             self.text_since_usage.append(str(event.data))
             self.journal.record_text(str(event.data))
@@ -826,8 +838,15 @@ class _TurnRun:
                     content=previous.content, tool_calls=[*previous.tool_calls, call]
                 )
             else:
-                self.additions.append(AIMessage(content="".join(self.text), tool_calls=[call]))
+                self.additions.append(
+                    AIMessage(
+                        content="".join(self.text),
+                        tool_calls=[call],
+                        additional_kwargs=self._marks_kwargs(),
+                    )
+                )
             self.text.clear()
+            self.text_marks.clear()
             self.pending_tools[tool.tool_call_id] = tool.tool_name
             self.journal.record_tool_request(tool.tool_call_id, tool.tool_name, tool.arguments)
             self.persist(force=True)
@@ -840,6 +859,15 @@ class _TurnRun:
                 payload["tool_call_id"], payload["tool_name"], payload["result"]
             )
             self.persist(force=True)
+
+    def _marks_kwargs(self) -> dict[str, Any]:
+        """What tells a client the answer in ``text`` from the output of hosted tools."""
+        found: list[list[Any]] = []
+        at = 0
+        for index, part in enumerate(self.text):
+            found += _plain_marks(self.text_marks.get(index, ()), at)
+            at += len(part)
+        return {MARKS_KEY: found} if found else {}
 
     def _note_usage(self, usage: dict[str, Any], *, final: bool = False) -> None:
         self.context_usage = usage
@@ -1389,7 +1417,8 @@ class _TurnRun:
                 AIMessage(
                     content="".join(self.text),
                     additional_kwargs=(
-                        {COPPER_CONTEXT_KEY: hidden_context} if hidden_context else {}
+                        ({COPPER_CONTEXT_KEY: hidden_context} if hidden_context else {})
+                        | self._marks_kwargs()
                     ),
                 )
             )

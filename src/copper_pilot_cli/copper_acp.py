@@ -221,6 +221,7 @@ from copper_pilot_cli.copper_workspace import (
     discover_workspace,
     remember_workspace,
 )
+from copper_pilot_cli.hosted_text import answer_of, as_marks, message_marks, panels
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.pinned_files import create_file
 from copper_pilot_cli.process_trees import ProcessTrees
@@ -670,6 +671,22 @@ def _tool_result_payload(result: Any) -> tuple[str, bool, Any]:
     if len(text) > _MAX_TOOL_OUTPUT_CHARS:
         text = text[:_MAX_TOOL_OUTPUT_CHARS] + "\n[truncated]"
     return text, is_error, acp_raw(result)
+
+
+def panel_update(identifier: str, title: str, output: str) -> Any:
+    """The output of a tool that ran at CopperPilot: a finished tool call of its own."""
+    if len(output) > _MAX_TOOL_OUTPUT_CHARS:
+        output = output[:_MAX_TOOL_OUTPUT_CHARS]
+        # The output is often one code block: what follows must not become part of it.
+        fence = "\n```" if output.count("```") % 2 else ""
+        output = f"{output}{fence}\n[truncated]"
+    return start_tool_call(
+        f"panel-{identifier}",
+        title[:_MAX_AGENT_TITLE_CHARS],
+        kind="other",
+        status="completed",
+        content=[tool_content(text_block(output))] if output else None,
+    )
 
 
 def available_commands() -> list[AvailableCommand]:
@@ -2467,13 +2484,22 @@ class CopperAcpAgent:
         send = self.conn.session_update
         session_id = session.session_id
         if kind == EventKind.TEXT.value:
-            if payload:
-                await send(session_id=session_id, update=update_agent_message_text(str(payload)))
+            text = str(payload or "")
+            text = answer_of(text, as_marks(event.get("marks"), len(text)))
+            if text:
+                await send(session_id=session_id, update=update_agent_message_text(text))
         elif kind == EventKind.REASONING.value:
             if payload:
                 await send(session_id=session_id, update=update_agent_thought_text(str(payload)))
         elif kind == EventKind.STATUS.value:
-            if payload:
+            shown = list(
+                panels(str(payload), as_marks(event.get("marks"), len(str(payload or ""))))
+            )
+            for title, output in shown:
+                await send(
+                    session_id=session_id, update=panel_update(uuid.uuid4().hex, title, output)
+                )
+            if payload and not shown:
                 waiting = event.get("title") == "waiting_for_heartbeat"
                 await self._send_status(
                     session,
@@ -2984,6 +3010,12 @@ def replay_updates(messages: list[Any], handoffs: list[dict[str, Any]] | None = 
                 if here is not None and move.get("message_id") == here
             ]
         elif kind == "ai":
+            marks = message_marks(message)
+            updates += [
+                panel_update(f"{getattr(message, 'id', None) or len(updates)}-{n}", title, output)
+                for n, (title, output) in enumerate(panels(text, marks))
+            ]
+            text = answer_of(text, marks)
             if text:
                 updates.append(update_agent_message_text(text))
             for call in getattr(message, "tool_calls", None) or []:
