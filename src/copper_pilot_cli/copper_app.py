@@ -69,7 +69,7 @@ from copper_pilot_cli.chat_context import (
 from copper_pilot_cli.checkpoint_events import REPLAY_SKIPPED_TYPES
 from copper_pilot_cli.clipboard import copy_selection_to_clipboard
 from copper_pilot_cli.copper_api import format_token_limits, token_limits, usage_error_message
-from copper_pilot_cli.copper_auth import DeviceLogin, clear_credential
+from copper_pilot_cli.copper_auth import DeviceLogin, clear_credential, cli_login_source
 from copper_pilot_cli.copper_btw import (
     MAX_IN_FLIGHT,
     LiveTool,
@@ -1578,7 +1578,9 @@ class CopperPilotApp(App[None]):
                 await self._mount(AssistantMessage("Logged out. Use `/auth login` to reconnect."))
             elif action == "login":
                 try:
-                    credential = await DeviceLogin(client_version=__version__).login()
+                    credential = await DeviceLogin(
+                        client_version=__version__, source=cli_login_source()
+                    ).login()
                 except Exception as exc:
                     await self._mount(ErrorMessage(str(exc)))
                 else:

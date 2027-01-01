@@ -26,6 +26,7 @@ from copper_pilot_cli.copper_config import api_base_url, paths, state_lock
 
 _STORE_VERSION = 1
 _KEY_PREFIX = "cf_live_"
+LOGIN_SOURCE_ENV = "COPPER_PILOT_LOGIN_SOURCE"
 _FLOW_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{8,512}$")
 
 
@@ -249,12 +250,30 @@ def _json_object(response: httpx.Response) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-class DeviceLogin:
-    """Run CopperPilot's browser-based device login flow."""
+def cli_login_source() -> str:
+    """Where a login of the CLI itself was started: the sign-in page sends people back there.
 
-    def __init__(self, base_url: str | None = None, client_version: str = __version__) -> None:
+    The KiCad plugin runs the CLI for its login and says so in the environment.
+    """
+    return "kicad_plugin" if os.environ.get(LOGIN_SOURCE_ENV) == "kicad_plugin" else "cli"
+
+
+class DeviceLogin:
+    """Run CopperPilot's browser-based device login flow.
+
+    ``source`` only chooses what the sign-in page says at the end; None names nobody.
+    """
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        client_version: str = __version__,
+        *,
+        source: str | None = None,
+    ) -> None:
         self.base_url = (base_url or api_base_url()).rstrip("/")
         self.client_version = client_version
+        self.source = source
 
     @property
     def endpoint(self) -> str:
@@ -271,6 +290,7 @@ class DeviceLogin:
                     "fingerprint": fingerprint,
                     "platform": platform.system().lower(),
                     "client_version": self.client_version,
+                    **({"login_source": self.source} if self.source else {}),
                 },
             )
             response.raise_for_status()

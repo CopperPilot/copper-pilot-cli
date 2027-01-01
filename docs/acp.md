@@ -182,6 +182,11 @@ The last line is always one of `approved`, `expired`, `cancelled` or
 `0` for `approved`, `130` for `cancelled`, otherwise `1`. **Keep stdin open**: closing it cancels, as
 does SIGTERM. `message` is one of the CLI's own fixed texts, never the server's. `url` lets its holder approve this device: show it, do not log or store it.
 
+A program that starts the login on behalf of KiCad sets `COPPER_PILOT_LOGIN_SOURCE=kicad_plugin` in the
+environment of this command: the sign-in page then ends with "Go back to KiCad". Any other value is
+ignored and the page names the terminal. It changes only that text; a CopperPilot server without it
+ignores the value.
+
 **`copper-pilot auth status --json [--validate]`**
 
 ```json

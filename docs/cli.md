@@ -750,6 +750,7 @@ with a window or weekly reset time in local time (`It resets at 3:20 AM (in 2h 2
 | Idle bound between frames | `COPPER_PILOT_IDLE_TIMEOUT_SECONDS` (default 330; `0` waits forever) |
 | Structured turn resume | `COPPER_PILOT_TURN_RESUME` (default on; `0` uses the stitched-transcript fallback) |
 | Token reports of your own agent | `COPPER_PILOT_AGENT_USAGE_REPORTS` (default on; `0` turns them off) |
+| Where a login sends you back to | `COPPER_PILOT_LOGIN_SOURCE` (`kicad_plugin` is set by the KiCad plugin; anything else means the terminal) |
 | TLS trust | OS trust store (default); `COPPER_PILOT_DISABLE_SYSTEM_CA=1` uses only the bundled `certifi` roots |
 | User state | `~/.copper-pilot/.state` |
 | Project artifacts | `.copperpilot/` in the workspace |
