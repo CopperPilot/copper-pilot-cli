@@ -132,7 +132,7 @@ def _unlisted(exc: Exception) -> str:
 
 def _project_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
     try:
-        return scan_local_skills(workspace)
+        return scan_local_skills(workspace, for_client=True)
     except OSError as exc:
         return [], [f"The project's skills could not be read: {exc.strerror or exc}"]
 

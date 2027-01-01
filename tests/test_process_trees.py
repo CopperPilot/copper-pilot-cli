@@ -21,8 +21,10 @@ from copper_pilot_cli.agents.jsonrpc import JsonRpcProcess
 from copper_pilot_cli.agents.runtime import BridgeBroker
 from copper_pilot_cli.copper_acp import CopperAcpAgent
 from copper_pilot_cli.copper_protocol import ToolRequest
+from copper_pilot_cli.copper_tools import ApprovalMode
 from copper_pilot_cli.process_trees import ProcessTrees
 
+OPT_IN = {"_meta": {"copperpilot": {"commands": 1}}}
 posix_only = pytest.mark.skipif(os.name == "nt", reason="uses a POSIX shell")
 
 # Writes its number to a file, then waits for a minute.
@@ -79,14 +81,24 @@ async def ends(pid: int) -> None:
             await asyncio.sleep(0.05)
 
 
-@pytest.fixture
-async def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+@pytest.fixture(params=["opted in", "strict"])
+async def session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Any:
     monkeypatch.setattr(copper_acp, "load_credential", lambda: CREDENTIAL)
-    agent = CopperAcpAgent()
+    strict = request.param == "strict"
+    agent = CopperAcpAgent(approval=ApprovalMode.MANUAL if strict else ApprovalMode.AUTO)
     agent.on_connect(RecordingClient())  # type: ignore[arg-type]
+    if not strict:
+        await agent.initialize(1, client_capabilities=OPT_IN)
     made = await agent.new_session(cwd=str(tmp_path))
     found = agent.sessions[made.session_id]
     found.broker.foreground_seconds = 0.3
+
+    async def yes(_request: Any) -> bool:
+        return True
+
+    found.broker.approve = yes
     yield agent, found
     await agent.aclose()
 
@@ -142,6 +154,104 @@ async def test_cancel_ends_a_command_that_only_waits_for_what_it_left(
     with pytest.raises(asyncio.CancelledError):
         await turn
     await ends(pid)
+
+
+_AUTO = """
+import asyncio, os, sys
+from pathlib import Path
+from acp_fakes import RecordingClient
+from copper_pilot_cli import copper_acp
+from copper_pilot_cli.agents.runtime import BridgeBroker
+from copper_pilot_cli.copper_protocol import ToolRequest
+
+how, opt_in, *commands = sys.argv[1:]
+
+async def serve(agent, **_options):
+    agent.on_connect(RecordingClient())
+    wanted = {"_meta": {"copperpilot": {"commands": 1}}} if opt_in == "yes" else None
+    await agent.initialize(1, client_capabilities=wanted)
+    session = agent._register("t", Path.cwd())
+    bridge = BridgeBroker(lambda: session.broker).current()
+    for n, command in enumerate(commands):
+        broker = bridge if n % 2 else session.broker
+        broker.foreground_seconds = 0.5
+        await broker.execute(
+            ToolRequest(tool_call_id=str(n), tool_name="execute", arguments={"command": command})
+        )
+    if how == "cancel":
+        session.turn = asyncio.create_task(asyncio.sleep(30))
+        await agent.cancel("t")
+    print("ready", flush=True)
+    await asyncio.to_thread(sys.stdin.read)
+
+copper_acp.run_agent = serve
+copper_acp.run_acp()
+"""
+
+
+@posix_only
+@pytest.mark.parametrize("opt_in", [False, True])
+async def test_in_auto_commands_go_on_unless_the_client_opts_in(
+    tmp_path: Path, opt_in: bool
+) -> None:
+    ways = ("eof", "killed", "cancel")
+    for how in ways:
+        (tmp_path / how).mkdir()
+    await asyncio.gather(*(_auto_commands(tmp_path / how, how, opt_in) for how in ways))
+
+
+async def _auto_commands(tmp_path: Path, how: str, opt_in: bool) -> None:
+    """Jobs of the chat and (every second one) of a local agent, and which are ended."""
+    names = ("background", "bridge background", "left", "bridge left")
+    marks = [tmp_path / name.replace(" ", "-") for name in names]
+    commands = [waiter(mark) for mark in marks[:2]]
+    commands += [f"{waiter(mark)} </dev/null >/dev/null 2>&1 &" for mark in marks[2:]]
+    owner = await asyncio.create_subprocess_exec(
+        *(sys.executable, "-c", _AUTO, how, "yes" if opt_in else "no", *commands),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)},
+    )
+    assert owner.stdin is not None and owner.stdout is not None
+    assert (await asyncio.wait_for(owner.stdout.readline(), 30)).strip() == b"ready"
+    pids = dict(zip(names, [await started(mark) for mark in marks], strict=True))
+    try:
+        if how == "eof":
+            owner.stdin.close()
+            await asyncio.wait_for(owner.wait(), 20)
+        elif how == "killed":
+            owner.kill()
+            await owner.wait()
+        if how == "cancel":  # Stop: a command that was left running goes on either way
+            gone = {"background", "bridge background"} if opt_in else {"background"}
+        else:
+            gone = set(names) if opt_in else set()
+        for name in gone:
+            await ends(pids[name])
+        await asyncio.sleep(0.5)
+        assert {name for name, pid in pids.items() if not running(pid)} == gone
+    finally:
+        for pid in pids.values():
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        if owner.returncode is None:
+            owner.kill()
+            await owner.wait()
+
+
+@posix_only
+async def test_a_command_is_over_when_its_first_process_is(tmp_path: Path, session: Any) -> None:
+    """Its number may be given away while something it left still holds the output open."""
+    _agent, chat = session
+    chat.broker.foreground_seconds = 0.3
+    await chat.broker.execute(command(f"{waiter(tmp_path / 'pid')} &"))
+    pid = await started(tmp_path / "pid")
+    [tree] = chat.broker.background.trees._trees.values()
+    async with asyncio.timeout(5):
+        while not tree._reported:  # noqa: ASYNC110 - polled by the code under test
+            await asyncio.sleep(0.05)
+    assert running(pid) and tree.alive()
 
 
 _OWNER = """
