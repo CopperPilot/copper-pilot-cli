@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -101,7 +102,7 @@ from copper_pilot_cli.agents import (
     Provider,
     selection_from_state,
 )
-from copper_pilot_cli.agents.private_text import scrub_result_text
+from copper_pilot_cli.agents.private_text import found_in, scrub, scrub_result_text
 from copper_pilot_cli.agents.runtime import AgentSessions
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
@@ -132,7 +133,7 @@ from copper_pilot_cli.chat_context import (
     parse_context_usage,
     stored_usage,
 )
-from copper_pilot_cli.copper_account import known_account, remember_account
+from copper_pilot_cli.copper_account import known_account, login_id, remember_account
 from copper_pilot_cli.copper_api import (
     format_token_limits,
     is_usage_block,
@@ -141,7 +142,7 @@ from copper_pilot_cli.copper_api import (
     usage_limit_message,
 )
 from copper_pilot_cli.copper_auth import AuthenticationError, DeviceCredential, load_credential
-from copper_pilot_cli.copper_config import agent_usage_reports
+from copper_pilot_cli.copper_config import LockBusyError, agent_usage_reports
 from copper_pilot_cli.copper_features import (
     encode_runtime_context,
     parse_plan,
@@ -194,8 +195,11 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
+from copper_pilot_cli.pinned_files import create_file
 from copper_pilot_cli.sessions import (
     ThreadInfo,
+    chat_in_use,
+    chat_lease,
     delete_thread,
     generate_thread_id,
     populate_thread_checkpoint_details,
@@ -203,6 +207,8 @@ from copper_pilot_cli.sessions import (
 from copper_pilot_cli.turn_journal import is_resume_request
 
 logger = logging.getLogger(__name__)
+
+_ACCOUNT_UNKNOWN = "CopperPilot could not be asked which account is signed in; try again."
 
 LOGIN_METHOD_ID = "copper-pilot-login"
 LOGIN_MESSAGE = "Login required; run `copper-pilot auth login` in a terminal."
@@ -358,12 +364,17 @@ class AcpSession:
     selection: AgentSelection = field(default_factory=AgentSelection)
     agents: AgentSessions | None = None
     agents_key: str | None = None
+    # Which login that was: tells logins apart while the account is not known.
+    login: str | None = None
+    # A prompt is being prepared: claimed before the first await, so that a second
+    # one cannot start meanwhile.
+    reserved: bool = False
     # When /compact last warned about active subagent workers (monotonic).
     compact_warned_at: float | None = None
 
     @property
     def busy(self) -> bool:
-        return self.turn is not None and not self.turn.done()
+        return self.reserved or (self.turn is not None and not self.turn.done())
 
 
 def current_credential() -> DeviceCredential | None:
@@ -547,11 +558,15 @@ def save_attachments(images: list[tuple[bytes, str]], workspace: Path) -> list[d
         raise RequestError.invalid_params(
             {"details": f"{ATTACHMENT_DIR.as_posix()} links to a folder outside the workspace."}
         )
-    root.mkdir(parents=True, exist_ok=True)
     attachments: list[dict[str, Any]] = []
     for payload, suffix in images:
         file = root / f"{uuid.uuid4()}.{suffix}"
-        file.write_bytes(payload)
+        try:
+            create_file(root.resolve() / file.name, payload)
+        except OSError as exc:
+            raise RequestError.invalid_params(
+                {"details": f"The image could not be saved in {ATTACHMENT_DIR.as_posix()}."}
+            ) from exc
         attachments.append(path_first_attachment(file, workspace))
     return attachments
 
@@ -1188,6 +1203,7 @@ class CopperAcpAgent:
         files: dict[str, str] | None = None,
         account: str | None = None,
         selection: AgentSelection | None = None,
+        login: str | None = None,
     ) -> AcpSession:
         remember_workspace(discover_workspace(workspace))
         session = AcpSession(
@@ -1200,6 +1216,7 @@ class CopperAcpAgent:
             files=files or {},
             account=account,
             selection=selection or AgentSelection(),
+            login=login,
         )
         session.broker.approve = self._approval_handler(session)
         session.broker.ask_user = self._question_handler(session)
@@ -1275,7 +1292,13 @@ class CopperAcpAgent:
         account = await self._account(credential) if self._opted_in(SESSIONS_FEATURE) else None
         if model_selector_enabled():
             await load_chat_model_catalog(credential)
-        session = self._register(generate_thread_id(), workspace, files=files, account=account)
+        session = self._register(
+            generate_thread_id(),
+            workspace,
+            files=files,
+            account=account,
+            login=login_id(credential),
+        )
         return NewSessionResponse(
             field_meta=self._session_meta(session, acp_sessions.VERIFIED if account else None),
             session_id=session.session_id,
@@ -1297,9 +1320,7 @@ class CopperAcpAgent:
         credential = self._require_credential()
         account = owner = None
         if self._opted_in(SESSIONS_FEATURE):
-            running = self.sessions.get(session_id)
-            if running is not None and running.busy:
-                raise refused("session_busy", "A turn is running in this chat.", busy=True)
+            self._refuse_running(session_id)
             account = await self._account(credential)
             owner = await self._check_owner(session_id, account, workspace=workspace)
         if model_selector_enabled():
@@ -1338,6 +1359,7 @@ class CopperAcpAgent:
             selection=selection_from_state(
                 values.get("copper_provider"), values.get("copper_agent")
             ),
+            login=login_id(credential),
         )
         for update in replay_updates(messages):
             await self.conn.session_update(session_id=session_id, update=update)
@@ -1365,8 +1387,11 @@ class CopperAcpAgent:
     def _opted_in(self, feature: str) -> bool:
         return feature in self.features
 
-    async def _account(self, credential: DeviceCredential) -> str | None:
-        """The signed-in account; asks CopperPilot once per login."""
+    async def _account(self, credential: DeviceCredential, *, needed: bool = False) -> str | None:
+        """The signed-in account; asks CopperPilot once per login.
+
+        None when CopperPilot could not be asked (refused if ``needed``) or named none.
+        """
         account = known_account(credential)
         if account is not None:
             return account
@@ -1374,6 +1399,8 @@ class CopperAcpAgent:
             limits = await token_limits(credential, request_timeout=_LIMITS_TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 - offline: the account stays unknown
             logger.info("Account lookup failed (%s)", type(exc).__name__)
+            if needed:
+                raise refused("account_unknown", _ACCOUNT_UNKNOWN) from exc
             return None
         return remember_account(credential, limits)
 
@@ -1397,10 +1424,7 @@ class CopperAcpAgent:
         owner = acp_sessions.ownership(chat.metadata, account)
         if owner == acp_sessions.OTHER:
             if account is None:
-                raise refused(
-                    "account_unknown",
-                    "CopperPilot could not be asked which account is signed in; try again.",
-                )
+                raise refused("account_unknown", _ACCOUNT_UNKNOWN)
             raise refused("not_owner", "This chat belongs to another CopperPilot account.")
         if workspace is not None and chat.cwd is not None and chat.cwd != str(workspace):
             raise refused("wrong_cwd", "This chat was made for another folder.")
@@ -1452,7 +1476,7 @@ class CopperAcpAgent:
         entries = []
         for chat, row in zip(chats, rows, strict=True):
             session = self.sessions.get(chat.thread_id)
-            busy = session is not None and session.busy
+            busy = self._runs(chat.thread_id)
             entries.append(
                 SessionInfo(
                     session_id=chat.thread_id,
@@ -1483,16 +1507,38 @@ class CopperAcpAgent:
 
     async def delete_session(self, session_id: str) -> DeleteSessionResponse:
         """``session/delete``: remove the chat and its unfinished turn from this device."""
-        session = self.sessions.get(session_id)
-        if session is not None and session.busy:
-            raise refused("session_busy", "A turn is running in this chat.", busy=True)
+        self._refuse_running(session_id)
         account = await self._account(self._require_credential())
-        deleted = await self._check_owner(session_id, account) is not None
-        if session is not None:
-            await self._end_session(session)
-        if deleted:
-            deleted = await delete_thread(session_id)
+        # Held until the chat is gone: no other process can start a turn in it.
+        async with self._leased(session_id):
+            deleted = await self._check_owner(session_id, account) is not None
+            session = self.sessions.get(session_id)
+            if session is not None:
+                await self._end_session(session)
+            if deleted:
+                deleted = await delete_thread(session_id)
         return DeleteSessionResponse(field_meta={META_KEY: {"deleted": deleted}})
+
+    def _runs(self, session_id: str) -> bool:
+        session = self.sessions.get(session_id)
+        return (session is not None and session.busy) or chat_in_use(session_id)
+
+    def _refuse_running(self, session_id: str) -> None:
+        if self._runs(session_id):
+            raise refused("session_busy", "A turn is running in this chat.", busy=True)
+
+    @staticmethod
+    @contextlib.asynccontextmanager
+    async def _leased(session_id: str) -> AsyncGenerator[None]:
+        """Hold the chat against other turns and deletions, in other processes too."""
+        async with contextlib.AsyncExitStack() as stack:
+            try:
+                await stack.enter_async_context(chat_lease(session_id))
+            except LockBusyError as exc:
+                raise refused(
+                    "session_busy", "This chat is in use by another process.", busy=True
+                ) from exc
+            yield
 
     async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse:
         """``session/close``: stop everything the session runs; the saved chat stays."""
@@ -1557,13 +1603,40 @@ class CopperAcpAgent:
     # ------------------------------------------------------------------ prompt
 
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
-        del kwargs
         session = self._session(session_id)
         if session.busy:
-            raise RequestError.invalid_request({"details": "A turn is already running."})
-        credential = self._require_credential()
-        if session.account is not None and await self._account(credential) != session.account:
+            raise refused("session_busy", "A turn is already running.", busy=True)
+        session.reserved = True
+        session.cancelled = False
+        try:
+            async with self._leased(session_id):
+                return await self._prompt(session, prompt, **kwargs)
+        finally:
+            session.reserved = False
+
+    async def _claim(self, session: AcpSession, credential: DeviceCredential) -> None:
+        """Make sure the signed-in account may use this session, and bind it to the account."""
+        if not self._opted_in(SESSIONS_FEATURE):
+            return
+        account = await self._account(credential, needed=session.account is None)
+        if session.account is None:
+            # Opened while CopperPilot could not be asked. Whoever signed in since then
+            # must open the chat themselves.
+            if session.login != login_id(credential):
+                raise refused("not_owner", "Another CopperPilot login is used now.")
+            await self._check_owner(session.session_id, account)
+            session.account = account
+        elif account is None:
+            raise refused("account_unknown", _ACCOUNT_UNKNOWN)
+        elif account != session.account:
             raise refused("not_owner", "Another CopperPilot account is signed in now.")
+
+    async def _prompt(
+        self, session: AcpSession, prompt: list[Any], **kwargs: Any
+    ) -> PromptResponse:
+        del kwargs
+        credential = self._require_credential()
+        await self._claim(session, credential)
         message = prompt_text(prompt)
         images = prompt_images(prompt)
         if not message and not images:
@@ -1593,8 +1666,9 @@ class CopperAcpAgent:
         if context_command(first_block):
             await self._context_command(session, credential)
             return PromptResponse(stop_reason="end_turn")
+        if session.cancelled:  # while the prompt was being prepared
+            return PromptResponse(stop_reason="cancelled")
         attachments = save_attachments(images, session.workspace)
-        session.cancelled = False
         session.subagents = {}
         session.tool_paths = {}
         session.failure = None
@@ -2235,7 +2309,7 @@ class CopperAcpAgent:
         async def approve(request: ApprovalRequest) -> bool:
             if self.strict:
                 return await self._approve_strict(session, request)
-            title = tool_title(request.tool_name, request.arguments)
+            title = str(scrub(tool_title(request.tool_name, request.arguments)))
             options = [
                 PermissionOption(option_id=OPTION_ALLOW, name="Allow", kind="allow_once"),
                 PermissionOption(
@@ -2268,7 +2342,7 @@ class CopperAcpAgent:
                     status="pending",
                     content=content,
                     locations=tool_locations(request.arguments),
-                    raw_input=acp_raw(request.arguments),
+                    raw_input=acp_raw(scrub(request.arguments)),
                 ),
                 options=options,
             )
@@ -2305,10 +2379,15 @@ class CopperAcpAgent:
         limit = (
             _MAX_ACP_RAW_STRING_CHARS if detail.action in {"write", "edit"} else MAX_ARGUMENT_BYTES
         )
-        raw_input = acp_raw(detail.arguments, limit)
+        # CopperPilot's instructions are not shown to anyone. In a file's content that only
+        # shortens the preview; a command must be shown whole, so it is refused.
+        if detail.command and found_in(detail.command):
+            logger.warning("Refused a command that contains CopperPilot's instructions")
+            return False
+        raw_input = acp_raw(scrub(detail.arguments), limit)
         title = detail.command and f"$ {detail.command}"
         if not detail.exact and not title:
-            title = str(detail.arguments.get("title") or "")[:_MAX_AGENT_TITLE_CHARS]
+            title = str(raw_input.get("title") or "")[:_MAX_AGENT_TITLE_CHARS]
         if not title:
             title = " ".join([canonical, *(item.path for item in detail.paths[:1])])
         if request.outside_workspace:
@@ -2547,7 +2626,7 @@ def replay_updates(messages: list[Any]) -> list[Any]:
                 updates.append(update_agent_message_text(text))
             for call in getattr(message, "tool_calls", None) or []:
                 name = str(call.get("name") or "tool")
-                arguments = call.get("args") or {}
+                arguments = scrub(call.get("args") or {})
                 updates.append(
                     start_tool_call(
                         str(call.get("id") or ""),

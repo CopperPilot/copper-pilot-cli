@@ -273,7 +273,7 @@ def main() -> None:
                     "result": {
                         "thread": {"id": THREAD},
                         "model": "gpt-fake",
-                        "modelProvider": "openai",
+                        "modelProvider": os.environ.get("FAKE_CODEX_PROVIDER", "openai"),
                         "cwd": "/",
                         "approvalPolicy": "on-request",
                         "approvalsReviewer": "user",
@@ -291,6 +291,17 @@ def main() -> None:
             run_turn()
         elif method == "turn/interrupt":
             send({"id": identifier, "result": {}})
+        elif method == "config/read":
+            config = {
+                "model": "gpt-fake",
+                "model_provider": "openai",
+                "openai_base_url": "",
+                "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+            }
+            config |= json.loads(os.environ.get("FAKE_CODEX_CONFIG", "{}"))
+            send({"id": identifier, "result": {"config": config, "origins": {}}})
+        elif method == "account/read" and os.environ.get("FAKE_CODEX_LOGIN") == "none":
+            send({"id": identifier, "result": {"account": None, "requiresOpenaiAuth": True}})
         elif method == "account/read":
             send(
                 {

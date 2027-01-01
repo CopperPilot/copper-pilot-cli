@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import os
 import sqlite3
 import stat
 import sys
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, NotRequired, TypedDict, cast
+
+from copper_pilot_cli.copper_config import LockBusyError, file_lock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -1736,6 +1740,78 @@ def exclusive_sessions() -> Generator[None]:
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+# ------------------------------------------------------------- one chat
+
+
+_held_chats: set[str] = set()
+# Long enough for another process that only looks whether the chat is in use.
+_LEASE_WAIT_SECONDS = 0.5
+
+
+def _lease_path(thread_id: str) -> Path:
+    name = hashlib.sha256(thread_id.encode("utf-8", "replace")).hexdigest()[:32]
+    return get_db_path().parent / "in-use" / f"{name}.lock"
+
+
+@asynccontextmanager
+async def chat_lease(thread_id: str) -> AsyncGenerator[None]:
+    """Hold a chat against every other turn or deletion, in any process of this user.
+
+    Raises:
+        LockBusyError: Somebody else holds it.
+    """
+    if thread_id in _held_chats:
+        raise LockBusyError(thread_id)
+    _held_chats.add(thread_id)
+    try:
+        deadline = time.monotonic() + _LEASE_WAIT_SECONDS
+        while True:
+            lease = file_lock(_lease_path(thread_id), wait=False, remove=True)
+            try:
+                lease.__enter__()
+                break
+            except LockBusyError:
+                if time.monotonic() >= deadline:
+                    raise
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            lease.__exit__(None, None, None)
+    finally:
+        _held_chats.discard(thread_id)
+
+
+@asynccontextmanager
+async def mark_chat_running(thread_id: str | None) -> AsyncGenerator[None]:
+    """Hold the chat for a turn if possible; go on without when somebody else has it."""
+    if not thread_id or thread_id in _held_chats:
+        yield
+        return
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            await stack.enter_async_context(chat_lease(thread_id))
+        except (LockBusyError, OSError) as exc:
+            logger.warning("The chat is in use elsewhere (%s)", type(exc).__name__)
+        yield
+
+
+def chat_in_use(thread_id: str) -> bool:
+    """Whether a turn runs in this chat, here or in another process."""
+    if thread_id in _held_chats:
+        return True
+    path = _lease_path(thread_id)
+    if not path.exists():
+        return False
+    try:
+        with file_lock(path, wait=False, remove=True):
+            return False
+    except LockBusyError:
+        return True
+    except OSError:
+        return False
 
 
 # --------------------------------------------------------- compact-db

@@ -2,7 +2,7 @@ import sys
 
 import pytest
 
-from copper_pilot_cli import copper_models, copper_theme
+from copper_pilot_cli import copper_models, copper_theme, sessions
 
 
 @pytest.fixture
@@ -48,6 +48,8 @@ def default_theme(
     """
     if request.node.get_closest_marker("live") is None:
         monkeypatch.setenv("COPPER_PILOT_CLI_HOME", str(tmp_path_factory.mktemp("cli-home")))
+        # Cached for the life of a process: without this a test uses an earlier test's chats.
+        monkeypatch.setattr(sessions, "_db_path", None)
     # Windows CI has no UTF-8 locale, so the app would draw the ASCII fallback.
     # The suite asserts the Unicode chrome. A test opts into ASCII with COPPERPILOT_ASCII.
     monkeypatch.delenv("COPPERPILOT_ASCII", raising=False)

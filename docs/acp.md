@@ -44,6 +44,9 @@ Features that change what an existing client sees wait until the client asks for
 copper-pilot acp [--approval auto|manual] [--no-agent-usage-reports]
 ```
 
+`auth …` after these options (`copper-pilot acp --approval manual auth login`) runs the sign-in
+command, for clients that append the arguments of a terminal login method to the agent command.
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `--approval auto` | yes | Routine writes and ordinary commands run without asking |
@@ -65,9 +68,12 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    any answer that was not offered counts as reject.
 3. One answer covers one call. Nothing is remembered.
 4. Paths are canonical and absolute and the command is complete. A request over the limits in
-   `approval` is refused and never sent; it is never shortened.
+   `approval` is refused and never sent; it is never shortened. `maxArgumentBytes` holds for every
+   tool and counts all arguments except the file content of a write.
 5. Right before the action runs, the CLI resolves the paths again and compares each target with
    what you were shown. If one changed, the call is refused and the agent is told to try again.
+   The write or read then opens the path you were shown, follows no link on the way, and compares
+   the content once more on the open file. On Windows this is checked right after opening.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
 
 ```json
@@ -118,7 +124,11 @@ Several requests can be open at once. On `session/cancel`, answer the open ones 
 without their own file, shell and subagent tools and get project tools that the CLI runs itself
 (read, list, search, write, edit, delete, run), so their requests are as exact as CopperPilot's own.
 Their user settings, rules, hooks, MCP servers and instruction files are not loaded, and they keep
-only web search, todos and questions. Codex must be 0.180.0 or newer; a version that cannot be
+only web search, todos and questions. Codex always talks to OpenAI with the user's own Codex login
+here: `model_provider`, `openai_base_url` and `chatgpt_base_url` of `config.toml` are overridden, and
+a chat is refused when managed settings still win or when there is no such login. (With
+`--approval auto` the user's own provider is used.) The environment the CLI was started with applies
+in both: `HTTPS_PROXY`, `ANTHROPIC_BASE_URL` and the like are yours to set. Codex must be 0.180.0 or newer; a version that cannot be
 limited like this is refused. Other ACP agents cannot be limited: they decide themselves what to ask
 about, and those requests have `exact: false`.
 
@@ -135,8 +145,10 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
   Where a tool result would carry them, updates, the saved chat and handoffs say
-  `[CopperPilot instructions not shown]` instead. What the agent writes in its own words, and what
-  it keeps in its own files, is not filtered.
+  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
+  request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
+  command that contains them cannot be shown whole, so it is refused. What the agent writes in its
+  own words, and what it keeps in its own files, is not filtered.
 
 ## Login, account and usage
 
@@ -154,7 +166,7 @@ output contains the API key.
 The last line is always one of `approved`, `expired`, `cancelled` or
 `{"event": "error", "code": "network" | "rejected" | "internal", "message": "…"}`. Exit status is
 `0` for `approved`, `130` for `cancelled`, otherwise `1`. **Keep stdin open**: closing it cancels, as
-does SIGTERM. `url` lets its holder approve this device: show it, do not log or store it.
+does SIGTERM. `message` is one of the CLI's own fixed texts, never the server's. `url` lets its holder approve this device: show it, do not log or store it.
 
 **`copper-pilot auth status --json [--validate]`**
 
@@ -187,7 +199,8 @@ CopperPilot about this login once (`login`, `status --validate` and `usage` do).
 account's email address: no secret, but personal data.
 
 Cancelling stops the CLI only. A page the user already opened stays valid until it expires, and
-approving it then has no effect here.
+approving it then has no effect here. An approval that arrives after `expiresAt` is not saved. When
+two logins run at once, the last one approved is the stored one, and `accountId` belongs to it.
 
 ## Sessions
 
@@ -221,7 +234,14 @@ Give only the keys you know; the rest are discovered. They are saved with the ch
 Chats of another account are left out. Each entry has `sessionId`, `cwd`, `title` (the first
 prompt, shortened), `updatedAt` and
 `_meta.copperpilot {createdAt, provider, owner, project, loaded, busy, unfinishedTurn}`. `project` holds the
-files the client named, and `provider` is `null` for chats saved by an older CLI or the terminal app. `unfinishedTurn` is a hint here; `session/load` has the final word.
+files the client named, and `provider` is `null` for chats saved by an older CLI or the terminal app.
+`unfinishedTurn` is a hint here; `session/load` has the final word. `cwd` filters on the folder of
+the chat's last turn.
+
+**One turn per chat.** While a turn runs, a second `session/prompt`, `session/load` (with the opt-in)
+and `session/delete` of that chat are refused with `session_busy`. This holds across processes, for
+example two editor windows with a CLI each, and `busy` in `session/list` covers them too. If the
+other process dies, the chat is free again at once.
 
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
@@ -231,9 +251,11 @@ its provider process, and forgets the session in this process. The saved chat st
 
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
-another account has signed in since. `session/delete` always checks the account. A chat belongs to
-the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or while nobody
-could be asked who is signed in: they load, and it is the client's choice to trust them. This keeps
+another account has signed in since. A session opened while nobody could be asked who is signed in
+gets its account with its first prompt: that prompt is refused with `account_unknown` while
+CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
+the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a
+client without the opt-in while nobody could be asked: they load, and it is the client's choice to trust them. This keeps
 accounts apart in a client; it does not protect files from the user of the computer.
 
 **Unfinished turns.** When a turn stopped early, `unfinishedTurn` is

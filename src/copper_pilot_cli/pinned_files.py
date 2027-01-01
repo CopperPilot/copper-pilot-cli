@@ -1,0 +1,279 @@
+"""File access that cannot be redirected by a symbolic link.
+
+A path is checked first and used later. In between, another program can put a link in
+its place, or in the place of one of its folders. These helpers take a *canonical*
+path (``Path.resolve()``), which has no links in it, and refuse to follow any: a link
+found now was put there after the check.
+
+- Linux and other POSIX systems: every folder is opened from the root down without
+  following links, and the file is opened relative to the last one.
+- macOS: ``O_NOFOLLOW_ANY`` does the same in one call.
+- Windows: the file is opened first and its path is resolved again while it is open.
+  An open file keeps its folders from being renamed, so the answer stays true.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+import shutil
+import stat
+import threading
+from collections.abc import Callable, Generator
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+
+# One writer at a time in this process, so that "compare, then write" is one step for
+# every broker. Other programs are caught by comparing on the open file.
+WRITE_LOCK = threading.RLock()
+
+_WINDOWS = os.name == "nt"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NOFOLLOW_ANY = getattr(os, "O_NOFOLLOW_ANY", 0)
+# O_PATH also opens folders that may be entered but not listed.
+_DIRECTORY = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_PATH", 0) | _NOFOLLOW
+_BINARY = getattr(os, "O_BINARY", 0)
+# Never wait for the other end of a pipe.
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_CHUNK = 1024 * 1024
+
+
+class TargetMoved(OSError):
+    """The path no longer leads where it did when it was checked."""
+
+    def __init__(self, path: Path | str) -> None:
+        super().__init__(f"{path} was replaced or now goes through a link; nothing was done")
+
+
+class TargetChanged(OSError):
+    """The file is not the one the caller expected."""
+
+    def __init__(self, path: Path | str) -> None:
+        super().__init__(f"{path} changed since it was read; nothing was done")
+
+
+@dataclass(frozen=True, slots=True)
+class Expected:
+    """What a file must still be when it is opened for writing."""
+
+    sha256: str | None  # None: there is no file yet
+
+
+@dataclass(slots=True)
+class WriteGuard:
+    """What one write may touch, and how it went."""
+
+    # The canonical target that was approved; None: resolve the path again.
+    path: Path | None = None
+    expected: Expected | None = None
+    # Deletes: whether the target is still what was approved.
+    check: Callable[[], bool] | None = None
+    # Set by the backend: why nothing was done, and the sha256 of what was written.
+    failure: OSError | None = None
+    digest: str | None = None
+
+
+_GUARD: ContextVar[WriteGuard | None] = ContextVar("write_guard", default=None)
+
+
+@contextlib.contextmanager
+def guarding(guard: WriteGuard) -> Generator[WriteGuard]:
+    token = _GUARD.set(guard)
+    try:
+        yield guard
+    finally:
+        _GUARD.reset(token)
+
+
+def current_guard() -> WriteGuard | None:
+    return _GUARD.get()
+
+
+def _still_canonical(path: Path) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(path)) == os.path.normcase(path)
+    except OSError:
+        return False
+
+
+def _open_directory(path: Path) -> int:
+    """A descriptor of ``path`` without following any link (POSIX)."""
+    if _NOFOLLOW_ANY:
+        return os.open(path, (_DIRECTORY & ~_NOFOLLOW) | _NOFOLLOW_ANY)
+    parts = path.parts
+    current = os.open(parts[0], _DIRECTORY & ~_NOFOLLOW)
+    for part in parts[1:]:
+        try:
+            following = os.open(part, _DIRECTORY, dir_fd=current)
+        finally:
+            os.close(current)
+        current = following
+    return current
+
+
+@contextlib.contextmanager
+def _parent(path: Path, *, create: bool = False) -> Generator[int | None]:
+    """The folder of ``path``, pinned; None on Windows, where there are no descriptors."""
+    if not path.is_absolute():
+        raise ValueError("a canonical absolute path is needed")
+    folder = path.parent
+    missing: list[str] = []
+    if _WINDOWS:
+        if create:
+            existing = folder
+            while not os.path.lexists(existing):
+                existing = existing.parent
+            if not _still_canonical(existing):
+                raise TargetMoved(folder)
+            folder.mkdir(parents=True, exist_ok=True)
+        if folder.exists() and not _still_canonical(folder):
+            raise TargetMoved(folder)
+        yield None
+        return
+    while True:
+        try:
+            descriptor = _open_directory(folder)
+            break
+        except FileNotFoundError:
+            if not create:
+                raise
+            missing.append(folder.name)
+            folder = folder.parent
+        except OSError as exc:
+            # A link gives ELOOP or ENOTDIR; say what it means.
+            if not _still_canonical(folder):
+                raise TargetMoved(folder) from exc
+            raise
+    try:
+        for name in reversed(missing):
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, dir_fd=descriptor)
+            following = os.open(name, _DIRECTORY, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = following
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextlib.contextmanager
+def _opened(path: Path, flags: int, parent: int | None) -> Generator[int]:
+    """Open the last part of ``path``; it must be a regular file and no link."""
+    if parent is not None:
+        descriptor = os.open(path.name, flags | _NOFOLLOW | _NONBLOCK, 0o644, dir_fd=parent)
+    else:
+        descriptor = os.open(path, flags | _BINARY, 0o644)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise TargetMoved(path)
+        if parent is None and not _still_canonical(path):
+            raise TargetMoved(path)
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _read_all(descriptor: int) -> bytes:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    return b"".join(iter(lambda: os.read(descriptor, _CHUNK), b""))
+
+
+def _write_all(descriptor: int, data: bytes) -> None:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    view = memoryview(data)
+    while view:
+        view = view[os.write(descriptor, view) :]
+    os.ftruncate(descriptor, len(data))
+
+
+def _raise_for_link(path: Path, exc: OSError) -> None:
+    """Turn the system's error for a link into ``TargetMoved``."""
+    if isinstance(exc, (TargetMoved, TargetChanged)):
+        return
+    if os.path.islink(path):
+        raise TargetMoved(path) from exc
+
+
+def read_bytes(path: Path) -> bytes:
+    """The bytes of the regular file at the canonical ``path``."""
+    try:
+        with _parent(path) as parent, _opened(path, os.O_RDONLY, parent) as descriptor:
+            return _read_all(descriptor)
+    except OSError as exc:
+        _raise_for_link(path, exc)
+        raise
+
+
+def create_file(path: Path, data: bytes) -> None:
+    """Write a new file; ``FileExistsError`` when anything is there, a link included."""
+    with WRITE_LOCK, _parent(path, create=True) as parent:
+        with _opened(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, parent) as descriptor:
+            _write_all(descriptor, data)
+
+
+def replace_file(path: Path, expected: Expected, change: Callable[[bytes], bytes]) -> bytes:
+    """Write ``change(old bytes)`` if the file is still as ``expected``; returns what was written.
+
+    The comparison and the write use one open file, so nothing can come in between.
+    """
+    try:
+        with WRITE_LOCK:
+            if expected.sha256 is None:
+                data = change(b"")
+                try:
+                    create_file(path, data)
+                except FileExistsError as exc:
+                    raise TargetChanged(path) from exc
+                return data
+            with _parent(path) as parent, _opened(path, os.O_RDWR, parent) as descriptor:
+                before = _read_all(descriptor)
+                if hashlib.sha256(before).hexdigest() != expected.sha256:
+                    raise TargetChanged(path)
+                data = change(before)
+                _write_all(descriptor, data)
+                return data
+    except FileNotFoundError as exc:
+        raise TargetChanged(path) from exc
+    except OSError as exc:
+        _raise_for_link(path, exc)
+        raise
+
+
+def remove(path: Path, check: Callable[[], bool] | None = None) -> None:
+    """Delete a file or a whole folder; ``check`` runs while the parent is pinned."""
+    try:
+        with WRITE_LOCK, _parent(path) as parent:
+            where = path if parent is None else path.name
+            before = os.stat(where, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISLNK(before.st_mode):
+                raise TargetMoved(path)
+            if check is not None and not check():
+                raise TargetChanged(path)
+            now = os.stat(where, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(before, now):
+                raise TargetMoved(path)
+            if stat.S_ISDIR(now.st_mode):
+                # rmtree itself never follows links below this folder.
+                shutil.rmtree(where, dir_fd=parent)
+            else:
+                os.unlink(where, dir_fd=parent)
+    except OSError as exc:
+        _raise_for_link(path, exc)
+        raise
+
+
+__all__ = [
+    "WRITE_LOCK",
+    "Expected",
+    "TargetChanged",
+    "TargetMoved",
+    "WriteGuard",
+    "create_file",
+    "current_guard",
+    "guarding",
+    "read_bytes",
+    "remove",
+    "replace_file",
+]

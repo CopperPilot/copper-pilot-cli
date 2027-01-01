@@ -17,8 +17,20 @@ import httpx
 import pytest
 
 from copper_pilot_cli import copper_json, copper_main
-from copper_pilot_cli.copper_account import account_id, known_account
-from copper_pilot_cli.copper_auth import DeviceCredential, load_credential, save_credential
+from copper_pilot_cli.copper_account import (
+    account_id,
+    forget_account,
+    known_account,
+    remember_account,
+)
+from copper_pilot_cli.copper_auth import (
+    DeviceCredential,
+    DeviceLogin,
+    LoginExpired,
+    clear_credential,
+    load_credential,
+    save_credential,
+)
 from copper_pilot_cli.copper_config import paths
 
 KEY = "cf_live_very_secret_key"
@@ -130,7 +142,15 @@ async def test_login_reports_each_step_and_saves_the_login(service: Service) -> 
     [
         ((410, {"error_code": "FLOW_EXPIRED"}), {"event": "expired"}),
         ((401, {"error_code": "FLOW_INVALID"}), {"event": "error", "code": "rejected"}),
-        ((409, {"error_code": "FLOW_FAILED"}), {"event": "error", "code": "rejected"}),
+        (
+            (409, {"error_code": "FLOW_FAILED", "message": f"see createKey {KEY}"}),
+            {"event": "error", "code": "rejected", "message": "Device login failed."},
+        ),
+        (
+            (409, {"error_code": f"odd {KEY}", "message": f"{KEY}"}),
+            {"event": "error", "code": "rejected", "message": "Device login failed."},
+        ),
+        ((409, {"error_code": "FLOW_EXPIRED"}), {"event": "expired"}),
         ((500, {}), {"event": "error", "code": "network"}),
     ],
 )
@@ -142,6 +162,7 @@ async def test_login_ends_with_one_clear_outcome(
     assert code == 1
     assert events[-1].items() >= last.items()
     assert "flow-token-1" not in json.dumps(events[-1]), "errors must not repeat the login URL"
+    assert KEY not in json.dumps(events)
     assert load_credential() is None
 
 
@@ -274,3 +295,65 @@ def test_network_messages_never_repeat_the_url() -> None:
     request = httpx.Request("GET", "https://example.test/?flow_token=secret")
     error = httpx.HTTPStatusError("secret", request=request, response=httpx.Response(502))
     assert "secret" not in copper_json._network_message(error)
+
+
+async def test_an_approval_that_arrives_after_expiry_is_not_saved(
+    service: Service, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service.approve()
+    flow = DeviceLogin()
+    started = await flow.start()
+    real_get = httpx.AsyncClient.get
+
+    async def slow_get(self: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+        answer = await real_get(self, *args, **kwargs)
+        started.started -= started.expires_in  # the flow ran out while we waited
+        return answer
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", slow_get)
+    with pytest.raises(LoginExpired):
+        await flow.wait(started)
+    assert load_credential() is None
+
+
+def test_an_older_login_does_not_push_out_the_newer_account(service: Service) -> None:
+    """Two logins at once: A saves, B saves and learns its account, then A learns its own."""
+    first = DeviceCredential(api_key=KEY + "a", fingerprint="fp", base_url=service.url)
+    second = DeviceCredential(api_key=KEY + "b", fingerprint="fp", base_url=service.url)
+    save_credential(first)
+    save_credential(second)
+    newer = remember_account(second, {"user_email": "b@example.test"})
+    older = remember_account(first, {"user_email": "a@example.test"})
+    assert older == account_id(service.url, "a@example.test")
+    assert newer is not None and known_account(second) == newer
+    forget_account()  # a logout that lost the race to the second login
+    assert known_account(second) == newer
+    clear_credential()
+    forget_account()
+    assert known_account(second) is None
+    assert remember_account(second, {"user_email": "b@example.test"}) == newer
+    assert known_account(second) is None, "nothing is remembered after a logout"
+
+
+_COMMITS = """
+import sys
+from copper_pilot_cli.copper_account import known_account, remember_account
+from copper_pilot_cli.copper_auth import DeviceCredential, save_credential
+name = sys.argv[1]
+for index in range(40):
+    credential = DeviceCredential(f"cf_live_{name}_{index}", "fp", "https://example.test")
+    save_credential(credential)
+    remember_account(credential, {"user_email": f"{name}@example.test"})
+"""
+
+
+def test_logins_in_several_processes_always_leave_the_account_of_the_stored_one() -> None:
+    children = [
+        subprocess.Popen([sys.executable, "-c", _COMMITS, name])  # noqa: S603 - our own code
+        for name in ("a", "b", "c")
+    ]
+    assert [child.wait(60) for child in children] == [0, 0, 0]
+    credential = load_credential()
+    assert credential is not None
+    name = credential.api_key.split("_")[2]
+    assert known_account(credential) == account_id("https://example.test", f"{name}@example.test")
