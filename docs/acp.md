@@ -62,7 +62,9 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    what you were shown. If one changed, the call is refused and the agent is told to try again.
    The write or read then opens the path you were shown, follows no link on the way, and compares
    the content once more on the open file. A folder on the way that was swapped for a link or for
-   another folder counts as a change too. Reads inside the project ask nobody; they stay in the
+   another folder of the same name counts as a change too, also when the file is a new one or its
+   content is the same, and so does another folder in place of `cwd`. Two CLI processes that write
+   the same file take turns. Reads inside the project ask nobody; they stay in the
    folder they started in. On Windows and macOS this is checked before and after a listing or
    search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
