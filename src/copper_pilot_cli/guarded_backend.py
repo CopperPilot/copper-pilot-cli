@@ -38,7 +38,16 @@ from deepagents.backends.protocol import (
 from deepagents.backends.utils import perform_string_replacement
 
 from copper_pilot_cli import pinned_files
-from copper_pilot_cli.pinned_files import TargetChanged, TargetMoved, WriteGuard, current_guard
+from copper_pilot_cli.pinned_files import (
+    TargetBusy,
+    TargetChanged,
+    TargetMoved,
+    WriteGuard,
+    current_guard,
+)
+
+# Somebody else has the file or changed it. Anything else only means that it cannot be pinned.
+_REFUSED = (TargetBusy, TargetMoved, TargetChanged)
 
 
 def _sha256(data: bytes) -> str:
@@ -187,7 +196,7 @@ class GuardedBackend(LocalShellBackend):
             target = self._target(guard, file_path)
             guard.digest = _sha256(pinned_files.replace_file(target, guard.expected, change))
         except OSError as exc:
-            if guard.path is None and not isinstance(exc, (TargetMoved, TargetChanged)):
+            if guard.path is None and not isinstance(exc, _REFUSED):
                 raise _Unguarded from exc
             guard.failure = exc
             return str(exc)
