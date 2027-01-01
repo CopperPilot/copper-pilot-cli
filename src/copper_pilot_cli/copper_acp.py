@@ -527,7 +527,9 @@ def save_attachments(images: list[tuple[bytes, str]], workspace: Path) -> list[d
     if not images:
         return []
     root = workspace / ATTACHMENT_DIR
-    if not root.resolve().is_relative_to(workspace.resolve()):
+    # Resolved once: what is checked here is what is written to below.
+    folder = root.resolve()
+    if not folder.is_relative_to(workspace.resolve()):
         raise RequestError.invalid_params(
             {"details": f"{ATTACHMENT_DIR.as_posix()} links to a folder outside the workspace."}
         )
@@ -535,7 +537,7 @@ def save_attachments(images: list[tuple[bytes, str]], workspace: Path) -> list[d
     for payload, suffix in images:
         file = root / f"{uuid.uuid4()}.{suffix}"
         try:
-            create_file(root.resolve() / file.name, payload)
+            create_file(folder / file.name, payload)
         except OSError as exc:
             raise RequestError.invalid_params(
                 {"details": f"The image could not be saved in {ATTACHMENT_DIR.as_posix()}."}
