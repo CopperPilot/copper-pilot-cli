@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -2479,6 +2480,9 @@ class ContextRuntime(FakeRuntime):
 
     async def aupdate_state(self, _config, values, *, as_node=None):
         self.updates.append((values, as_node))
+
+    def holding(self, _config):
+        return contextlib.nullcontext()
 
 
 def usage_updates(conn: FakeConn) -> list[tuple[int, int]]:

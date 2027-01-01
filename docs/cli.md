@@ -212,9 +212,15 @@ apply staged edits (Altium), and shows the note it answers with, if any, as a
 status line.
 
 **Plan mode.** When the agent finishes a plan (Claude `ExitPlanMode`, a Codex
-plan), it is saved as `.copperpilot/plans/<name>.plan.md` and the TUI asks
-Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
+plan), it is saved as `.copperpilot/plans/<name>.plan.md` (not when that
+folder is a link to outside the workspace), with plain `\n` line ends on every
+system, and the TUI asks Accept or Reject. Accept starts an Agent-mode turn on the same agent carrying
 the plan (`overall_status` open → running → done), like `/build`.
+
+**Private instructions.** The agent gets CopperPilot's guide, playbook and skill
+instructions in full. Transcripts, replays, handoffs and permission requests say
+`[CopperPilot instructions not shown]` instead, also for chats saved by an older
+version.
 
 **Transcript and switching.** The agent writes nothing to disk for these
 sessions (Claude `--no-session-persistence`, Codex `thread/start {ephemeral:
@@ -393,8 +399,8 @@ auto`, is unchanged. See [Strict approvals](acp.md#strict-approvals).
 `--no-agent-usage-reports` turns off the analytics report of your own agent's token counts
 ([privacy](acp.md#privacy)).
 
-Saved chats can be listed, deleted and closed with the standard `session/list`, `session/delete` and
-`session/close`, and a client can name the project files instead of having them discovered
+`initialize` tells every client what this CLI can do beyond a prompt. Saved chats can be listed,
+deleted and closed with the standard `session/list`, `session/delete` and `session/close`, and a client can name the project files instead of having them discovered
 ([sessions](acp.md#sessions)).
 
 An editor can let the user pick who runs a chat: CopperPilot, Claude Agent, Codex, OpenCode,
@@ -516,7 +522,10 @@ copper-pilot auth [login|logout|status] [--json]
 
 Credentials are written to `~/.copper-pilot/.state/auth.json`. On POSIX the
 parent directory is mode `0700` and the file is mode `0600`. Override the home
-directory with `COPPER_PILOT_CLI_HOME`.
+directory with `COPPER_PILOT_CLI_HOME`. Next to it, `account.json` remembers
+which account the login belongs to, as an opaque id without the email address;
+chats are saved with that id. It is a cache: nothing fails without it, and
+`logout` deletes it.
 
 With `--json` each action prints JSON lines for other programs: `login --json [--force]
 [--no-browser]` reports `starting`, `waiting` (with the page to open and when it expires) and the
@@ -547,6 +556,10 @@ POSIX), and refuses to `VACUUM` unless the free space next to the database is
 at least the database's size and twice its live data. `--dry-run` reports what
 would be removed and changes nothing. It prompts unless `-y` / `--yes` is
 passed.
+
+One chat answers in one place at a time. If it is open in an editor as well and
+a turn runs there, a message from the terminal is refused until that turn ends,
+and the other way round. Before, the turn that ended first was lost.
 
 ```console
 copper-pilot threads list
@@ -600,6 +613,10 @@ With nobody to ask (headless `-n`, MCP), the command is refused and the agent
 gets the tool error `blocked: outside the workspace (<reason>); ask the user
 first`. This is a heuristic, not a sandbox: in-project commands with relative
 paths (`kicad-cli sch erc board.kicad_sch`, `grep -rn VCC .`) are left alone.
+
+KiCad library files outside the workspace can be read without asking when CopperPilot asks for
+them. The file that is really opened must be a library file too: a link called `part.kicad_sym`
+to something else is refused.
 
 ## Turn durability
 
@@ -686,8 +703,8 @@ token balances, sell credits, or complete checkout.
 
 `copper-pilot usage` prints your plan, the current window, the weekly reset and any block;
 `copper-pilot usage --json` prints them as one JSON object
-([fields](acp.md#login-account-and-usage)). To open a folder that is itself called `usage`, run
-`copper-pilot ./usage`.
+([fields](acp.md#login-account-and-usage)). `copper-pilot usage` used to open a folder of that
+name; that is `copper-pilot ./usage` now.
 
 Inside the interactive app, `/tokens` prints the current window as a
 percentage, the next refresh time, and any additional-usage state.

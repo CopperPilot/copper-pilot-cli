@@ -142,7 +142,7 @@ from copper_pilot_cli.copper_api import (
     usage_limit_message,
 )
 from copper_pilot_cli.copper_auth import AuthenticationError, DeviceCredential, load_credential
-from copper_pilot_cli.copper_config import LockBusyError, agent_usage_reports
+from copper_pilot_cli.copper_config import agent_usage_reports
 from copper_pilot_cli.copper_features import (
     encode_runtime_context,
     parse_plan,
@@ -198,6 +198,7 @@ from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.pinned_files import create_file
 from copper_pilot_cli.process_trees import ProcessTrees
 from copper_pilot_cli.sessions import (
+    ChatBusyError,
     ThreadInfo,
     chat_in_use,
     chat_lease,
@@ -1427,7 +1428,7 @@ class CopperAcpAgent:
     async def _account(self, credential: DeviceCredential, *, needed: bool = False) -> str | None:
         """The signed-in account; asks CopperPilot once per login.
 
-        None when CopperPilot could not be asked (refused if ``needed``) or named none.
+        None when CopperPilot could not be asked or named none; refused then if ``needed``.
         """
         account = known_account(credential)
         if account is not None:
@@ -1439,7 +1440,10 @@ class CopperAcpAgent:
             if needed:
                 raise refused("account_unknown", _ACCOUNT_UNKNOWN) from exc
             return None
-        return remember_account(credential, limits)
+        account = remember_account(credential, limits)
+        if account is None and needed:
+            raise refused("account_unknown", _ACCOUNT_UNKNOWN)
+        return account
 
     @staticmethod
     def _named_files(workspace: Path, meta: dict[str, Any]) -> dict[str, str]:
@@ -1571,10 +1575,8 @@ class CopperAcpAgent:
         async with contextlib.AsyncExitStack() as stack:
             try:
                 await stack.enter_async_context(chat_lease(session_id))
-            except LockBusyError as exc:
-                raise refused(
-                    "session_busy", "This chat is in use by another process.", busy=True
-                ) from exc
+            except ChatBusyError as exc:
+                raise refused("session_busy", str(exc), busy=True) from exc
             yield
 
     async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse:
@@ -1655,12 +1657,14 @@ class CopperAcpAgent:
             raise refused("session_busy", "A turn is already running.", busy=True)
         session.reserved = True
         session.cancelled = False
-        # Other clients go on as before when another process has the chat; the turn itself
-        # holds it if it can (``mark_chat_running``).
+        # For other clients only what reads and writes the chat holds it (``runtime.holding``),
+        # not ``/usage`` and the like.
         own = self._opted_in(SESSIONS_FEATURE)
         try:
             async with self._leased(session_id) if own else contextlib.nullcontext():
                 return await self._prompt(session, prompt, **kwargs)
+        except ChatBusyError as exc:
+            raise refused("session_busy", str(exc), busy=True) from exc
         finally:
             session.reserved = False
 
@@ -1672,14 +1676,12 @@ class CopperAcpAgent:
         """
         if not self._opted_in(SESSIONS_FEATURE):
             return
-        account = await self._account(credential, needed=session.account is None)
+        account = await self._account(credential, needed=True)
         if session.account is None:
             # Opened while CopperPilot could not be asked. Whoever signed in since then
             # must open the chat themselves.
             if session.login != login_id(credential):
                 raise refused("not_owner", "Another CopperPilot login is used now.")
-        elif account is None:
-            raise refused("account_unknown", _ACCOUNT_UNKNOWN)
         elif account != session.account:
             raise refused("not_owner", "Another CopperPilot account is signed in now.")
         await self._check_owner(session.session_id, account)
@@ -1747,6 +1749,8 @@ class CopperAcpAgent:
         except asyncio.CancelledError:
             if not session.cancelled:
                 raise
+        except ChatBusyError:
+            raise
         except Exception as exc:
             if session.cancelled:
                 # The hosted side may close the socket before our own task
@@ -2048,6 +2052,10 @@ class CopperAcpAgent:
             resume_policy=headless_resume_policy(),
             **options,
         )
+        if self._opted_in(SESSIONS_FEATURE):
+            # ``prompt`` holds the chat and made sure of the account.
+            agent.chat_held = True
+            agent.account = session.account
         if session.files:
             agent.context = discover_workspace(agent.workspace, **session.files)
         agent.chat_metadata = {
@@ -2104,34 +2112,35 @@ class CopperAcpAgent:
         agent = self._new_agent(session, credential)
         async with create_copper_graph(agent) as runtime:
             config = runtime.config(session.session_id, session.workspace)
-            if await runtime.unfinished_turn(config) is not None:
-                await self._say(
-                    session,
-                    "This chat has an unfinished turn. Send “continue” (or /resume) to "
-                    "finish it before compacting.",
-                )
-                return
-            state = await runtime.aget_state(config)
-            values = dict(getattr(state, "values", None) or {})
-            await self._say(session, COMPACTING_MESSAGE + "\n\n")
-            try:
-                result = await compact_history(
-                    agent,
-                    values,
-                    trigger="manual",
-                    model=turn_model(self.catalog, session.effort, session.model),
-                    instructions=focus,
-                    workspace=session.workspace,
-                    policy=self.catalog.context_policy,
-                )
-            except NothingToCompact as exc:
-                await self._say(session, str(exc))
-                return
-            except Exception as exc:  # noqa: BLE001 - reported to the user, history unchanged
-                logger.warning("Compaction failed (%s): %s", type(exc).__name__, exc)
-                await self._say(session, f"Could not compact the context: {exc}")
-                return
-            await runtime.aupdate_state(config, result.updates, as_node="copper_pilot")
+            async with runtime.holding(config):
+                if await runtime.unfinished_turn(config) is not None:
+                    await self._say(
+                        session,
+                        "This chat has an unfinished turn. Send “continue” (or /resume) to "
+                        "finish it before compacting.",
+                    )
+                    return
+                state = await runtime.aget_state(config)
+                values = dict(getattr(state, "values", None) or {})
+                await self._say(session, COMPACTING_MESSAGE + "\n\n")
+                try:
+                    result = await compact_history(
+                        agent,
+                        values,
+                        trigger="manual",
+                        model=turn_model(self.catalog, session.effort, session.model),
+                        instructions=focus,
+                        workspace=session.workspace,
+                        policy=self.catalog.context_policy,
+                    )
+                except NothingToCompact as exc:
+                    await self._say(session, str(exc))
+                    return
+                except Exception as exc:  # noqa: BLE001 - reported to the user, history unchanged
+                    logger.warning("Compaction failed (%s): %s", type(exc).__name__, exc)
+                    await self._say(session, f"Could not compact the context: {exc}")
+                    return
+                await runtime.aupdate_state(config, result.updates, as_node="copper_pilot")
         await self._say(session, compaction_notice(result.record))
         await self._send_context_usage(session, result.updates.get(USAGE_KEY))
 
@@ -2434,9 +2443,9 @@ class CopperAcpAgent:
             _MAX_ACP_RAW_STRING_CHARS if detail.action in {"write", "edit"} else MAX_ARGUMENT_BYTES
         )
         # CopperPilot's instructions are not shown to anyone. In a file's content that only
-        # shortens the preview; a command must be shown whole, so it is refused.
-        if detail.command and found_in(detail.command):
-            logger.warning("Refused a command that contains CopperPilot's instructions")
+        # shortens the preview; a command and a path must be shown whole, so it is refused.
+        if any(found_in(text) for text in [detail.command or "", *(p.path for p in detail.paths)]):
+            logger.warning("Refused an action that would show CopperPilot's instructions")
             return False
         raw_input = acp_raw(scrub(detail.arguments), limit)
         title = detail.command and f"$ {detail.command}"
