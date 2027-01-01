@@ -331,7 +331,9 @@ def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str
     title = (lines[0] if lines else "Agent plan")[:80]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48] or "agent-plan"
     directory = workspace / ".copperpilot" / "plans"
-    if not directory.resolve().is_relative_to(workspace.resolve()):
+    # Resolved once: what is checked here is what is written to below.
+    folder = directory.resolve()
+    if not folder.is_relative_to(workspace.resolve()):
         raise agent_errors.AgentError(
             agent_errors.UNKNOWN, ".copperpilot/plans links to a folder outside the workspace."
         )
@@ -352,7 +354,7 @@ def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str
         name = f"{slug}.plan.md" if counter == 1 else f"{slug}-{counter}.plan.md"
         try:
             # Never through a link, even one that leads nowhere yet.
-            pinned_files.create_file(directory.resolve() / name, data)
+            pinned_files.create_file(folder / name, data)
         except FileExistsError:
             continue
         except OSError as exc:
@@ -370,7 +372,7 @@ def set_plan_status(workspace: Path, relative: str, status: str) -> None:
     pattern = re.compile(rb"^overall_status: .*$", re.MULTILINE)
     try:
         path = (workspace / relative).resolve()
-        if not path.is_relative_to((workspace / ".copperpilot" / "plans").resolve()):
+        if not path.is_relative_to(workspace.resolve() / ".copperpilot" / "plans"):
             return
         text = pinned_files.read_bytes(path)
         updated = pattern.sub(f"overall_status: {status}".encode(), text, count=1)
