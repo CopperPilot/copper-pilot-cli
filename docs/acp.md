@@ -267,11 +267,12 @@ Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: f
 **`session/close`** `{sessionId}` cancels a running turn, stops the agent's background commands and
 its provider process, and forgets the session in this process. The saved chat stays.
 
-**`session/cancel`** stops the running turn and the background commands of the CopperPilot agent. When
-commands end with the chat (next paragraph), it also ends the background commands of a local agent, and
-it does all of that when no turn runs too: cancelling an idle chat stops its background commands. In
-every other chat an idle cancel does nothing. Programs that a finished command left running
-(`server &`) are not ended by a cancel, only by the end of the chat.
+**`session/cancel`** stops the running turn and the background commands of the CopperPilot agent.
+When commands end with the chat (next paragraph) or with the `events` opt-in, it also ends the
+background commands of a local agent, and it does all of that when no turn runs too: cancelling an
+idle chat stops its background commands. In every other chat an idle cancel does nothing. Programs
+that a finished command left running (`server &`) are not ended by a cancel, only by the end of the
+chat.
 
 <a id="commands-of-a-chat"></a>
 **Commands end with the chat** with `--approval manual`, or in Auto when the client opts in with
@@ -418,7 +419,7 @@ Ignore types and states you do not know.
 | `type` | Fields |
 |---|---|
 | `status` | `state`, `title` (text for people), and where known `attempt`, `maxAttempts`, `retryInSeconds`, `model`, `reason` |
-| `background` | `processes`: every command that goes on in the background now, `[{id, command, description, pid, status, exitCode, durationSeconds}]`. `status` is `running`, `completed` or `killed`. An empty list means none are left. With this opt-in, commands of a local agent's CopperPilot tools are in the list too, `session/cancel` ends them, and `session/load` of an open chat keeps the list. Add `commands` when they must end with the chat |
+| `background` | `processes`: every command that goes on in the background now, `[{id, command, description, pid, status, exitCode, durationSeconds}]`. `status` is `running`, `completed` or `killed`. An empty list means none are left. With this opt-in, commands of a local agent's CopperPilot tools are in the list too, and `session/load` of an open chat keeps the list. `session/cancel` ends every command in it, also when no turn runs. `session/close` ends only those of the CopperPilot agent, as without the opt-in: the others go on and no event tells of them. Add `commands` when they must end with the chat |
 | `plan` | A proposed plan: `planId`, `name`, `overview`, `status`, `sha256`, `todos` (`[{id, content, status}]`), `body` |
 | `handoff` | The chat went to another agent: `from`, `to` (`{provider, model, effort}`), `reason` (`provider_changed`, `options_changed`, `restarted`), and `items`, `omitted` (how much of the chat it was given; `null` for CopperPilot, which reads the saved chat). `session/load` replays it after the user message it belongs to |
 
@@ -434,16 +435,16 @@ Ignore types and states you do not know.
 
 Commands the user typed, such as `/compact`, are still answered in the chat.
 
-**Todos** use the standard `plan` update. With the opt-in it is also sent with empty `entries` when the
-list is cleared, and `_meta.copperpilot.source` is `todos` or `plan_file`. A plan file bigger than
-256 KiB sends its todos but no `plan` event.
+**Todos** use the standard `plan` update. With the opt-in it is also sent with empty `entries` when
+the list is cleared or a new plan has none left, and `_meta.copperpilot.source` is `todos` or
+`plan_file`. A plan file bigger than 256 KiB sends its todos but no `plan` event.
 
-**Accept a plan** with `session/prompt`
-`_meta: {"copperpilot": {"acceptPlan": {"planId": "…", "sha256": "…"}}}`. The chat goes to Agent mode
-(`current_mode_update`), and that one turn has the plan attached; the text may be empty. If the file
-changed since the event, the prompt fails with `plan_changed`, and with `unknown_plan` if it is gone or
-bigger than 256 KiB. It cannot be combined with `skill`. To reject a plan, do nothing. The CLI does not
-edit the plan file.
+**Accept a plan** with `session/prompt` `_meta: {"copperpilot": {"acceptPlan": {"planId": "…",
+"sha256": "…"}}}`. The chat goes to Agent mode (`current_mode_update`), and that one turn has the
+plan attached; the text may be empty. If the file changed since the event, the prompt fails with
+`plan_changed`, and with `unknown_plan` if it is gone or bigger than 256 KiB. It cannot be combined
+with `skill`. It is always a new request: "continue" or "/resume" as its text resumes nothing. To
+reject a plan, do nothing. The CLI does not edit the plan file.
 
 ## Updates, questions and commands
 

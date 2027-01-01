@@ -17,6 +17,7 @@ from test_acp_sessions import Hosted, chat, code_of, hosted, say, until  # noqa:
 from copper_pilot_cli import acp_events
 from copper_pilot_cli.agents.runtime import BridgeBroker
 from copper_pilot_cli.copper_acp import CopperAcpAgent
+from copper_pilot_cli.copper_background import kill_process_tree
 from copper_pilot_cli.copper_graph import resume_event, retry_event
 from copper_pilot_cli.copper_protocol import CopperEvent, EventKind
 from copper_pilot_cli.turn_journal import TurnJournal
@@ -217,16 +218,107 @@ async def test_loading_an_open_chat_again_still_reports_its_commands(tmp_path: P
     assert not session.sending, "the new session tells it"
 
 
-async def test_commands_of_a_local_agent_are_in_the_same_list(tmp_path: Path) -> None:
+async def both_run(session: Any) -> list[Any]:
+    """A background command of the CopperPilot agent and one of a local agent."""
+    bridge = BridgeBroker(lambda: session.broker).current()
+    sleep = f'"{sys.executable}" -c "import time; time.sleep(60)"'
+    tasks: dict[str, Any] = {}
+    for broker in (session.broker, bridge):
+        broker.foreground_seconds = 0.1
+        await broker._execute_shell({"command": sleep})
+        tasks |= broker.background._tasks
+    return list(tasks.values())
+
+
+@pytest.mark.parametrize("commands", [False, True])
+async def test_listing_a_local_agents_commands_does_not_end_them_with_the_chat(
+    tmp_path: Path, commands: bool
+) -> None:
+    agent, session = await started(tmp_path, "events", *(["commands"] if commands else []))
+    own, agents = await both_run(session)
+    await until(lambda: len(events(agent, "background")) == 2)
+    shown = {item["id"] for item in events(agent, "background")[-1]["processes"]}
+    assert shown == {own.task_id, agents.task_id}
+    await agent.close_session(session.session_id)
+    assert own.process.returncode is not None
+    assert (agents.process.returncode is not None) is commands
+    if not commands:
+        await until(lambda: not session.sending)
+        told = len(events(agent, "background"))
+        await kill_process_tree(agents.process)
+        await agents.done.wait()
+        await asyncio.sleep(0)
+        assert len(events(agent, "background")) == told, "the chat is closed"
+
+
+@pytest.mark.parametrize("features", [("events",), ("commands", "events"), ("sessions",)])
+async def test_a_cancel_between_prompts_ends_what_the_client_sees(
+    tmp_path: Path, features: tuple[str, ...]
+) -> None:
+    agent, session = await started(tmp_path, *features)
+    tasks = await both_run(session)
+    await agent.cancel(session.session_id)
+    if "events" in features:
+        assert all(task.process.returncode is not None for task in tasks)
+        await until(lambda: events(agent, "background")[-1]["processes"] == [])
+    else:
+        assert all(task.process.returncode is None for task in tasks), "as before"
+        for task in tasks:
+            await kill_process_tree(task.process)
+
+
+async def test_a_local_agents_finished_command_is_told_once(tmp_path: Path) -> None:
     agent, session = await started(tmp_path)
-    assert session.broker.background.trees is None, "listing them does not end them"
     bridge = BridgeBroker(lambda: session.broker).current()
     bridge.foreground_seconds = 0.1
-    await bridge._execute_shell({"command": f'"{sys.executable}" -c "import time; time.sleep(60)"'})
-    await until(lambda: len(events(agent, "background")) == 1)
-    await agent.close_session(session.session_id)
-    await until(lambda: len(events(agent, "background")) == 2)
-    assert events(agent, "background")[-1]["processes"] == []
+    await bridge._execute_shell(
+        {"command": f'"{sys.executable}" -c "import time; time.sleep(0.6)"'}
+    )
+    await until(lambda: len(events(agent, "background")) == 3)
+    listed = [item["processes"] for item in events(agent, "background")]
+    assert [[item["status"] for item in step] for step in listed] == [
+        ["running"],
+        ["completed"],
+        [],
+    ]
+
+
+async def test_a_plan_without_todos_clears_those_of_the_last_one(tmp_path: Path) -> None:
+    empty = PLAN.replace(
+        """todos:
+  - id: one
+    content: Place F1
+    status: open
+""",
+        "todos: []\n",
+    )
+    todos = note("todo_list", items=[{"content": "a", "status": "done"}])
+    for feature, expected in (("events", [1, 0, 1]), ("sessions", [1, 1])):
+        agent, session = await started(tmp_path, feature)
+        write_plan(tmp_path)
+        await agent._emit_plan_artifact(session, PLAN_ID)
+        write_plan(tmp_path, empty)
+        await agent._emit_plan_artifact(session, PLAN_ID)
+        await agent._emit(session, todos)
+        await agent._emit_plan_artifact(session, PLAN_ID)  # leaves the agent's own list
+        assert [len(item.entries) for item in sent(agent, "plan")] == expected
+
+
+@pytest.mark.parametrize("text", ["continue", "/resume"])
+async def test_accepting_a_plan_never_resumes(tmp_path: Path, text: str) -> None:
+    digest = hashlib.sha256(write_plan(tmp_path).read_bytes()).hexdigest()
+    agent = await connect("events")
+    session = await chat(agent, tmp_path, "first")
+    Hosted.hold = asyncio.Event()
+    turn = asyncio.create_task(say(agent, session, "the old request"))
+    await until(lambda: len(Hosted.requests) == 2)
+    await agent.cancel(session)
+    await turn
+    Hosted.hold = None
+    accept = {"copperpilot": {"acceptPlan": {"planId": PLAN_ID, "sha256": digest}}}
+    await agent.prompt(session, [text_block(text)], **accept)
+    request = Hosted.requests[-1]
+    assert request.query == text and not request.resume and request.plan_context is not None
 
 
 @pytest.mark.parametrize("feature", ["sessions", "events"])

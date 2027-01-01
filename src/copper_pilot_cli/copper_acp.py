@@ -401,6 +401,8 @@ class AcpSession:
     skill: Skill | None = None
     # Events on their way to the client, sent from callbacks.
     sending: set[asyncio.Future[None]] = field(default_factory=set)
+    # Whose todos the client shows now: ``todos`` or ``plan_file``; None when it shows none.
+    todos_from: str | None = None
     # Which login that was: tells logins apart while the account is not known.
     login: str | None = None
     # A prompt is being prepared: claimed before the first await, so that a second
@@ -1740,6 +1742,9 @@ class CopperAcpAgent:
         if session.agents is not None:
             await session.agents.aclose()  # politely first; what is left is ended below
         await session.broker.close()
+        if session.broker.agent_background is not None:
+            # What may outlive the chat is no longer the client's to follow.
+            session.broker.agent_background.on_change = None
         self.sessions.pop(session.session_id, None)
 
     @staticmethod
@@ -2053,7 +2058,7 @@ class CopperAcpAgent:
         if plan is not None:
             agent.plan_context = plan
         # What the user chose is a new request, whatever the text with it says.
-        agent.new_request = skill is not None
+        agent.new_request = skill is not None or plan is not None
         failure: str | None = None
         chosen: dict[str, Any] = {}
         if self._opted_in(PROVIDERS_FEATURE):
@@ -2402,7 +2407,8 @@ class CopperAcpAgent:
         if plan is None:
             return
         entries = plan_entries_from_plan(plan)
-        if entries:
+        # Without todos it clears only what an earlier plan showed, not the agent's own list.
+        if entries or session.todos_from == "plan_file":
             await self._send_todos(session, entries, "plan_file")
         if digest is not None:
             await self._send_event(session, plan_event(plan, digest))
@@ -2426,6 +2432,7 @@ class CopperAcpAgent:
 
     async def _send_todos(self, session: AcpSession, entries: list[PlanEntry], source: str) -> None:
         update = update_plan(entries)
+        session.todos_from = source if entries else None
         if self._opted_in(EVENTS_FEATURE):
             update.field_meta = {META_KEY: {"source": source}}
         elif not entries:
@@ -2434,18 +2441,24 @@ class CopperAcpAgent:
 
     def _watch_background(self, session: AcpSession) -> None:
         """Tell the client about every change of the commands that go on in the background."""
-        manager = session.broker.background
+        own, agents = session.broker.background, session.broker.agent_background
+        separate = agents if agents is not None and agents is not own else None
 
         async def send(event: dict[str, Any]) -> None:
             with contextlib.suppress(Exception):  # the client is gone
                 await self._send_event(session, event)
 
         def changed() -> None:
-            sending = asyncio.ensure_future(send(background_event(manager.processes())))
+            running = own.processes() + (separate.processes() if separate is not None else [])
+            sending = asyncio.ensure_future(send(background_event(running)))
             session.sending.add(sending)
             sending.add_done_callback(session.sending.discard)
+            if separate is not None:
+                separate.drain()  # told once; the local agent asks for nothing later
 
-        manager.on_change = changed
+        own.on_change = changed
+        if separate is not None:
+            separate.on_change = changed
 
     async def _emit(self, session: AcpSession, event: dict[str, Any]) -> str | None:
         """Translate one hosted event into ACP session updates; return an error."""
