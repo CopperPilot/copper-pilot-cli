@@ -87,6 +87,7 @@ from copper_pilot_cli.acp_providers import (
     PROVIDERS_FEATURE,
     PROVIDERS_LIST_METHOD,
     ProviderCatalog,
+    ProviderInfo,
     UnknownChoice,
     agent_options,
     choose_effort,
@@ -718,6 +719,11 @@ def refused(code: str, details: str, *, busy: bool = False) -> RequestError:
     return make({"code": code, "details": details})
 
 
+def _cannot_run(info: ProviderInfo) -> RequestError:
+    label = PROVIDER_LABELS[info.provider]
+    return refused("provider_unavailable", f"{label} cannot run here: {info.unavailable}.")
+
+
 def route_session_delete(conn: Any, agent: Any) -> bool:
     """Serve the standard ``session/delete``, which SDK 0.12 defines but does not route."""
     router = getattr(getattr(conn, "_conn", None), "_handler", None)
@@ -1084,6 +1090,16 @@ class CopperAcpAgent:
             )
         return [provider_option(provider), *options]
 
+    async def _require_provider(self, saved: Any) -> None:
+        """Refuse a saved chat whose agent cannot run here; nothing falls back silently."""
+        try:
+            info = await self.providers.get(parse_provider(saved))
+        except UnknownChoice as exc:
+            raise refused(exc.code, str(exc)) from exc
+        # An agent that is only slow to answer must not keep the user from the chat.
+        if info.unavailable is not None and info.answered:
+            raise _cannot_run(info)
+
     async def _choose_agent(self, session: AcpSession, config_id: str, value: str) -> bool:
         """``provider``, ``model`` and ``effort`` for clients that opted in; False: not ours."""
         if config_id not in {PROVIDER_CONFIG_ID, MODEL_CONFIG_ID, EFFORT_CONFIG_ID}:
@@ -1098,10 +1114,7 @@ class CopperAcpAgent:
                     return True
                 info = await self.providers.get(provider)
                 if info.unavailable is not None:
-                    label = PROVIDER_LABELS[provider]
-                    raise UnknownChoice(
-                        "provider_unavailable", f"{label} cannot run here: {info.unavailable}."
-                    )
+                    raise _cannot_run(info)
                 chosen = AgentSelection(provider=provider)
             elif not selection.is_byo:
                 return False
@@ -1214,7 +1227,7 @@ class CopperAcpAgent:
         )
         if self._commands_end:
             broker.background.trees = ProcessTrees()
-            broker.one_background = True
+            broker.agent_background = broker.background  # one list: both end together
         return broker
 
     @property
@@ -1373,17 +1386,13 @@ class CopperAcpAgent:
         if not messages:
             raise RequestError.resource_not_found(session_id)
         if self._opted_in(PROVIDERS_FEATURE):
-            try:
-                parse_provider(values.get("copper_provider") or Provider.COPPERPILOT)
-            except UnknownChoice as exc:
-                raise refused(exc.code, str(exc)) from exc
+            await self._require_provider(values.get("copper_provider") or Provider.COPPERPILOT)
         mode = _coerce_mode(values.get("copper_mode"), self.default_mode)
         effort = normalize_effort(values.get("copper_effort") or self.default_effort)
         saved = getattr(state, "metadata", None) or {}
         previous = self.sessions.get(session_id)
         if previous is not None and previous.agents is not None:
             await previous.agents.aclose()
-        running = previous.broker.background if previous is not None else None
         session = self._register(
             session_id,
             workspace,
@@ -1397,8 +1406,10 @@ class CopperAcpAgent:
             ),
             login=login_id(credential),
         )
-        if running is not None and session.broker.one_background:
-            session.broker.background = running  # the chat still ends them
+        if previous is not None and session.broker.agent_background is not None:
+            # The chat still ends them.
+            session.broker.background = previous.broker.background
+            session.broker.agent_background = previous.broker.agent_background
         for update in replay_updates(messages):
             await self.conn.session_update(session_id=session_id, update=update)
         if current_compaction(values) is not None:
@@ -1587,7 +1598,7 @@ class CopperAcpAgent:
 
     async def _end_session(self, session: AcpSession) -> None:
         turn = session.turn
-        await self.cancel(session.session_id)
+        await self._stop_turn(session)
         if turn is not None:
             await asyncio.wait({turn}, timeout=_CLOSE_TIMEOUT_SECONDS)
         await session.broker.cancel_all()
@@ -1637,7 +1648,17 @@ class CopperAcpAgent:
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         del kwargs
         session = self.sessions.get(session_id)
-        if session is None or not session.busy:
+        if session is None:
+            return
+        await self._stop_turn(session)
+        if session.broker.agent_background is not None:
+            # Also with no turn running: the client shows or owns these commands, and this
+            # is its way to stop them. For others an idle cancel stays without effect.
+            await session.broker.background.kill_all()
+            await session.broker.agent_background.kill_all()
+
+    async def _stop_turn(self, session: AcpSession) -> None:
+        if not session.busy:
             return
         session.cancelled = True
         if session.runtime is not None:

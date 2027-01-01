@@ -327,6 +327,46 @@ async def test_an_unknown_saved_provider_is_an_error(
     assert await code_of(loading) == (-32602, "unknown_provider")
 
 
+@pytest.mark.parametrize("gone", ["not installed", "it did not answer"])
+async def test_a_saved_agent_that_cannot_run_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    agent = await connect()
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.set_config_option("provider", session, "codex")
+    await say(agent, session, "one")
+    await agent.aclose()
+
+    looked = 0
+
+    async def discover(provider: Provider, *, strict: bool) -> ProviderInfo:
+        del strict
+        nonlocal looked
+        looked += 1
+        if gone != "not installed":
+            raise TimeoutError
+        return ProviderInfo(provider, False, unavailable=gone)
+
+    monkeypatch.setattr(acp_providers, "_discover", discover)
+    later = await connect()
+    loading = later.load_session(cwd=str(tmp_path), session_id=session)
+    if gone == "not installed":
+        assert await code_of(loading) == (-32602, "provider_unavailable")
+        assert session not in later.sessions
+        # Installed again: no stale answer keeps the chat closed.
+        monkeypatch.setitem(FOUND, Provider.CODEX, ProviderInfo(Provider.CODEX, True, "1", "ok"))
+        monkeypatch.setattr(acp_providers, "UNAVAILABLE_SECONDS", 0)
+
+        async def back(provider: Provider, *, strict: bool) -> ProviderInfo:
+            del strict
+            return FOUND[provider]
+
+        monkeypatch.setattr(acp_providers, "_discover", back)
+        loading = later.load_session(cwd=str(tmp_path), session_id=session)
+    assert shown(await loading)["provider"] == "codex"
+    assert looked == 1, "a slow agent is waited for once"
+
+
 # ------------------------------------------------------------------ discovery
 
 

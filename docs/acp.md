@@ -264,6 +264,12 @@ Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: f
 **`session/close`** `{sessionId}` cancels a running turn, stops the agent's background commands and
 its provider process, and forgets the session in this process. The saved chat stays.
 
+**`session/cancel`** stops the running turn and the background commands of the CopperPilot agent. When
+commands end with the chat (next paragraph), it also ends the background commands of a local agent, and
+it does all of that when no turn runs too: cancelling an idle chat stops its background commands. In
+every other chat an idle cancel does nothing. Programs that a finished command left running
+(`server &`) are not ended by a cancel, only by the end of the chat.
+
 <a id="commands-of-a-chat"></a>
 **Commands end with the chat** with `--approval manual`, or in Auto when the client opts in with
 `"commands": 1`. Without either, as before, only `session/cancel` and `session/close` end commands, and
@@ -311,7 +317,10 @@ return these options:
 
 - Changing `provider` changes the values of `model` and `effort`, so always redraw from the returned
   list. The choice is saved with the chat.
-- An unknown or not installed provider is an error. Nothing falls back to CopperPilot silently.
+- An unknown provider is an error (`unknown_provider`), and so is one that is not installed or cannot run
+  here (`provider_unavailable`): when it is chosen, and in `session/load` of a chat saved with it.
+  Nothing falls back to CopperPilot silently. An agent that only did not answer in time does not keep
+  a chat from loading.
 - `provider`, `model` and `effort` can only change between turns; during a turn the call fails with
   `session_busy`.
 - A local agent stays alive between the prompts of a session, until `session/close`. A new one starts
@@ -324,7 +333,7 @@ return these options:
   to these options. Only CopperPilot turns can be resumed.
 
 **`_copperpilot/providers/list`** `{providers?: [id], refresh?: bool}` (no session needed; results are
-kept for five minutes unless `refresh`).
+kept for five minutes unless `refresh`, and for five seconds when the agent cannot run).
 
 Finding out starts each installed agent, and an agent may contact its maker. Name the ones the user
 turned on in `providers`: no other agent is started, and only those are returned. Without it, all are

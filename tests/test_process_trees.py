@@ -178,9 +178,16 @@ async def serve(agent, **_options):
         await broker.execute(
             ToolRequest(tool_call_id=str(n), tool_name="execute", arguments={"command": command})
         )
+    def begun():
+        return sum(1 for item in Path().iterdir() if not item.suffix and item.read_text())
+    while begun() < len(commands):  # before the numbers are there nobody can look for them
+        await asyncio.sleep(0.02)
     if how == "cancel":
         session.turn = asyncio.create_task(asyncio.sleep(30))
+    if how in ("cancel", "idle cancel"):
         await agent.cancel("t")
+    if how == "close":
+        await agent.close_session("t")
     print("ready", flush=True)
     await asyncio.to_thread(sys.stdin.read)
 
@@ -194,7 +201,7 @@ copper_acp.run_acp()
 async def test_in_auto_commands_go_on_unless_the_client_opts_in(
     tmp_path: Path, opt_in: bool
 ) -> None:
-    ways = ("eof", "killed", "cancel")
+    ways = ("eof", "killed", "cancel", "idle cancel", "close")
     for how in ways:
         (tmp_path / how).mkdir()
     await asyncio.gather(*(_auto_commands(tmp_path / how, how, opt_in) for how in ways))
@@ -225,6 +232,10 @@ async def _auto_commands(tmp_path: Path, how: str, opt_in: bool) -> None:
             await owner.wait()
         if how == "cancel":  # Stop: a command that was left running goes on either way
             gone = {"background", "bridge background"} if opt_in else {"background"}
+        elif how == "idle cancel":
+            gone = {"background", "bridge background"} if opt_in else set()
+        elif how == "close":
+            gone = set(names) if opt_in else {"background"}
         else:
             gone = set(names) if opt_in else set()
         for name in gone:
