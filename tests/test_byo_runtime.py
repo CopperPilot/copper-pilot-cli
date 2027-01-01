@@ -279,6 +279,14 @@ def test_plan_files_round_trip(tmp_path: Path) -> None:
     assert (plan.name, plan.overall_status) == (name, "running")
 
 
+def test_a_plan_keeps_its_line_endings_when_its_status_changes(tmp_path: Path) -> None:
+    file = tmp_path / ".copperpilot/plans/a.plan.md"
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"---\r\noverall_status: open\r\n---\r\nPlace J1.\r\n")
+    set_plan_status(tmp_path, ".copperpilot/plans/a.plan.md", "done")
+    assert file.read_bytes() == b"---\r\noverall_status: done\r\n---\r\nPlace J1.\r\n"
+
+
 # ------------------------------------------------------------------ CLI
 
 
