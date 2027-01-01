@@ -16,23 +16,26 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import os
 import shutil
 import stat
-import sys
 import threading
-import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+from copper_pilot_cli.copper_config import LockBusyError, file_lock, paths
+
+logger = logging.getLogger(__name__)
+
 # One writer at a time in this process, so that "compare, then write" is one step for
-# every broker. Other CopperPilot processes are held off by a lock on the open file, and
-# other programs are caught by comparing on the open file.
+# every broker. Other CopperPilot processes are held off by ``writing``, and other programs
+# are caught by comparing on the open file.
 WRITE_LOCK = threading.RLock()
-# A write takes milliseconds; whoever holds the file longer hangs.
-_FILE_LOCK_SECONDS = 10.0
+# A write takes milliseconds; whoever holds the lock longer hangs.
+_WRITE_LOCK_SECONDS = 10.0
 
 _WINDOWS = os.name == "nt"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -53,10 +56,10 @@ class TargetMoved(OSError):
 
 
 class TargetBusy(OSError):
-    """Another CopperPilot process holds the file."""
+    """Another CopperPilot process may be writing the file."""
 
     def __init__(self, path: Path | str) -> None:
-        super().__init__(f"{path} is being written by another CopperPilot process")
+        super().__init__(f"{path} could not be reserved for this write; nothing was done")
 
 
 class TargetChanged(OSError):
@@ -68,11 +71,15 @@ class TargetChanged(OSError):
 
 @dataclass(frozen=True, slots=True)
 class Folder:
-    """The deepest folder that exists on the way to a target, and which one it is."""
+    """One folder on the way to a target, and which one it is."""
 
     path: str
     device: int
     inode: int
+
+
+# Every folder that exists on the way to a target, from the top.
+Chain = tuple[Folder, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +87,8 @@ class Expected:
     """What a file must still be when it is opened for writing."""
 
     sha256: str | None  # None: there is no file yet
-    # Where it was when somebody decided on the write; None: wherever the path leads.
-    folder: Folder | None = None
+    # The way to it when somebody decided on the write; None: wherever the path leads.
+    folders: Chain | None = None
 
 
 @dataclass(slots=True)
@@ -89,7 +96,7 @@ class WriteGuard:
     """What one write may touch, and how it went."""
 
     # The canonical target that was approved; None: resolve the path again, and where the
-    # file cannot be pinned or locked, write like Deep Agents does.
+    # file cannot be pinned, write like Deep Agents does.
     path: Path | None = None
     expected: Expected | None = None
     # Deletes: whether the target is still what was approved, looked at through the
@@ -138,28 +145,63 @@ def _open_directory(path: Path) -> int:
     return current
 
 
-def nearest_folder(path: Path, parent: int | None = None) -> Folder:
-    """The deepest existing folder above ``path``; ``parent`` is its open folder, if any."""
-    folder = path.parent
-    if parent is not None:
-        info = os.fstat(parent)
-        return Folder(str(folder), info.st_dev, info.st_ino)
-    while True:
+def folders_above(path: Path) -> Chain:
+    found = []
+    for folder in reversed(path.parents):
         try:
             info = os.lstat(folder)
-        except FileNotFoundError:
-            folder = folder.parent
-            continue
-        return Folder(str(folder), info.st_dev, info.st_ino)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        found.append(Folder(str(folder), info.st_dev, info.st_ino))
+    return tuple(found)
+
+
+class HeldFolders:
+    """Keeps folders open, so that no folder made later can get the number of one of them.
+
+    Windows has no such handles; NTFS does not give a number out twice.
+    """
+
+    def __init__(self, chains: Iterable[Chain]) -> None:
+        self._descriptors: list[int] = []
+        if _WINDOWS:
+            return
+        for folder in {folder for chain in chains for folder in chain}:
+            try:
+                descriptor = os.open(folder.path, _DIRECTORY)
+            except PermissionError:  # may be entered, but not opened (macOS)
+                continue
+            self._descriptors.append(descriptor)
+            info = os.fstat(descriptor)
+            if (info.st_dev, info.st_ino) != (folder.device, folder.inode):
+                raise TargetMoved(folder.path)
+
+    def close(self) -> None:
+        while self._descriptors:
+            os.close(self._descriptors.pop())
+
+    __del__ = close
+
+
+def _leads_there(path: Path, within: Chain | None, parent: int | None = None) -> bool:
+    """Whether the way to ``path`` is still ``within``, and ``parent`` is its last folder."""
+    if within is None:
+        return True
+    if folders_above(path) != within:
+        return False
+    if parent is None or not within:
+        return True
+    info = os.fstat(parent)
+    return (info.st_dev, info.st_ino) == (within[-1].device, within[-1].inode)
 
 
 @contextlib.contextmanager
 def pinned_parent(
-    path: Path, *, create: bool = False, within: Folder | None = None
+    path: Path, *, create: bool = False, within: Chain | None = None
 ) -> Generator[int | None]:
     """The folder of ``path``, pinned; None on Windows, where there are no descriptors.
 
-    ``within``: what ``nearest_folder`` said before; nothing is created anywhere else.
+    ``within``: what ``folders_above`` said before; nothing is created anywhere else.
     """
     if not path.is_absolute():
         raise ValueError("a canonical absolute path is needed")
@@ -170,12 +212,12 @@ def pinned_parent(
             existing = folder
             while not os.path.lexists(existing):
                 existing = existing.parent
-            if not still_canonical(existing) or within not in {None, nearest_folder(path)}:
+            if not still_canonical(existing) or not _leads_there(path, within):
                 raise TargetMoved(folder)
             folder.mkdir(parents=True, exist_ok=True)
         if folder.exists() and not still_canonical(folder):
             raise TargetMoved(folder)
-        if not create and within not in {None, nearest_folder(path)}:
+        if not create and not _leads_there(path, within):
             raise TargetMoved(folder)
         yield None
         return
@@ -194,7 +236,7 @@ def pinned_parent(
                 raise TargetMoved(folder) from exc
             raise
     try:
-        if within not in {None, nearest_folder(folder / "_", descriptor)}:
+        if not _leads_there(path, within, descriptor):
             raise TargetMoved(folder)
         if missing:
             _confirm(folder / missing[-1], descriptor)
@@ -260,59 +302,23 @@ def _read_all(descriptor: int) -> bytes:
 
 
 @contextlib.contextmanager
-def _locked(descriptor: int, path: Path) -> Generator[None]:
-    """Hold an open file against the writes of other CopperPilot processes.
+def writing(path: Path, *, required: bool = False) -> Generator[None]:
+    """Hold off the writes of other CopperPilot processes to the real path ``path``.
 
-    The lock is on the file itself, so that nothing is left in the project, and other
-    programs do not notice it. Without one (some network folders) the write goes on: the
-    comparison on the open file still catches all but the same instant.
+    The lock is a file of our own in the state folder: a lock on the user's file would meet
+    the locks of other programs. Without it the write goes on as it did before there was
+    one; only ``required`` raises ``TargetBusy``.
     """
-    deadline = time.monotonic() + _FILE_LOCK_SECONDS
-    held = False
-    while not held:
+    name = hashlib.sha256(os.path.normcase(path).encode("utf-8", "surrogatepass")).hexdigest()
+    with contextlib.ExitStack() as stack:
         try:
-            _lock_now(descriptor)
-            held = True
-        except _TAKEN as exc:
-            if time.monotonic() >= deadline:
+            lock = paths().state / "writing" / f"{name[:32]}.lock"
+            stack.enter_context(file_lock(lock, seconds=_WRITE_LOCK_SECONDS, remove=True))
+        except (LockBusyError, OSError) as exc:
+            if required:
                 raise TargetBusy(path) from exc
-            time.sleep(0.01)
-        except OSError:
-            break
-    try:
+            logger.debug("Writing without a lock (%s)", type(exc).__name__)
         yield
-    finally:
-        if held:
-            with contextlib.suppress(OSError):
-                _unlock(descriptor)
-
-
-if sys.platform == "win32":
-    import msvcrt
-
-    # Locks on Windows stop every other program from reading what is locked, so take a
-    # byte that no design file reaches.
-    _LOCK_BYTE = 0x7FFF_FFF0
-    _TAKEN: type[OSError] = PermissionError
-
-    def _lock_now(descriptor: int) -> None:
-        os.lseek(descriptor, _LOCK_BYTE, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-
-    def _unlock(descriptor: int) -> None:
-        os.lseek(descriptor, _LOCK_BYTE, os.SEEK_SET)
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-
-else:
-    import fcntl
-
-    _TAKEN: type[OSError] = BlockingIOError
-
-    def _lock_now(descriptor: int) -> None:
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def _unlock(descriptor: int) -> None:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
 def _write_all(descriptor: int, data: bytes) -> None:
@@ -371,7 +377,7 @@ def read_bytes(path: Path) -> bytes:
         raise
 
 
-def create_file(path: Path, data: bytes, within: Folder | None = None) -> None:
+def create_file(path: Path, data: bytes, within: Chain | None = None) -> None:
     """Write a new file; ``FileExistsError`` when anything is there, a link included."""
     with WRITE_LOCK, pinned_parent(path, create=True, within=within) as parent:
         _confirm(path, parent)
@@ -397,14 +403,13 @@ def replace_file(path: Path, expected: Expected, change: bytes | Callable[[bytes
             if expected.sha256 is None:
                 data = change if isinstance(change, bytes) else change(b"")
                 try:
-                    create_file(path, data, expected.folder)
+                    create_file(path, data, expected.folders)
                 except FileExistsError as exc:
                     raise TargetChanged(path) from exc
                 return data
             with (
-                pinned_parent(path, within=expected.folder) as parent,
+                pinned_parent(path, within=expected.folders) as parent,
                 opened(path, os.O_RDWR, parent) as descriptor,
-                _locked(descriptor, path),
             ):
                 # Only an edit needs the old content in memory.
                 before = b"" if isinstance(change, bytes) else _read_all(descriptor)
@@ -425,7 +430,7 @@ def replace_file(path: Path, expected: Expected, change: bytes | Callable[[bytes
 def remove(
     path: Path,
     check: Callable[[int | None], bool] | None = None,
-    within: Folder | None = None,
+    within: Chain | None = None,
 ) -> None:
     """Delete a file or a whole folder.
 
@@ -456,16 +461,18 @@ def remove(
 
 __all__ = [
     "WRITE_LOCK",
+    "Chain",
     "Expected",
     "Folder",
+    "HeldFolders",
     "TargetBusy",
     "TargetChanged",
     "TargetMoved",
     "WriteGuard",
     "create_file",
     "current_guard",
+    "folders_above",
     "guarding",
-    "nearest_folder",
     "opened",
     "pin",
     "pinned_parent",
@@ -474,4 +481,5 @@ __all__ = [
     "replace_file",
     "sha256_of",
     "still_canonical",
+    "writing",
 ]

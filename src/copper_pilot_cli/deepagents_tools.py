@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import hashlib
 import json
@@ -777,21 +778,32 @@ class LocalToolBroker:
         # Counted from the arrival: time spent waiting for earlier writes is gone too.
         deadline = time.monotonic() + APPROVAL_TIMEOUT_SECONDS
         if canonical_name not in _MUTATION_TOOLS:
-            detail = await self._authorize_strict(request, canonical_name, deadline)
-            return await self._dispatch_strict(request, canonical_name, external, detail, guard)
+            return await self._ask_and_run(request, canonical_name, external, guard, deadline)
         async with self._strict_write_lock:
-            detail = await self._authorize_strict(request, canonical_name, deadline)
-            return await self._dispatch_strict(request, canonical_name, external, detail, guard)
+            return await self._ask_and_run(request, canonical_name, external, guard, deadline)
 
-    async def _authorize_strict(
-        self, request: ToolRequest, canonical_name: str, deadline: float
-    ) -> ActionDetail:
+    async def _ask_and_run(
+        self,
+        request: ToolRequest,
+        canonical_name: str,
+        external: bool,
+        guard: WriteGuard,
+        deadline: float,
+    ) -> Any:
         try:
             detail = await asyncio.to_thread(
                 describe_action, self.workspace, canonical_name, request.arguments
             )
         except NotShowable as exc:
             raise ToolRejected(f"{request.tool_name} was refused: {exc}.") from exc
+        # Its folders stay open from here until the action is done.
+        with contextlib.closing(detail):
+            await self._authorize_strict(request, canonical_name, detail, deadline)
+            return await self._dispatch_strict(request, canonical_name, external, detail, guard)
+
+    async def _authorize_strict(
+        self, request: ToolRequest, canonical_name: str, detail: ActionDetail, deadline: float
+    ) -> None:
         # A link may have moved since the call was sorted into inside and outside.
         for item in detail.paths:
             library = canonical_name in _READ_TOOLS and self._is_external_kicad_library_read(
@@ -824,7 +836,6 @@ class LocalToolBroker:
         changed = await asyncio.to_thread(changed_since, self.workspace, detail)
         if changed is not None:
             raise ToolRejected(_changed_while_asking(changed))
-        return detail
 
     async def _dispatch_strict(
         self,
@@ -848,13 +859,13 @@ class LocalToolBroker:
             return await self._read_approved(request, canonical_name, target, guard)
         if target.state not in {"file", "missing"} and canonical_name != "delete":
             return {"error": f"{target.path} is not a file."}
-        guard.expected = Expected(target.sha256, target.folder)
+        guard.expected = Expected(target.sha256, target.folders)
         guard.check = lambda parent: is_still(target, parent)
         result = await self._dispatch(request, canonical_name, arguments, external, guard)
         if isinstance(guard.failure, (TargetMoved, TargetChanged)):
             raise ToolRejected(_changed_while_asking(target.path)) from guard.failure
         if isinstance(guard.failure, TargetBusy):
-            return {"error": f"{guard.failure}; nothing was done, try again"}
+            return {"error": f"{guard.failure}, try again"}
         return result
 
     async def _read_approved(
@@ -1002,8 +1013,6 @@ class LocalToolBroker:
             result = await self._dispatch(request, canonical_name, arguments, external, guard)
             if isinstance(guard.failure, (TargetMoved, TargetChanged)):
                 raise _Stale from guard.failure
-            if isinstance(guard.failure, TargetBusy):
-                return {"error": f"{guard.failure}; nothing was done, try again"}
         if (
             self.cas_writes
             and canonical_name in _CAS_READ_TOOLS | _CAS_WRITE_TOOLS
