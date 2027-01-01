@@ -85,6 +85,8 @@ from copper_pilot_cli.chat_context import (
     usage_record,
 )
 from copper_pilot_cli.checkpoint_events import events_update
+from copper_pilot_cli.copper_account import ACCOUNT_KEY, known_account
+from copper_pilot_cli.copper_auth import DeviceCredential
 from copper_pilot_cli.copper_models import (
     cached_chat_model_catalog,
     load_chat_model_catalog,
@@ -279,8 +281,16 @@ class CopperGraphRuntime:
             "metadata": {
                 "agent_name": "copper-pilot",
                 "cwd": str(workspace.resolve()),
+                **self._chat_metadata(),
             },
         }
+
+    def _chat_metadata(self) -> dict[str, str]:
+        """Saved with the chat: its account, when known, and what the front end adds."""
+        extra = dict(getattr(self.agent, "chat_metadata", None) or {})
+        credential = getattr(self.agent, "credential", None)
+        account = known_account(credential) if isinstance(credential, DeviceCredential) else None
+        return {**extra, ACCOUNT_KEY: account} if account else extra
 
     async def astream(self, values: dict[str, Any], config: dict[str, Any]) -> Any:
         async for item in self.graph.astream(

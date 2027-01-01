@@ -35,16 +35,22 @@ from acp.helpers import (
     update_tool_call,
     update_user_message_text,
 )
+from acp.meta import AGENT_METHODS
+from acp.router import Route
 from acp.schema import (
     AgentCapabilities,
     AuthenticateResponse,
     AvailableCommand,
+    CloseSessionResponse,
     ConfigOptionUpdate,
+    DeleteSessionRequest,
+    DeleteSessionResponse,
     ElicitationFormSessionMode,
     ElicitationSchema,
     ElicitationStringPropertySchema,
     Implementation,
     InitializeResponse,
+    ListSessionsResponse,
     LoadSessionResponse,
     NewSessionResponse,
     PermissionOption,
@@ -52,8 +58,13 @@ from acp.schema import (
     PlanEntryStatus,
     PromptCapabilities,
     PromptResponse,
+    SessionCapabilities,
+    SessionCloseCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
+    SessionDeleteCapabilities,
+    SessionInfo,
+    SessionListCapabilities,
     SessionMode,
     SessionModeState,
     SetSessionConfigOptionResponse,
@@ -68,6 +79,7 @@ from acp.schema import (
 from langchain_core.messages import HumanMessage
 from websockets.exceptions import InvalidStatus
 
+from copper_pilot_cli import acp_sessions
 from copper_pilot_cli._version import __version__
 from copper_pilot_cli.agents.private_text import scrub_result_text
 from copper_pilot_cli.approval_detail import (
@@ -99,6 +111,7 @@ from copper_pilot_cli.chat_context import (
     parse_context_usage,
     stored_usage,
 )
+from copper_pilot_cli.copper_account import known_account, remember_account
 from copper_pilot_cli.copper_api import (
     format_token_limits,
     is_usage_block,
@@ -120,6 +133,7 @@ from copper_pilot_cli.copper_graph import (
     RETRY_EVENT,
     create_copper_graph,
     headless_resume_policy,
+    load_unfinished_turn,
 )
 from copper_pilot_cli.copper_models import (
     AUTO_MODEL,
@@ -159,7 +173,12 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
-from copper_pilot_cli.sessions import generate_thread_id
+from copper_pilot_cli.sessions import (
+    ThreadInfo,
+    delete_thread,
+    generate_thread_id,
+    populate_thread_checkpoint_details,
+)
 from copper_pilot_cli.turn_journal import is_resume_request
 
 logger = logging.getLogger(__name__)
@@ -220,6 +239,8 @@ _IMAGE_SUFFIX = re.compile(r"^[a-z0-9]{1,10}$")
 _EFFORT_COMMAND = re.compile(r"^/effort(?:\s+(\S+))?\s*$", re.IGNORECASE)
 _MODEL_COMMAND = re.compile(r"^/model(?:\s+(\S+))?\s*$", re.IGNORECASE)
 _LIMITS_TIMEOUT_SECONDS = 5.0
+# How long session/close waits for a cancelled turn to end.
+_CLOSE_TIMEOUT_SECONDS = 10.0
 _USAGE_COMMAND = re.compile(r"^/usage\s*$", re.IGNORECASE)
 _RESUME_COMMAND = re.compile(r"^/resume\s*$", re.IGNORECASE)
 _COMPACT_COMMAND = re.compile(r"^/compact(?:\s+(.*\S))?\s*$", re.IGNORECASE | re.DOTALL)
@@ -306,6 +327,10 @@ class AcpSession:
     # sent as a usage update (live updates are throttled).
     context_usage: dict[str, Any] | None = None
     usage_sent_at: float = 0.0
+    # Design files the client named (relative to ``workspace``), and the account
+    # the session was opened under (clients that opted in to ``sessions`` only).
+    files: dict[str, str] = field(default_factory=dict)
+    account: str | None = None
     # When /compact last warned about active subagent workers (monotonic).
     compact_warned_at: float | None = None
 
@@ -621,6 +646,42 @@ CONTRACT_VERSION = 1
 UNFINISHED_META_KEY = META_KEY
 
 
+# Features a client turns on in ``clientCapabilities._meta.copperpilot``.
+SESSIONS_FEATURE = "sessions"
+
+
+def client_features(capabilities: Any) -> frozenset[str]:
+    """The features this client opted in to, at a version this CLI speaks."""
+    if isinstance(capabilities, dict):
+        meta = capabilities.get("_meta") or capabilities.get("field_meta")
+    else:
+        meta = getattr(capabilities, "field_meta", None)
+    wanted = meta.get(META_KEY) if isinstance(meta, dict) else None
+    if not isinstance(wanted, dict):
+        return frozenset()
+    return frozenset(name for name, version in wanted.items() if version == 1)
+
+
+def refused(code: str, details: str, *, busy: bool = False) -> RequestError:
+    """An error a client can act on: ``data.code`` is listed in docs/acp.md."""
+    make = RequestError.invalid_request if busy else RequestError.invalid_params
+    return make({"code": code, "details": details})
+
+
+def route_session_delete(conn: Any, agent: Any) -> bool:
+    """Serve the standard ``session/delete``, which SDK 0.12 defines but does not route."""
+    router = getattr(getattr(conn, "_conn", None), "_handler", None)
+    if not hasattr(router, "add_route"):
+        return False
+
+    async def delete(params: Any) -> Any:
+        request = DeleteSessionRequest.model_validate(params)
+        return await agent.delete_session(request.session_id)
+
+    router.add_route(Route(method=AGENT_METHODS["session_delete"], func=delete, kind="request"))
+    return True
+
+
 def approval_capability(strict: bool) -> dict[str, Any]:
     """``agentCapabilities._meta.copperpilot.approval``."""
     return {
@@ -929,7 +990,7 @@ class CopperAcpAgent:
     """ACP agent that proxies prompts to the hosted CopperPilot agent.
 
     Implements the subset of ``acp.Agent`` that CopperPilot supports. The SDK
-    router answers ``method_not_found`` for the rest (fork, resume, list).
+    router answers ``method_not_found`` for the rest (fork, resume).
     """
 
     def __init__(
@@ -945,6 +1006,8 @@ class CopperAcpAgent:
         self.default_mode = default_mode
         self.default_effort = default_effort
         self.elicitation_form = False
+        self.features: frozenset[str] = frozenset()
+        self.can_delete = False
         self.sessions: dict[str, AcpSession] = {}
         self._conn: Client | None = None
 
@@ -973,6 +1036,7 @@ class CopperAcpAgent:
 
     def on_connect(self, conn: Client) -> None:
         self._conn = conn
+        self.can_delete = route_session_delete(conn, self)
 
     @property
     def conn(self) -> Client:
@@ -1016,9 +1080,10 @@ class CopperAcpAgent:
         mode: CopperMode | None = None,
         effort: CopperEffort | None = None,
         model: str | None = None,
+        files: dict[str, str] | None = None,
+        account: str | None = None,
     ) -> AcpSession:
-        context = discover_workspace(workspace)
-        remember_workspace(context)
+        remember_workspace(discover_workspace(workspace))
         session = AcpSession(
             session_id=session_id,
             workspace=workspace,
@@ -1026,6 +1091,8 @@ class CopperAcpAgent:
             effort=effort or self.default_effort,
             model=normalize_model_id(model) or None,
             broker=self._new_broker(workspace),
+            files=files or {},
+            account=account,
         )
         session.broker.approve = self._approval_handler(session)
         session.broker.ask_user = self._question_handler(session)
@@ -1043,16 +1110,23 @@ class CopperAcpAgent:
     ) -> InitializeResponse:
         del client_info, kwargs
         self.elicitation_form = _supports_form_elicitation(client_capabilities)
+        self.features = client_features(client_capabilities)
         return InitializeResponse(
             protocol_version=min(protocol_version, PROTOCOL_VERSION),
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 prompt_capabilities=PromptCapabilities(image=True),
+                session_capabilities=SessionCapabilities(
+                    list=SessionListCapabilities(),
+                    close=SessionCloseCapabilities(),
+                    delete=SessionDeleteCapabilities() if self.can_delete else None,
+                ),
                 field_meta={
                     META_KEY: {
                         "contract": CONTRACT_VERSION,
                         "approval": approval_capability(self.strict),
                         "privacy": {"version": 1, "agentUsageReports": agent_usage_reports()},
+                        SESSIONS_FEATURE: {"version": 1},
                     }
                 },
             ),
@@ -1086,13 +1160,16 @@ class CopperAcpAgent:
         mcp_servers: Any = None,
         **kwargs: Any,
     ) -> NewSessionResponse:
-        del additional_directories, mcp_servers, kwargs
+        del additional_directories, mcp_servers
         workspace = self._workspace(cwd)
+        files = self._named_files(workspace, kwargs)
         credential = self._require_credential()
+        account = await self._account(credential) if self._opted_in(SESSIONS_FEATURE) else None
         if model_selector_enabled():
             await load_chat_model_catalog(credential)
-        session = self._register(generate_thread_id(), workspace)
+        session = self._register(generate_thread_id(), workspace, files=files, account=account)
         return NewSessionResponse(
+            field_meta=self._session_meta(session, acp_sessions.VERIFIED if account else None),
             session_id=session.session_id,
             modes=mode_state(session.mode),
             config_options=self._config_options(session),
@@ -1106,9 +1183,17 @@ class CopperAcpAgent:
         additional_directories: Any = None,
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
-        del mcp_servers, additional_directories, kwargs
+        del mcp_servers, additional_directories
         workspace = self._workspace(cwd)
+        files = self._named_files(workspace, kwargs)
         credential = self._require_credential()
+        account = owner = None
+        if self._opted_in(SESSIONS_FEATURE):
+            running = self.sessions.get(session_id)
+            if running is not None and running.busy:
+                raise refused("session_busy", "A turn is running in this chat.", busy=True)
+            account = await self._account(credential)
+            owner = await self._check_owner(session_id, account, workspace=workspace)
         if model_selector_enabled():
             await load_chat_model_catalog(credential)
         agent = CopperPilotAgent(
@@ -1125,8 +1210,15 @@ class CopperAcpAgent:
             raise RequestError.resource_not_found(session_id)
         mode = _coerce_mode(values.get("copper_mode"), self.default_mode)
         effort = normalize_effort(values.get("copper_effort") or self.default_effort)
+        saved = getattr(state, "metadata", None) or {}
         session = self._register(
-            session_id, workspace, mode=mode, effort=effort, model=values.get("copper_model")
+            session_id,
+            workspace,
+            mode=mode,
+            effort=effort,
+            model=values.get("copper_model"),
+            files={**acp_sessions.saved_project_files(workspace, saved), **files},
+            account=account,
         )
         for update in replay_updates(messages):
             await self.conn.session_update(session_id=session_id, update=update)
@@ -1138,9 +1230,163 @@ class CopperAcpAgent:
         await self._send_stored_usage(session, values)
         await self._announce_commands(session)
         return LoadSessionResponse(
+            field_meta=self._session_meta(
+                session,
+                owner,
+                unfinished=acp_sessions.unfinished_view(
+                    load_unfinished_turn(session_id, dict(values))
+                ),
+            ),
             modes=mode_state(session.mode),
             config_options=self._config_options(session),
         )
+
+    # --------------------------------------------------------------- saved chats
+
+    def _opted_in(self, feature: str) -> bool:
+        return feature in self.features
+
+    async def _account(self, credential: DeviceCredential) -> str | None:
+        """The signed-in account; asks CopperPilot once per login."""
+        account = known_account(credential)
+        if account is not None:
+            return account
+        try:
+            limits = await token_limits(credential, request_timeout=_LIMITS_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - offline: the account stays unknown
+            logger.info("Account lookup failed (%s)", type(exc).__name__)
+            return None
+        return remember_account(credential, limits)
+
+    @staticmethod
+    def _named_files(workspace: Path, meta: dict[str, Any]) -> dict[str, str]:
+        own = meta.get(META_KEY)
+        try:
+            return acp_sessions.parse_project_files(
+                workspace, own.get("project") if isinstance(own, dict) else None
+            )
+        except acp_sessions.InvalidProjectPath as exc:
+            raise refused("invalid_project_path", f"{exc}.") from exc
+
+    async def _check_owner(
+        self, session_id: str, account: str | None, *, workspace: Path | None = None
+    ) -> str | None:
+        """Refuse a chat of another account or folder; None when it is not saved."""
+        chat = await acp_sessions.saved_chat(session_id)
+        if chat is None:
+            return None
+        owner = acp_sessions.ownership(chat.metadata, account)
+        if owner == acp_sessions.OTHER:
+            if account is None:
+                raise refused(
+                    "account_unknown",
+                    "CopperPilot could not be asked which account is signed in; try again.",
+                )
+            raise refused("not_owner", "This chat belongs to another CopperPilot account.")
+        if workspace is not None and chat.cwd is not None and chat.cwd != str(workspace):
+            raise refused("wrong_cwd", "This chat was made for another folder.")
+        return owner
+
+    def _session_meta(
+        self, session: AcpSession, owner: str | None, *, unfinished: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """``_meta`` of ``session/new`` and ``session/load`` for clients that opted in."""
+        if not self._opted_in(SESSIONS_FEATURE):
+            return None
+        context = discover_workspace(session.workspace, **session.files)
+        return {
+            META_KEY: {
+                "approval": self.approval.value,
+                "accountId": session.account,
+                "owner": owner or acp_sessions.UNKNOWN,
+                "project": {
+                    "project": context.project_files[0] if context.project_files else None,
+                    "schematic": context.schematic_path,
+                    "pcb": context.pcb_path,
+                },
+                "unfinishedTurn": unfinished,
+            }
+        }
+
+    async def list_sessions(
+        self, cursor: str | None = None, cwd: str | None = None, **kwargs: Any
+    ) -> ListSessionsResponse:
+        """``session/list``: this account's chats, newest first."""
+        del kwargs
+        credential = self._require_credential()
+        account = await self._account(credential)
+        try:
+            chats, following = await acp_sessions.chat_page(
+                account=account,
+                cwd=acp_sessions.saved_cwd(cwd) if cwd else None,
+                cursor=cursor,
+            )
+        except acp_sessions.InvalidCursor as exc:
+            raise RequestError.invalid_params({"details": str(exc)}) from exc
+        rows = await populate_thread_checkpoint_details(
+            [
+                ThreadInfo(thread_id=chat.thread_id, agent_name=None, updated_at=chat.updated_at)
+                for chat in chats
+            ],
+            include_message_count=False,
+        )
+        entries = []
+        for chat, row in zip(chats, rows, strict=True):
+            session = self.sessions.get(chat.thread_id)
+            busy = session is not None and session.busy
+            entries.append(
+                SessionInfo(
+                    session_id=chat.thread_id,
+                    cwd=chat.cwd or "",
+                    title=acp_sessions.chat_title(
+                        user_request_text(row.get("initial_prompt") or "")
+                    ),
+                    updated_at=chat.updated_at,
+                    field_meta={
+                        META_KEY: {
+                            "createdAt": chat.created_at,
+                            "owner": acp_sessions.ownership(chat.metadata, account),
+                            "project": {
+                                name: chat.metadata.get(f"copper_{name}")
+                                for name in ("project", "schematic", "pcb")
+                            },
+                            "loaded": session is not None,
+                            "busy": busy,
+                            "unfinishedTurn": None
+                            if busy
+                            else acp_sessions.journaled_turn(chat.thread_id),
+                        }
+                    },
+                )
+            )
+        return ListSessionsResponse(sessions=entries, next_cursor=following)
+
+    async def delete_session(self, session_id: str) -> DeleteSessionResponse:
+        """``session/delete``: remove the chat and its unfinished turn from this device."""
+        session = self.sessions.get(session_id)
+        if session is not None and session.busy:
+            raise refused("session_busy", "A turn is running in this chat.", busy=True)
+        account = await self._account(self._require_credential())
+        deleted = await self._check_owner(session_id, account) is not None
+        if session is not None:
+            await self._end_session(session)
+        if deleted:
+            deleted = await delete_thread(session_id)
+        return DeleteSessionResponse(field_meta={META_KEY: {"deleted": deleted}})
+
+    async def close_session(self, session_id: str, **kwargs: Any) -> CloseSessionResponse:
+        """``session/close``: stop everything the session runs; the saved chat stays."""
+        del kwargs
+        await self._end_session(self._session(session_id))
+        return CloseSessionResponse()
+
+    async def _end_session(self, session: AcpSession) -> None:
+        turn = session.turn
+        await self.cancel(session.session_id)
+        if turn is not None:
+            await asyncio.wait({turn}, timeout=_CLOSE_TIMEOUT_SECONDS)
+        await session.broker.cancel_all()
+        self.sessions.pop(session.session_id, None)
 
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: Any
@@ -1188,6 +1434,8 @@ class CopperAcpAgent:
         if session.busy:
             raise RequestError.invalid_request({"details": "A turn is already running."})
         credential = self._require_credential()
+        if session.account is not None and await self._account(credential) != session.account:
+            raise refused("not_owner", "Another CopperPilot account is signed in now.")
         message = prompt_text(prompt)
         images = prompt_images(prompt)
         if not message and not images:
@@ -1345,16 +1593,8 @@ class CopperAcpAgent:
         *,
         resume: str | None = None,
     ) -> None:
-        agent = CopperPilotAgent(
-            session.workspace,
-            credential=credential,
-            conversation_id=session.session_id,
-            mode=session.mode,
-            effort=session.effort,
-            model=session.model,
-            runtime_context=encode_runtime_context(attachments=attachments),
-            tool_broker=session.broker,
-            resume_policy=headless_resume_policy(),
+        agent = self._new_agent(
+            session, credential, runtime_context=encode_runtime_context(attachments=attachments)
         )
         failure: str | None = None
         async with create_copper_graph(agent) as runtime:
@@ -1509,8 +1749,8 @@ class CopperAcpAgent:
             session_id=session.session_id, update=update_agent_message_text(text)
         )
 
-    def _new_agent(self, session: AcpSession, credential: DeviceCredential) -> Any:
-        return CopperPilotAgent(
+    def _new_agent(self, session: AcpSession, credential: DeviceCredential, **options: Any) -> Any:
+        agent = CopperPilotAgent(
             session.workspace,
             credential=credential,
             conversation_id=session.session_id,
@@ -1519,7 +1759,12 @@ class CopperAcpAgent:
             model=session.model,
             tool_broker=session.broker,
             resume_policy=headless_resume_policy(),
+            **options,
         )
+        if session.files:
+            agent.context = discover_workspace(agent.workspace, **session.files)
+            agent.chat_metadata = acp_sessions.project_metadata(session.files)
+        return agent
 
     def _context_limit(self, session: AcpSession) -> int | None:
         usage = session.context_usage or {}
@@ -2167,4 +2412,5 @@ def replay_updates(messages: list[Any]) -> list[Any]:
 def run_acp(approval: ApprovalMode = ApprovalMode.AUTO) -> None:
     """Serve ACP over stdin/stdout. Do not write to stdout."""
     agent = cast(Agent, CopperAcpAgent(approval=approval))
-    asyncio.run(run_agent(agent))
+    # "Unstable" only adds session/close here: fork and resume are not implemented.
+    asyncio.run(run_agent(agent, use_unstable_protocol=True))

@@ -168,6 +168,12 @@ async def validate_credential(credential: DeviceCredential) -> bool:
     if response.status_code in {401, 403}:
         return False
     response.raise_for_status()
+    with contextlib.suppress(ValueError):
+        from copper_pilot_cli.copper_account import remember_account
+
+        limits = response.json()
+        if isinstance(limits, dict):
+            remember_account(credential, limits)
     return True
 
 

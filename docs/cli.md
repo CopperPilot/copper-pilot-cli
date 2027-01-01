@@ -389,6 +389,10 @@ auto`, is unchanged. See [Strict approvals](acp.md#strict-approvals).
 `--no-agent-usage-reports` turns off the analytics report of your own agent's token counts
 ([privacy](acp.md#privacy)).
 
+Saved chats can be listed, deleted and closed with the standard `session/list`, `session/delete` and
+`session/close`, and a client can name the project files instead of having them discovered
+([sessions](acp.md#sessions)).
+
 | ACP feature | CopperPilot behavior |
 |-------------|----------------------|
 | Session modes | `ask`, `plan`, `agent` (default `agent`) |

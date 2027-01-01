@@ -106,6 +106,8 @@ class CopperPilotAgent(Runnable[AgentInput, Any]):
         # Resume (ACP, -n, MCP); None keeps the interactive budget.
         self.resume_policy = resume_policy
         self.context = discover_workspace(self.workspace)
+        # Flat strings a front end wants saved with the chat's checkpoints.
+        self.chat_metadata: dict[str, str] = {}
         self.credential = credential or load_credential()
         if self.credential is None:
             raise RuntimeError("CopperPilot login is required. Run `copper-pilot auth login`.")

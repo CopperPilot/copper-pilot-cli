@@ -16,6 +16,9 @@ from typing import Any
 from copper_pilot_cli.copper_auth import DeviceCredential
 from copper_pilot_cli.copper_config import atomic_write_text, paths
 
+# Checkpoint metadata key of the account a chat's last turn ran under.
+ACCOUNT_KEY = "copper_account"
+
 
 def account_id(base_url: str, email: str) -> str:
     """A stable id for one account on one server."""
@@ -65,4 +68,4 @@ def forget_account() -> None:
         _store().unlink()
 
 
-__all__ = ["account_id", "forget_account", "known_account", "remember_account"]
+__all__ = ["ACCOUNT_KEY", "account_id", "forget_account", "known_account", "remember_account"]
