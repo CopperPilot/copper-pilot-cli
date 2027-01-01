@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import os
@@ -632,6 +633,56 @@ async def test_another_folder_of_the_same_name_is_another_target(board: Path, be
         )
     left = [path.read_text(encoding="utf-8") for path in board.rglob("a.md")]  # noqa: ASYNC240
     assert left == (["base", "base"] if before == "same content" else [])
+
+
+@posix_only
+@pytest.mark.parametrize("tool", ["write_file", "delete", "execute"])
+@pytest.mark.parametrize("swap", ["made again", "moved back", "none"])
+async def test_the_folders_stay_open_while_the_user_decides(
+    board: Path, swap: str, tool: str
+) -> None:
+    """Removed and made again, a folder can get its old number back unless it is held; and
+    the same folder under another parent is another place."""
+    if (swap, tool) == ("made again", "delete"):
+        pytest.skip("one empty folder is as good as another to delete")
+    folder = board / "a" / "b"
+    folder.mkdir(parents=True)
+    workspace = folder if tool == "execute" else board
+    answer = True
+
+    async def approve(_request: ApprovalRequest) -> bool:
+        if swap == "made again":
+            folder.rmdir()
+            folder.mkdir()
+        elif swap == "moved back":
+            (board / "a").rename(board / "old")
+            (board / "a").mkdir()
+            (board / "old" / "b").rename(folder)
+        return answer
+
+    def descriptors() -> int:
+        gc.collect()
+        return len(os.listdir("/proc/self/fd")) if sys.platform == "linux" else 0  # noqa: PTH208
+
+    arguments = {
+        "write_file": {"file_path": "a/b/new", "content": "new"},
+        "delete": {"file_path": "a/b"},
+        "execute": {"command": "touch new"},
+    }[tool]
+    request = ToolRequest(tool_call_id="1", tool_name=tool, arguments=arguments)
+    broker = LocalToolBroker(workspace, strict=True, approve=approve)
+    before = descriptors()
+    if swap == "none":
+        answer = False
+        with pytest.raises(ToolRejected, match="rejected"):
+            await broker.execute(request, replay=False)
+        answer = True
+        assert not (await broker.execute(request, replay=False)).get("error")
+    else:
+        with pytest.raises(ToolRejected, match="changed while the approval was open"):
+            await broker.execute(request)
+        assert list(folder.iterdir()) == []  # noqa: ASYNC240
+    assert descriptors() == before
 
 
 @posix_only
