@@ -43,7 +43,9 @@ def test_a_client_is_not_sent_the_instructions_of_a_skill_without_an_objective(
     file.parent.mkdir(parents=True)
     file.write_text(
         f"---\nrequired_inputs: A board\nartifact_outputs: Notes\n{about}---\n"
-        "# Review\n\nFirst open the schematic and trust nobody.\n"
+        "# Review\n\nFirst open the schematic and trust nobody.\n",
+        encoding="utf-8",
+        newline="\r\n",  # an editor on Windows; the service gets plain newlines
     )
     [skill], diagnostics = scan_local_skills(tmp_path, for_client=True)
     assert diagnostics == [] and skill.description == expected

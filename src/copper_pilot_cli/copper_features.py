@@ -13,7 +13,7 @@ import yaml
 from copper_pilot_cli.copper_auth import DeviceCredential
 from copper_pilot_cli.copper_protocol import PlanContext, PlanTodo
 from copper_pilot_cli.copper_widgets import CompletionEntry
-from copper_pilot_cli.pinned_files import read_bytes
+from copper_pilot_cli.pinned_files import as_text, read_bytes
 
 MAX_LOCAL_SKILLS = 32
 MAX_SKILL_BYTES = 64 * 1024
@@ -120,7 +120,7 @@ def scan_local_skills(
             if real.stat().st_size > MAX_SKILL_BYTES:
                 diagnostics.append(f"Ignored oversized local skill: {identifier}")
                 continue
-            text = read_bytes(real).decode("utf-8")
+            text = as_text(read_bytes(real))
         except (OSError, UnicodeDecodeError):
             diagnostics.append(f"Unreadable local skill: {identifier}")
             continue
