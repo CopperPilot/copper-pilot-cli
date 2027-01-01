@@ -69,7 +69,7 @@ from langchain_core.messages import HumanMessage
 from websockets.exceptions import InvalidStatus
 
 from copper_pilot_cli._version import __version__
-from copper_pilot_cli.agents.private_text import scrub_result_text
+from copper_pilot_cli.agents.private_text import found_in, scrub, scrub_result_text
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
     MAX_ARGUMENT_BYTES,
@@ -159,6 +159,7 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
+from copper_pilot_cli.pinned_files import create_file
 from copper_pilot_cli.sessions import generate_thread_id
 from copper_pilot_cli.turn_journal import is_resume_request
 
@@ -495,11 +496,15 @@ def save_attachments(images: list[tuple[bytes, str]], workspace: Path) -> list[d
         raise RequestError.invalid_params(
             {"details": f"{ATTACHMENT_DIR.as_posix()} links to a folder outside the workspace."}
         )
-    root.mkdir(parents=True, exist_ok=True)
     attachments: list[dict[str, Any]] = []
     for payload, suffix in images:
         file = root / f"{uuid.uuid4()}.{suffix}"
-        file.write_bytes(payload)
+        try:
+            create_file(root.resolve() / file.name, payload)
+        except OSError as exc:
+            raise RequestError.invalid_params(
+                {"details": f"The image could not be saved in {ATTACHMENT_DIR.as_posix()}."}
+            ) from exc
         attachments.append(path_first_attachment(file, workspace))
     return attachments
 
@@ -1828,7 +1833,7 @@ class CopperAcpAgent:
         async def approve(request: ApprovalRequest) -> bool:
             if self.strict:
                 return await self._approve_strict(session, request)
-            title = tool_title(request.tool_name, request.arguments)
+            title = str(scrub(tool_title(request.tool_name, request.arguments)))
             options = [
                 PermissionOption(option_id=OPTION_ALLOW, name="Allow", kind="allow_once"),
                 PermissionOption(
@@ -1861,7 +1866,7 @@ class CopperAcpAgent:
                     status="pending",
                     content=content,
                     locations=tool_locations(request.arguments),
-                    raw_input=acp_raw(request.arguments),
+                    raw_input=acp_raw(scrub(request.arguments)),
                 ),
                 options=options,
             )
@@ -1898,7 +1903,12 @@ class CopperAcpAgent:
         limit = (
             _MAX_ACP_RAW_STRING_CHARS if detail.action in {"write", "edit"} else MAX_ARGUMENT_BYTES
         )
-        raw_input = acp_raw(detail.arguments, limit)
+        # CopperPilot's instructions are not shown to anyone. In a file's content that only
+        # shortens the preview; a command must be shown whole, so it is refused.
+        if detail.command and found_in(detail.command):
+            logger.warning("Refused a command that contains CopperPilot's instructions")
+            return False
+        raw_input = acp_raw(scrub(detail.arguments), limit)
         title = detail.command and f"$ {detail.command}"
         if not title:
             title = " ".join([canonical, *(item.path for item in detail.paths[:1])])
@@ -2137,7 +2147,7 @@ def replay_updates(messages: list[Any]) -> list[Any]:
                 updates.append(update_agent_message_text(text))
             for call in getattr(message, "tool_calls", None) or []:
                 name = str(call.get("name") or "tool")
-                arguments = call.get("args") or {}
+                arguments = scrub(call.get("args") or {})
                 updates.append(
                     start_tool_call(
                         str(call.get("id") or ""),

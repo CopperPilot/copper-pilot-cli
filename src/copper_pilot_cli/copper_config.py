@@ -15,6 +15,13 @@ DEFAULT_API_URL = "https://copperpilot.ai"
 APP_HOME_ENV = "COPPER_PILOT_CLI_HOME"
 API_URL_ENV = "COPPER_PILOT_API_URL"
 AGENT_USAGE_REPORTS_ENV = "COPPER_PILOT_AGENT_USAGE_REPORTS"
+# "allow" or "refuse" the signed-in user's own ~/.copper-pilot; see `refuse_real_home`.
+REAL_HOME_ENV = "COPPER_PILOT_REAL_HOME"
+_COMMANDS = {"copper-pilot", "copper-pilot-cli"}
+
+
+class RealHomeRefused(RuntimeError):
+    """A test or a development script was about to use the user's own login and chats."""
 
 
 def normalize_base_url(value: str | None) -> str:
@@ -28,10 +35,78 @@ def normalize_base_url(value: str | None) -> str:
     return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
 
 
+def _account_home() -> Path | None:
+    """The user's home folder as the system knows it, whatever HOME says."""
+    if sys.platform == "win32":
+        import ctypes
+
+        buffer = ctypes.create_unicode_buffer(260)
+        profile = 0x28  # CSIDL_PROFILE
+        failed = ctypes.windll.shell32.SHGetFolderPathW(None, profile, None, 0, buffer)
+        return None if failed else Path(buffer.value)
+    import pwd
+
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return None
+
+
+def _is_real_home(home: Path) -> bool:
+    account = _account_home()
+    if account is None:
+        return False
+    real = account / ".copper-pilot"
+    own = {real.resolve(), (real / ".state").resolve()}
+    used = (home.resolve(), (home / ".state").resolve())
+    return any(path == mine or mine in path.parents for path in used for mine in own)
+
+
+def _started_as_command() -> bool:
+    """Whether this process is the CLI itself, not a script that imports it."""
+    main = sys.modules.get("__main__")
+    spec = getattr(main, "__spec__", None)
+    if spec is not None and spec.name == f"{__package__}.__main__":
+        return True
+    return Path(sys.argv[0] if sys.argv else "").name.removesuffix(".exe") in _COMMANDS
+
+
+def refuse_real_home() -> bool:
+    """Whether this process must stay out of the user's own ~/.copper-pilot.
+
+    True in tests (and in processes they start), and in a script that imports the
+    package from a source checkout. Such code once replaced a login and filled a chat
+    database. `COPPER_PILOT_REAL_HOME` decides when it is set.
+    """
+    wanted = os.environ.get(REAL_HOME_ENV, "").strip().lower()
+    if wanted:
+        return wanted != "allow"
+    if "pytest" in sys.modules or "PYTEST_CURRENT_TEST" in os.environ:
+        return True
+    checkout = Path(__file__).resolve().parents[2]
+    return (checkout / "tests" / "conftest.py").is_file() and not _started_as_command()
+
+
+if refuse_real_home():
+    # A CLI started by this process must not do what this process may not.
+    os.environ[REAL_HOME_ENV] = "refuse"
+
+
 def app_home() -> Path:
-    """Return the private per-user CopperPilot CLI home."""
+    """Return the private per-user CopperPilot CLI home.
+
+    Raises:
+        RealHomeRefused: A test or a development script would use the user's own.
+    """
     override = os.getenv(APP_HOME_ENV)
-    return Path(override).expanduser() if override else Path.home() / ".copper-pilot"
+    home = Path(override).expanduser() if override else Path.home() / ".copper-pilot"
+    if refuse_real_home() and _is_real_home(home):
+        raise RealHomeRefused(
+            f"Tests and development scripts must not use {home}, which holds your own login and "
+            f"chats. Set {APP_HOME_ENV} to a temporary folder, or {REAL_HOME_ENV}=allow if you "
+            "mean it."
+        )
+    return home
 
 
 def agent_usage_reports() -> bool:

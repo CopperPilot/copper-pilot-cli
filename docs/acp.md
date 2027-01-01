@@ -35,6 +35,9 @@ The agent advertises what it supports in `initialize`:
 copper-pilot acp [--approval auto|manual] [--no-agent-usage-reports]
 ```
 
+`auth …` after these options (`copper-pilot acp --approval manual auth login`) runs the sign-in
+command, for clients that append the arguments of a terminal login method to the agent command.
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `--approval auto` | yes | Routine writes and ordinary commands run without asking |
@@ -55,9 +58,12 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    any answer that was not offered counts as reject.
 3. One answer covers one call. Nothing is remembered.
 4. Paths are canonical and absolute and the command is complete. A request over the limits in
-   `approval` is refused and never sent; it is never shortened.
+   `approval` is refused and never sent; it is never shortened. `maxArgumentBytes` holds for every
+   tool and counts all arguments except the file content of a write.
 5. Right before the action runs, the CLI resolves the paths again and compares each target with
    what you were shown. If one changed, the call is refused and the agent is told to try again.
+   The write or read then opens the path you were shown, follows no link on the way, and compares
+   the content once more on the open file. On Windows this is checked right after opening.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
 
 ```json
@@ -117,8 +123,10 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
   Where a tool result would carry them, updates, the saved chat and handoffs say
-  `[CopperPilot instructions not shown]` instead. What the agent writes in its own words, and what
-  it keeps in its own files, is not filtered.
+  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
+  request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
+  command that contains them cannot be shown whole, so it is refused. What the agent writes in its
+  own words, and what it keeps in its own files, is not filtered.
 
 ## Login, account and usage
 

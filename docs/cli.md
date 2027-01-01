@@ -708,7 +708,7 @@ with a window or weekly reset time in local time (`It resets at 3:20 AM (in 2h 2
 |---------|----------|
 | Production API | `https://copperpilot.ai` |
 | Development API | `COPPER_PILOT_API_URL` |
-| CLI home | `COPPER_PILOT_CLI_HOME` or `~/.copper-pilot` |
+| CLI home | `COPPER_PILOT_CLI_HOME` or `~/.copper-pilot` (refused in tests and development scripts, see [CONTRIBUTING](../CONTRIBUTING.md)) |
 | Idle bound between frames | `COPPER_PILOT_IDLE_TIMEOUT_SECONDS` (default 330; `0` waits forever) |
 | Structured turn resume | `COPPER_PILOT_TURN_RESUME` (default on; `0` uses the stitched-transcript fallback) |
 | Token reports of your own agent | `COPPER_PILOT_AGENT_USAGE_REPORTS` (default on; `0` turns them off) |

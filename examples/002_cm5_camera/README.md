@@ -189,7 +189,7 @@ assert leftover == 0, f"{leftover} unconnected items remain"
 ![Built CM5 camera PCB](cm5_camera/cm5_camera.png)
 
 ```console
-python examples/002_cm5_camera/main.py
+COPPER_PILOT_REAL_HOME=allow python examples/002_cm5_camera/main.py
 ```
 
 Python 3.11+, `pip install -e .`, `copper-pilot auth login`, and KiCad 10 on `PATH`.
