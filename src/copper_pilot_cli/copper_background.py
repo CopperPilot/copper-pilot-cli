@@ -190,7 +190,7 @@ class BackgroundProcessManager:
 
     def __init__(self, trees: ProcessTrees | None = None) -> None:
         self._tasks: dict[str, BackgroundTask] = {}
-        # Set when no command may outlive its chat (ACP): every command is tracked then,
+        # Set when no command may outlive its chat (``copper_acp``): all are tracked then,
         # with the programs it leaves running. Brokers of one chat share it.
         self.trees = trees
 
@@ -275,7 +275,14 @@ def _report_end(
     process: asyncio.subprocess.Process, trees: ProcessTrees, tree: ProcessTree
 ) -> None:
     async def wait() -> None:
-        await process.wait()
+        # ``wait`` also waits for the output to close, which a program left behind can
+        # hold open for long. The number of the process is free before that.
+        over = asyncio.create_task(process.wait())
+        try:
+            while process.returncode is None:
+                await asyncio.wait({over}, timeout=0.5)
+        finally:
+            over.cancel()
         trees.ended(tree)
 
     task = asyncio.create_task(wait())
@@ -341,7 +348,8 @@ async def run_shell(
         # Open while anything the command left running still has it.
         await reader
     except asyncio.CancelledError:
-        await _end(process, tree)
+        if tree is not None:
+            await _end(process, tree)
         raise
     output = buffer.text()
     if buffer.exceeded:

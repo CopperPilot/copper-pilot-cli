@@ -102,8 +102,8 @@ class BridgeBroker:
                 routine_kicad_writes=True,
                 strict=parent.strict,
             )
-            # One list per chat, so that closing it ends these commands too.
-            self._broker.background = parent.background
+            if parent.one_background:
+                self._broker.background = parent.background
             self._key = key
         return self._broker
 

@@ -32,7 +32,7 @@ The agent advertises what it supports in `initialize`:
 Features that change what an existing client sees wait until the client asks for them:
 
 ```json
-{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1, "providers": 1}}}}
+{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1, "providers": 1, "commands": 1}}}}
 ```
 
 - A missing key means the feature is not there. Ignore keys you do not know.
@@ -55,8 +55,9 @@ command, for clients that append the arguments of a terminal login method to the
 | `COPPER_PILOT_CLI_HOME` | `~/.copper-pilot` | Login, chats and logs |
 | `COPPER_PILOT_ACP_COMMAND` | unset | JSON argument array that starts the `acp` (custom) provider |
 
-Closing stdin ends the process: running turns are cancelled and everything a chat started ends, as with
-[`session/close`](#sessions). The same happens when the process is killed.
+Closing stdin ends the process: running turns are cancelled and local agents end. Commands that run in
+the background end too with `--approval manual` or the `commands` opt-in; see
+[Commands](#commands-of-a-chat).
 
 ## Strict approvals
 
@@ -250,10 +251,17 @@ other process dies, the chat is free again at once.
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
 
-**`session/close`** `{sessionId}` cancels a running turn, stops the chat's background commands and
+**`session/close`** `{sessionId}` cancels a running turn, stops the agent's background commands and
 its provider process, and forgets the session in this process. The saved chat stays.
 
-**Commands end with the chat.** That covers commands in the background, programs a finished command left
+<a id="commands-of-a-chat"></a>
+**Commands end with the chat** with `--approval manual`, or in Auto when the client opts in with
+`"commands": 1`. Without either, as before, only `session/cancel` and `session/close` end commands, and
+only the background commands of the CopperPilot agent itself: the end of stdin or of the process leaves
+them running, and programs that a finished command left running are never ended. A client that owns its
+chats should opt in.
+
+With it, the end of a chat covers commands in the background, programs a finished command left
 running (`server &`), and the ones a local agent or a subagent started. It holds for `session/close`, for
 the end of stdin and when `copper-pilot acp` itself is killed (POSIX: process groups and a small
 `/bin/sh` that waits for our end; Windows: job objects). Two limits on POSIX: a command that

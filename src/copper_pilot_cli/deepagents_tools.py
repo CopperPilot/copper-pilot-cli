@@ -545,6 +545,8 @@ class LocalToolBroker:
         # batch of edits to one file does not invalidate its own approvals.
         self._strict_write_lock = asyncio.Lock()
         self.background = BackgroundProcessManager()
+        # One list for the chat and its local agent, so that both end together.
+        self.one_background = False
         self.foreground_seconds = DEFAULT_FOREGROUND_SECONDS
         self._middleware: FilesystemMiddleware[Any, Any] | None = None
         self._native_backend: LocalShellBackend | None = None

@@ -695,6 +695,8 @@ UNFINISHED_META_KEY = META_KEY
 
 # Features a client turns on in ``clientCapabilities._meta.copperpilot``.
 SESSIONS_FEATURE = "sessions"
+# Everything a chat started ends with it. Always so in the strict profile.
+COMMANDS_FEATURE = "commands"
 
 
 def client_features(capabilities: Any) -> frozenset[str]:
@@ -1130,13 +1132,16 @@ class CopperAcpAgent:
         return session.agents
 
     async def aclose(self) -> None:
-        """End every session with its turn, commands and local agents (stdin has closed)."""
+        """Stdin has closed: end every session with its turn, commands and local agents.
+
+        Without ``_commands_end`` only the local agents end here. Commands go on, as they
+        always did.
+        """
         sessions = list(self.sessions.values())
+        end = self._end_session if self._commands_end else self._end_agents
         try:
             async with asyncio.timeout(_EXIT_TIMEOUT_SECONDS):
-                await asyncio.gather(
-                    *(self._end_session(item) for item in sessions), return_exceptions=True
-                )
+                await asyncio.gather(*(end(item) for item in sessions), return_exceptions=True)
         except TimeoutError:
             logger.warning("A session did not end in time; its commands are ended now")
         finally:
@@ -1206,8 +1211,15 @@ class CopperAcpAgent:
             always_allow_dangerous_shell_commands=dangerous_shell,
             strict=self.strict,
         )
-        broker.background.trees = ProcessTrees()
+        if self._commands_end:
+            broker.background.trees = ProcessTrees()
+            broker.one_background = True
         return broker
+
+    @property
+    def _commands_end(self) -> bool:
+        """Whether nothing a chat started may outlive it."""
+        return self.strict or self._opted_in(COMMANDS_FEATURE)
 
     def _register(
         self,
@@ -1269,6 +1281,7 @@ class CopperAcpAgent:
                         "privacy": {"version": 1, "agentUsageReports": agent_usage_reports()},
                         SESSIONS_FEATURE: {"version": 1},
                         PROVIDERS_FEATURE: {"version": 1},
+                        COMMANDS_FEATURE: {"version": 1},
                     }
                 },
             ),
@@ -1383,8 +1396,8 @@ class CopperAcpAgent:
             ),
             login=login_id(credential),
         )
-        if running is not None:
-            session.broker.background = running  # the chat's commands go on
+        if running is not None and session.broker.one_background:
+            session.broker.background = running  # the chat still ends them
         for update in replay_updates(messages):
             await self.conn.session_update(session_id=session_id, update=update)
         if current_compaction(values) is not None:
@@ -1580,6 +1593,15 @@ class CopperAcpAgent:
             await session.agents.aclose()  # politely first; what is left is ended below
         await session.broker.close()
         self.sessions.pop(session.session_id, None)
+
+    @staticmethod
+    async def _end_agents(session: AcpSession) -> None:
+        if session.agents is None:
+            return
+        if session.turn is not None:
+            session.turn.cancel()
+            await asyncio.wait({session.turn}, timeout=_CLOSE_TIMEOUT_SECONDS)
+        await session.agents.aclose()
 
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: Any
