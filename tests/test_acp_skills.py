@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from acp.helpers import text_block
 from test_acp_providers import LocalAgent, connect, local  # noqa: F401 - a fixture
@@ -235,6 +236,20 @@ async def test_a_local_agent_is_told_where_the_instructions_are(tmp_path: Path) 
     agent.conn.updates.clear()
     await agent.load_session(cwd=str(tmp_path), session_id=session)
     assert "load_server_skill" not in repr(agent.conn.updates), "the note is not saved"
+
+
+async def test_an_invalid_login_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refuse(*_args: Any) -> Any:
+        request = httpx.Request("POST", "https://example.test")
+        raise httpx.HTTPStatusError(
+            "401", request=request, response=httpx.Response(401, request=request)
+        )
+
+    monkeypatch.setattr(acp_skills, "resolve_skill_manifest", refuse)
+    agent = await connect("skills")
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    found = await listed(agent, session)
+    assert found["complete"] is False and "login" in found["diagnostics"][0]
 
 
 def test_skill_files_outside_the_project_or_unreadable_are_skipped(tmp_path: Path) -> None:
