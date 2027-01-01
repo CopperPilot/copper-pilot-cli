@@ -157,6 +157,7 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
+from copper_pilot_cli.pinned_files import create_file
 from copper_pilot_cli.sessions import generate_thread_id
 from copper_pilot_cli.turn_journal import is_resume_request
 
@@ -493,11 +494,15 @@ def save_attachments(images: list[tuple[bytes, str]], workspace: Path) -> list[d
         raise RequestError.invalid_params(
             {"details": f"{ATTACHMENT_DIR.as_posix()} links to a folder outside the workspace."}
         )
-    root.mkdir(parents=True, exist_ok=True)
     attachments: list[dict[str, Any]] = []
     for payload, suffix in images:
         file = root / f"{uuid.uuid4()}.{suffix}"
-        file.write_bytes(payload)
+        try:
+            create_file(root.resolve() / file.name, payload)
+        except OSError as exc:
+            raise RequestError.invalid_params(
+                {"details": f"The image could not be saved in {ATTACHMENT_DIR.as_posix()}."}
+            ) from exc
         attachments.append(path_first_attachment(file, workspace))
     return attachments
 
