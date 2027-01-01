@@ -23,7 +23,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from copper_pilot_cli._version import __version__
-from copper_pilot_cli.hosted_text import Mark, clip_marks, render
+from copper_pilot_cli.hosted_text import HostedText, Mark, clean, to_markdown
 from copper_pilot_cli.tool_batch import (
     PARALLEL_TOOL_REQUESTS_CAPABILITY,
     parallel_tools_enabled,
@@ -61,7 +61,6 @@ TOOL_REQUEST_FIELDS = ("tool_request", "tool_requests")
 MAX_STATUS_BYTES = 16 * 1024
 # The answer itself can be long (a validate review's findings JSON easily
 # passes 16 KB) and the hosted side may send it as one frame.
-MAX_RESPONSE_TEXT_BYTES = 1024 * 1024
 IDLE_FRAME_TIMEOUT_ENV = "COPPER_PILOT_IDLE_TIMEOUT_SECONDS"
 # Longer than the hosted service's 300 s hard quiet timeout, so the server
 # always reports a stalled turn before the client gives up on it.
@@ -439,6 +438,8 @@ class CopperEvent:
     resume_attempt: int | None = None
     # Where a hosted text or status has status lines and the output of the service's tools.
     marks: tuple[Mark, ...] = ()
+    # A status from the response as it is written: the text that follows holds it again.
+    preview: bool = False
 
 
 _DATA_URI = re.compile(r"data:([^;,]+)?(?:;[^,]*)?,([A-Za-z0-9+/=\\s]+)")
@@ -585,15 +586,9 @@ def websocket_url(base_url: str, *, agentic: bool = True) -> str:
 
 
 def sanitize_status(value: str, limit: int = MAX_STATUS_BYTES) -> str:
-    """Hosted text as bounded Markdown that is safe to print; its HTML is converted."""
-    return marked_text(value, limit)[0]
-
-
-def marked_text(value: str, limit: int = MAX_STATUS_BYTES) -> tuple[str, tuple[Mark, ...]]:
-    """``sanitize_status``, and where the status lines and tool panels are in it."""
-    full, marks = render(value)
-    text = _truncate_utf8(full, limit)
-    return text, clip_marks(marks, len(full), len(text)) if text != full else marks
+    """Convert hosted status HTML to bounded terminal-safe plain markdown."""
+    tags = re.search(r"</?[A-Za-z][^>]*>", value)
+    return _truncate_utf8(to_markdown(value) if tags else clean(value).strip(), limit)
 
 
 def usage_reset_time(frame: dict[str, Any]) -> str | None:
@@ -968,6 +963,7 @@ class HostedChatClient:
             try:
                 frame_count = 0
                 stream_bytes = 0
+                answer, preview = HostedText(), HostedText(block_bytes=MAX_STATUS_BYTES)
                 # Extra quiet time while the server waits for provider capacity.
                 capacity_hold = 0.0
                 while not saw_final:
@@ -1038,8 +1034,11 @@ class HostedChatClient:
                         "sequence": response.sequence,
                         "resume_attempt": response.resume_attempt,
                     }
-                    if response.response and not _echoes_resumable_error(frame_type, response):
-                        text, marks = marked_text(response.response, MAX_RESPONSE_TEXT_BYTES)
+                    echo = _echoes_resumable_error(frame_type, response)
+                    text, marks = answer.feed(
+                        "" if echo else response.response or "", final=frame_type == "final"
+                    )
+                    if text:
                         yield CopperEvent(EventKind.TEXT, text, marks=marks, **metadata)
                     if response.reasoning_update:
                         yield CopperEvent(
@@ -1051,8 +1050,13 @@ class HostedChatClient:
                             **metadata,
                         )
                     if response.status_update:
-                        text, marks = marked_text(response.status_update)
-                        yield CopperEvent(EventKind.STATUS, text, marks=marks, **metadata)
+                        text, marks = preview.feed(response.status_update)
+                        if not marks:
+                            text = _truncate_utf8(text, MAX_STATUS_BYTES)
+                        if text:
+                            yield CopperEvent(
+                                EventKind.STATUS, text, marks=marks, preview=True, **metadata
+                            )
                     hold = capacity_hold_seconds(response.status_event)
                     if hold != capacity_hold:
                         if hold:

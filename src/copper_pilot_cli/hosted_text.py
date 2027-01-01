@@ -1,61 +1,81 @@
-"""The text of a hosted frame as Markdown, and which parts of it are not the answer.
+"""Takes a hosted response apart: the answer, and what the service put between it.
 
-The service writes three things into one string: the answer in Markdown, status lines
-(``<p class="tool-call">``) and the output of its own tools in panels
-(``<details class='tool-call'>``). Only the HTML is converted here. The Markdown around it
-stays as it was written: net names, tables and code must not be escaped or reflowed.
+The service writes its own HTML into the same string as the answer: status lines, the
+output of its tools in panels, and pictures. Each has one exact form (``_BLOCKS``). Only
+these, outside code, are taken out and converted. All the rest is the answer and stays as
+the agent wrote it: net names, tables, code and the HTML it may contain.
 
-``Mark`` says where the converted status lines and panels are, for clients that show them
-apart from the answer. The text itself keeps them, as the model reads them in the history.
+``HostedText`` does this for a response in any number of pieces, with the same result.
+The live turn, the saved chat and its replay all use what it says about the response. The
+saved text keeps the panels, as the model reads them in the history; ``Mark`` says where
+they are, for clients that show them apart from the answer.
 """
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, NamedTuple
 
 from markdownify import markdownify
 
 # ``AIMessage.additional_kwargs``: the marks of the message's content.
 MARKS_KEY = "copper_marks"
+# The answer and everything else have a budget of their own, in bytes.
+MAX_TEXT_BYTES = 1024 * 1024
 # The service reports its own failures in a panel of this title. That is for the user to
 # read, not the output of a tool.
 _ERROR_TITLE = "Error"
+# More than any client is shown of one.
+_SHORT_PANEL_CHARS = 8_000
 
 _TERMINAL_ESCAPE = re.compile(r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
-_HOSTED = re.compile(r"<(details|p)\b[^>]*\bclass=(['\"])tool-call\2[^>]*>", re.IGNORECASE)
-_SUMMARY = re.compile(r"<summary\b[^>]*>(.*?)</summary>", re.IGNORECASE | re.DOTALL)
+_SCRIPT = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_FENCE = re.compile(r"[ \t]*(`{3,}(?=[^`]*$)|~{3,})")
+# The beginning of a line that may still become one.
+_MAYBE_FENCE = re.compile(r"[ \t]*(`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)?")
 
+
+class _Block(NamedTuple):
+    opening: str
+    closing: str
+    title: bool = False
+    # Status lines and panels always begin a line; a picture may follow any text.
+    begins_line: bool = True
+
+
+_PANEL = (
+    "<details class='tool-call'><summary class='tool-call' style='font-size: 0.8em; color: grey;'>"
+)
 _BLOCKS = (
-    "article|blockquote|center|dd|details|div|dl|dt|figure|footer|form|h[1-6]|header|li|main|nav|"
-    "ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul"
-)
-_INLINE = (
-    "a|abbr|b|big|cite|code|del|dfn|em|font|i|ins|kbd|label|mark|q|s|samp|small|span|strike|"
-    "strong|sub|sup|tt|u|var"
-)
-# What is left alone comes first: fenced code (an open fence runs to the end) and code spans.
-_PART = re.compile(
-    r"(?P<code>^[ \t]*(?P<fence>`{3,}|~{3,})[^`\n]*(?:\n.*?(?:^[ \t]*(?P=fence)[`~]*[ \t]*$|\Z)|\Z)"
-    r"|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)(?P=ticks)(?!`))"
-    r"|<(?P<drop>script|style)\b[^>]*>.*?</(?P=drop)\s*>"
-    r"|<(?P<void>br|hr|img)(?=[\s/>])[^>]*>\n?"
-    rf"|<(?P<block>{_BLOCKS})(?=[\s/>])[^>]*>"
-    rf"|<(?P<inline>{_INLINE})(?=[\s/>])[^>]*>",
-    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+    _Block('<p class="tool-call" style="font-size: 0.8em; color: grey;">', "</p>"),
+    _Block(_PANEL, "</details>", title=True),
+    _Block(
+        '<div style="text-align: center; padding: 10px;">\n  <img src="data:',
+        "</div>",
+        begins_line=False,
+    ),
+    _Block(
+        '<div style="overflow-x: auto; white-space: nowrap; padding: 10px; '
+        'border-radius: 5px; margin: 10px 0;">\n  <a href="',
+        "</div>",
+        begins_line=False,
+    ),
 )
 
 
 @dataclass(frozen=True, slots=True)
 class Mark:
-    """``text[start:end]`` is a status line, or with a title the output of a tool."""
+    """``text[start:end]`` is not the answer; with a title it is the output of a tool."""
 
     start: int
     end: int
     title: str | None = None
+    # Panels: the same for the same output, in a preview and in the final response.
+    key: str = ""
 
 
 def clean(text: str) -> str:
@@ -64,186 +84,285 @@ def clean(text: str) -> str:
     return "".join(character for character in text if character in "\n\t" or ord(character) >= 32)
 
 
-def _converted(source: str, *, inline: bool = False) -> str:
-    source = re.sub(
-        r"<(script|style)\b[^>]*>.*?</\1\s*>", "", source, flags=re.IGNORECASE | re.DOTALL
+def to_markdown(source: str) -> str:
+    """HTML as Markdown that is safe to print."""
+    converted = markdownify(
+        _SCRIPT.sub("", source), escape_asterisks=False, escape_underscores=False
     )
-    text = markdownify(
-        source,
-        escape_asterisks=False,
-        escape_underscores=False,
-        strip_document=None if inline else "strip",
-    )
-    return clean(text) if inline else clean(text).strip()
+    return clean(converted).strip()
 
 
-def _closed(text: str, tag: str, start: int, end: int) -> int | None:
-    """Where the element whose opening tag ends at ``start`` is over."""
-    depth = 1
-    for found in re.compile(rf"<(/?){tag}(?=[\s/>])[^>]*>", re.IGNORECASE).finditer(
-        text, start, end
-    ):
-        depth += -1 if found[1] else 1
-        if not depth:
-            return found.end()
-    return None
+def clip(text: str, limit: int) -> str:
+    """At most ``limit`` bytes of UTF-8, and a note when that is not all."""
+    if len(text) * 4 <= limit or len(data := text.encode()) <= limit:
+        return text
+    cut = data[: max(0, limit)].decode(errors="ignore")
+    return f"{cut}\n[truncated]" if cut else ""
 
 
-class _Writer:
-    def __init__(self) -> None:
-        self.text = ""
-        self.marks: list[Mark] = []
-        self._apart = False
+class HostedText:
+    """One response, fed in pieces; what comes back only ever grows."""
 
-    def write(self, text: str) -> None:
-        if self._apart:
-            text = text.lstrip("\n") if text.strip() else ""
-            if not text:
-                return
-            self.text += "\n\n"
-            self._apart = False
-        self.text += text
+    def __init__(self, *, block_bytes: int = MAX_TEXT_BYTES) -> None:
+        self._block_bytes = block_bytes
+        self._left = {"answer": MAX_TEXT_BYTES, "blocks": MAX_TEXT_BYTES}
+        self._held = ""  # cannot be decided on yet
+        self._fence = ""  # of the code block that is open
+        self._line_begins = True
+        self._blank = ""  # from the last line break: only written when something follows
+        self._started = self._answered = self._after_block = False
+        self._text = ""
+        self._marks: list[Mark] = []
 
-    def block(self, text: str, title: str | None = None, *, mark: bool = False) -> None:
-        """A paragraph of its own."""
-        if not text:
+    def feed(self, value: str, *, final: bool = False) -> tuple[str, tuple[Mark, ...]]:
+        """What can be written now. With ``final``, that is all the rest."""
+        text = self._held + clean(value)
+        self._held = text[self._take(text, final) :]
+        written, marks = self._text, tuple(self._marks)
+        self._text, self._marks = "", []
+        return written, marks
+
+    # --------------------------------------------------------------- reading
+
+    def _take(self, text: str, final: bool) -> int:  # noqa: FBT001
+        at = 0
+        while at < len(text):
+            begins = self._line_begins
+            newline = text.find("\n", at)
+            whole = newline >= 0 or final
+            end = newline + 1 if newline >= 0 else len(text)
+            line = text[at:end].rstrip("\n")
+            if self._fence:
+                if begins and self._opens(text, at, final) is not None:
+                    # An example in the code, or the code was never finished: that is only
+                    # known once the code block ends.
+                    after = self._fence_end(text, at, final)
+                    if after is None and not final:
+                        return at
+                    if after is None:
+                        self._fence = ""
+                        continue
+                    self._answer(text[at:after])
+                    self._fence = ""
+                    at = after
+                    continue
+                if begins and not whole and not line.strip(" \t" + self._fence[0]):
+                    return at
+                if begins and self._closes(line):
+                    self._fence = ""
+            else:
+                found = self._block(text, at, end, final, begins=begins)
+                if found is not None:
+                    start, block = found
+                    if start > at:
+                        self._answer(text[at:start])
+                        self._line_begins = False
+                    if block is None:
+                        return start
+                    close = self._block_end(text, start, block, final)
+                    if close is None:
+                        return start
+                    self._write_block(text[start:close], block)
+                    at = close
+                    # The line break after a block belongs to it.
+                    self._line_begins = True
+                    continue
+                if begins and not whole and _MAYBE_FENCE.fullmatch(line):
+                    return at
+                fence = _FENCE.match(line) if begins else None
+                if fence is not None:
+                    self._fence = fence[1]
+            self._answer(text[at:end])
+            self._line_begins = newline >= 0
+            at = end
+        return at
+
+    def _opens(self, text: str, at: int, final: bool) -> _Block | None:  # noqa: FBT001
+        """The block that begins here, or may when more arrives."""
+        for block in _BLOCKS:
+            if text.startswith(block.opening, at) or (
+                not final
+                and len(text) - at < len(block.opening)
+                and block.opening.startswith(text[at:])
+            ):
+                return block
+        return None
+
+    def _block(
+        self, text: str, at: int, end: int, final: bool, *, begins: bool
+    ) -> tuple[int, _Block | None] | None:
+        """Where a block begins in this line, and which; None for it may be one."""
+        start = text.find("<", at, end)
+        while start >= 0:
+            block = self._opens(text, start, final)
+            if block is not None and (not block.begins_line or (begins and start == at)):
+                return start, block if text.startswith(block.opening, start) else None
+            start = text.find("<", start + 1, end)
+        return None
+
+    def _block_end(self, text: str, start: int, block: _Block, final: bool) -> int | None:  # noqa: FBT001
+        at = start + len(block.opening)
+        while (close := text.find(block.closing, at)) >= 0:
+            at = close + len(block.closing)
+            # A panel is closed at the end of a line: its content may have such a tag too.
+            if not block.title or text.startswith("\n", at) or (final and at == len(text)):
+                return at
+        return len(text) if final else None
+
+    def _closes(self, line: str) -> bool:
+        line = line.strip(" \t")
+        return len(line) >= len(self._fence) and not line.strip(self._fence[0])
+
+    def _fence_end(self, text: str, at: int, final: bool) -> int | None:  # noqa: FBT001
+        while at < len(text):
+            newline = text.find("\n", at)
+            if newline < 0 and not final:
+                return None
+            end = newline + 1 if newline >= 0 else len(text)
+            if self._closes(text[at:end].rstrip("\n")):
+                return end
+            at = end
+        return None
+
+    # --------------------------------------------------------------- writing
+
+    def _mark(self, text: str, title: str | None = None, key: str = "") -> None:
+        self._marks.append(Mark(len(self._text), len(self._text) + len(text), title, key))
+        self._text += text
+
+    def _answer(self, text: str) -> None:
+        text = self._blank + text
+        end = len(text.rstrip())
+        fresh = not self._started or self._after_block
+        newline = end if fresh and not end else text.find("\n", end)
+        body, self._blank = (text, "") if newline < 0 else (text[:newline], text[newline:])
+        if not body:
             return
-        # Never into the last mark: marked text has no newline at its end.
-        self.text = self.text.rstrip("\n")
-        if self.text:
-            self.text += "\n\n"
-        if mark:
-            self.marks.append(Mark(len(self.text), len(self.text) + len(text), title))
-        self.text += text
-        self._apart = True
+        if fresh:
+            # Blank lines go, or one takes their place; the first line stays as it is.
+            lead = body[: len(body) - len(body.lstrip())]
+            body = body[lead.rfind("\n") + 1 :]
+        body = clip(body, self._left["answer"])
+        if not body:
+            return
+        if self._after_block and self._answered:
+            self._text += "\n\n"
+        elif self._after_block:
+            self._mark("\n\n")
+        self._left["answer"] -= len(body.encode())
+        self._text += body
+        self._started = self._answered = True
+        self._after_block = False
 
-
-def _markdown(text: str, out: _Writer) -> None:
-    """Markdown with some HTML in it: only elements that are whole are converted."""
-    at = 0
-    while (found := _PART.search(text, at)) is not None:
-        begin, end = found.span()
-        if found["code"] is not None:
-            out.write(text[at:end])
-        elif found["drop"] is not None:
-            out.write(text[at:begin])
-        elif found["void"] is not None:
-            line = text.rfind("\n", 0, begin) + 1
-            if text[line:begin].lstrip().startswith("|"):
-                out.write(text[at:end])  # the only way to break a line in a table
-            else:
-                out.write(text[at:begin])
-                kind = found["void"].lower()
-                if kind == "br":
-                    out.write("  \n")
-                elif kind == "hr":
-                    out.block("---")
-                else:
-                    out.write(_converted(found[0], inline=True) + "\n" * found[0].endswith("\n"))
+    def _write_block(self, source: str, block: _Block) -> None:
+        self._blank = ""
+        title = None
+        body = source
+        if block.title:
+            name, _, body = source.removeprefix(block.opening).partition("</summary>")
+            title = " ".join(html.unescape(name).split())
+            body = body.removesuffix(block.closing)
+        body = to_markdown(body)
+        # A picture is part of the answer, and worth nothing in part.
+        limit = min(self._block_bytes, self._left["blocks"])
+        if not block.begins_line and len(body.encode()) > limit:
+            return
+        body = clip(body, limit)
+        self._left["blocks"] -= len(body.encode())
+        text = "\n\n".join(part for part in (title, body) if part)
+        if not text and title is None:
+            return
+        gap = "\n\n" if self._started else ""
+        if block.begins_line and title != _ERROR_TITLE:
+            key = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()[:12]
+            self._mark(gap + text, title, key if title is not None else "")
         else:
-            inline = found["inline"] is not None
-            paragraph = text.find("\n\n", end) if inline else -1
-            close = _closed(
-                text,
-                found["inline"] if inline else found["block"],
-                end,
-                len(text) if paragraph < 0 else paragraph,
-            )
-            if close is None:
-                out.write(text[at:end])  # a placeholder, a template argument, a stray tag
-            else:
-                out.write(text[at:begin])
-                end = close
-                if inline:
-                    out.write(_converted(text[begin:end], inline=True))
-                else:
-                    out.block(_converted(text[begin:end]))
-        at = end
-    out.write(text[at:])
-
-
-def _hosted(text: str, out: _Writer) -> None:
-    """Status lines and panels first: what is in them must not open or close anything."""
-    at = 0
-    while (found := _HOSTED.search(text, at)) is not None:
-        tag = found[1].lower()
-        end = _closed(text, tag, found.end(), len(text))
-        if end is None:
-            break
-        _markdown(text[at : found.start()], out)
-        source = text[found.start() : end]
-        name = None
-        if tag == "details":
-            title = _SUMMARY.search(source)
-            name = " ".join(html.unescape(title[1]).split()) if title is not None else ""
-        out.block(_converted(source), name, mark=name != _ERROR_TITLE)
-        at = end
-    _markdown(text[at:], out)
+            if self._answered:
+                self._text += gap
+            elif gap:
+                self._mark(gap)
+            self._text += text
+            self._answered = True
+        self._started = self._after_block = True
 
 
 def render(value: str) -> tuple[str, tuple[Mark, ...]]:
-    """``value`` as Markdown that is safe to print, and the marks in it."""
-    value = clean(value)
-    out = _Writer()
-    _hosted(value, out)
-    text = out.text
-    leading = len(text) - len(text.lstrip())
-    text = text.strip()
-    return text, tuple(
-        Mark(mark.start - leading, mark.end - leading, mark.title) for mark in out.marks
-    )
-
-
-def clip_marks(marks: Sequence[Mark], full: int, kept: int) -> tuple[Mark, ...]:
-    """The marks of a text of length ``full`` after it was cut to ``kept``."""
-    if kept >= full:
-        return tuple(marks)
-    return tuple(
-        Mark(mark.start, kept if mark.end == full else min(mark.end, kept), mark.title)
-        for mark in marks
-        if mark.start < kept
-    )
+    """A complete response."""
+    return HostedText().feed(value, final=True)
 
 
 # ------------------------------------------------------------------ for clients
+
+
+def plain_marks(marks: Sequence[Mark]) -> list[list[Any]]:
+    """For JSON; ``as_marks`` reads them back."""
+    return [[mark.start, mark.end, mark.title, mark.key] for mark in marks]
+
+
+def shifted(marks: Sequence[Mark], by: int) -> tuple[Mark, ...]:
+    """The marks after the text got longer, or lost its beginning."""
+    return tuple(
+        replace(mark, start=max(0, mark.start + by), end=mark.end + by)
+        for mark in marks
+        if mark.end + by > 0
+    )
+
+
+def shorten_panels(text: str, marks: Sequence[Mark], limit: int) -> tuple[str, tuple[Mark, ...]]:
+    """Keep only the beginning of panels, oldest first, until ``text`` fits if it can."""
+    marks = tuple(marks)
+    for index, mark in enumerate(marks):
+        if len(text.encode()) <= limit:
+            break
+        mark = marks[index]  # may have moved
+        cut = mark.end - mark.start - _SHORT_PANEL_CHARS
+        if mark.title is not None and cut > 0:
+            text = text[: mark.end - cut] + text[mark.end :]
+            moved = shifted(marks[index + 1 :], -cut)
+            marks = (*marks[:index], replace(mark, end=mark.end - cut), *moved)
+    return text, marks
 
 
 def as_marks(value: Any, length: int) -> tuple[Mark, ...]:
     """Marks read back from a saved chat or an event; anything odd is left out."""
     found: list[Mark] = []
     for item in value if isinstance(value, (list, tuple)) else ():
-        if not isinstance(item, (list, tuple)) or len(item) != 3:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
             continue
-        start, end, title = item
+        start, end, title, key = item
         last = found[-1].end if found else 0
         if (
             isinstance(start, int)
             and isinstance(end, int)
             and last <= start < end <= length
             and (title is None or isinstance(title, str))
+            and isinstance(key, str)
         ):
-            found.append(Mark(start, end, title))
+            found.append(Mark(start, end, title, key))
     return tuple(found)
 
 
 def answer_of(text: str, marks: Sequence[Mark]) -> str:
     """``text`` without status lines and panels."""
-    if not marks:
-        return text
     parts, at = [], 0
     for mark in marks:
         parts.append(text[at : mark.start])
         at = mark.end
-    parts.append(text[at:])
-    return "\n\n".join(part.strip("\n") for part in parts if part.strip())
+    return "".join([*parts, text[at:]])
 
 
-def panels(text: str, marks: Sequence[Mark]) -> Iterator[tuple[str, str]]:
-    """Title and output of every panel."""
+def status_lines(text: str, marks: Sequence[Mark]) -> Iterator[str]:
+    for mark in marks:
+        if mark.title is None and (line := text[mark.start : mark.end].strip()):
+            yield line
+
+
+def panels(text: str, marks: Sequence[Mark]) -> Iterator[tuple[str, str, str]]:
+    """Key, title and output of every panel."""
     for mark in marks:
         if mark.title is not None:
-            output = text[mark.start : mark.end].removeprefix(mark.title).strip("\n")
-            yield mark.title or "Tool output", output
+            output = text[mark.start : mark.end].strip("\n").removeprefix(mark.title)
+            yield mark.key, mark.title or "Tool output", output.strip("\n")
 
 
 def message_marks(message: Any) -> tuple[Mark, ...]:
@@ -257,12 +376,17 @@ def message_marks(message: Any) -> tuple[Mark, ...]:
 
 __all__ = [
     "MARKS_KEY",
+    "HostedText",
     "Mark",
     "answer_of",
     "as_marks",
     "clean",
-    "clip_marks",
     "message_marks",
     "panels",
+    "plain_marks",
     "render",
+    "shifted",
+    "shorten_panels",
+    "status_lines",
+    "to_markdown",
 ]

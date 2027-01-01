@@ -80,8 +80,10 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    The write or read then opens the path you were shown, follows no link on the way, and compares
    the content once more on the open file. A folder on the way that was swapped for a link or for
    another folder of the same name counts as a change too, also when the file is a new one or its
-   content is the same, and so does another folder in place of `cwd`. Two CLI processes that write
-   the same file take turns. Reads inside the project ask nobody; they stay in the
+   content is the same, and so does another folder in place of `cwd` or of any folder above them.
+   Two CLI processes that write the same file take turns; if that is not possible for ten seconds,
+   the call ends with an error and nothing is written. The CLI does not lock your files and does
+   not mind a lock of yours. Reads inside the project ask nobody; they stay in the
    folder they started in. On Windows and macOS this is checked before and after a listing or
    search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
@@ -425,6 +427,7 @@ Ignore types and states you do not know.
 |---|---|
 | `status` | `state`, `title` (text for people), and where known `attempt`, `maxAttempts`, `retryInSeconds`, `model`, `reason` |
 | `background` | `processes`: every command that goes on in the background now, `[{id, command, description, pid, status, exitCode, durationSeconds}]`. `status` is `running`, `completed` or `killed`. An empty list means none are left. With this opt-in, commands of a local agent's CopperPilot tools are in the list too, and `session/load` of an open chat keeps the list. `session/cancel` ends every command in it, also when no turn runs. `session/close` ends only those of the CopperPilot agent, as without the opt-in: the others go on and no event tells of them. Add `commands` when they must end with the chat |
+| `answer_preview` | `text`: the next piece of the answer while it is written, spaces and line breaks included. Show the pieces of a turn joined, and put the message in their place when it comes (next section) |
 | `plan` | A proposed plan: `planId`, `name`, `overview`, `status`, `sha256`, `todos` (`[{id, content, status}]`), `body` |
 | `handoff` | The chat went to another agent: `from`, `to` (`{provider, model, effort}`), `reason` (`provider_changed`, `options_changed`, `restarted`), and `items`, `omitted` (how much of the chat it was given; `null` for CopperPilot, which reads the saved chat). `session/load` replays it after the user message it belongs to |
 
@@ -460,11 +463,17 @@ reject a plan, do nothing. The CLI does not edit the plan file.
   `tool_call`, `tool_call_update`, `plan`, `usage_update`, `current_mode_update`, `session_info_update`,
   `config_option_update`, `available_commands_update`. Tool output is shortened to 4,000 characters
   and long strings in raw input and output to 2,000.
-- **The answer** is Markdown, exactly as the agent wrote it. Tools that run at CopperPilot (net lists,
-  component data, rule checks) each come as one finished `tool_call`: the id starts with `panel-`, the
-  title says what was looked up, and the content is the output as Markdown, at most 4,000 characters.
-  Their output is never in a message or a thought. `session/load` sends them before the message of their
-  turn, with other ids; in turns saved by CLI 1.0.10 or older the output is still part of the message.
+- **The answer** is Markdown, exactly as the agent wrote it, and so may contain HTML: do not run it. It
+  comes as `agent_message_chunk` when it is complete. Before that, pieces of it come as `answer_preview`
+  events, or as thoughts without the `events` opt-in. They are only a preview: the message counts, and
+  only the message is saved.
+- **Tools that run at CopperPilot** (net lists, component data, rule checks) each come as one finished
+  `tool_call`: the id starts with `panel-`, the title says what was looked up, and the content is the
+  output as Markdown, at most 4,000 characters. Their output is never in a message or a thought. They
+  come as soon as the tool is done; the complete answer may change one with a `tool_call_update` of the
+  same id, or bring one that is new. `session/load` sends them with the same ids, before the message of
+  their turn. Those of a turn that ended before its message are not saved. In turns saved by CLI 1.0.10
+  or older the output is still part of the message.
 - **Billing** of a prompt is in its result under `_meta.copperpilot.usage`.
 - **Commands**: `/effort`, `/usage`, `/compact`, `/context`, `/resume`.
 

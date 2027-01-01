@@ -854,7 +854,7 @@ async def test_wire_resume_after_a_drop_mid_tool(graph_env, monkeypatch) -> None
     resume = second["request"]["resume"]
     assert resume["root_turn_id"] == first["request"]["turn_id"]
     assert resume["reason"] == "tool_result_undeliverable"
-    assert resume["assistant_text"] == "Reading."
+    assert resume["assistant_text"] == "Reading. "
     assert resume["tool_events"] == [
         {
             "tool_call_id": "r1",

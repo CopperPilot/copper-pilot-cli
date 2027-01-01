@@ -44,6 +44,11 @@ def status(state: str, title: str, **known: Any) -> dict[str, Any]:
     return {"type": "status", "state": state, "title": title[:MAX_TITLE_CHARS], **fields}
 
 
+def answer_preview(text: str) -> dict[str, Any]:
+    """The next piece of the answer while it is written; the message itself follows."""
+    return {"type": "answer_preview", "text": text}
+
+
 def capacity_status(title: str, data: dict[str, Any]) -> dict[str, Any]:
     """The hosted model waits for capacity, or stopped waiting."""
     if data.get("phase") not in CAPACITY_WAITING_PHASES:
