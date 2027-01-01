@@ -51,10 +51,10 @@ unreleased Python.
 ## Tests
 
 - Default suite: `make test` or `pytest -m "not live"`.
-- Live suite: `pytest -m live`. Needs `copper-pilot auth login`. Skips when no
+- Live suite: `COPPER_PILOT_REAL_HOME=allow pytest -m live`. Needs `copper-pilot auth login`. Skips when no
   credential is stored.
 - ESP32 example helpers are covered in `tests/test_esp32_example.py`. Running
-  `python examples/001_esp32/main.py` needs KiCad 10 and a live account.
+  `COPPER_PILOT_REAL_HOME=allow python examples/001_esp32/main.py` needs KiCad 10 and a live account.
 - `tests/test_validate.py` covers the validate engine with a fake `kicad-cli`
   and fake hosted turns; `tests/test_validate_live.py` runs
   `validate --until S2` on `examples/001_esp32` under `pytest -m live`.
