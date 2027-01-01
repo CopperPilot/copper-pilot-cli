@@ -831,6 +831,13 @@ async def _headless(
             console.print(assistant_content, markup=False, highlight=False)
     elif not args.json:
         print()
+    broker = getattr(getattr(runtime, "agent", None), "tool_broker", None)
+    if refused := getattr(broker, "unanswered", 0):
+        print(
+            f"copper-pilot: {refused} action(s) were not run because nobody could approve them "
+            "here. Use --auto-approve to allow routine edits and ordinary commands.",
+            file=sys.stderr,
+        )
     return 1 if failed else 0
 
 

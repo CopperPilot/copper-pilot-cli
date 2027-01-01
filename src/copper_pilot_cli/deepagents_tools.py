@@ -536,6 +536,8 @@ class LocalToolBroker:
         # Answers of this turn by ``_call_key``: a call sent again gets its first answer.
         self._results: dict[Any, Any] = {}
         self._inflight: dict[Any, asyncio.Task[Any]] = {}
+        # Actions refused because nobody could answer the approval (headless, MCP).
+        self.unanswered = 0
         # Batched tool calls run concurrently; prompts to the user must not.
         self._prompt_lock = asyncio.Lock()
         # Strict approval: a write runs before the next one is described, so a
@@ -698,6 +700,13 @@ class LocalToolBroker:
                 skill_writes=self.routine_skill_writes,
             ):
                 return
+        if not self.has_approver:
+            # Say why: the agent must not take this for a missing program or file.
+            self.unanswered += 1
+            raise ToolRejected(
+                f"{request.tool_name} was not run: it needs approval in {self.mode.value} mode "
+                "and nobody can answer here."
+            )
         async with self._prompt_lock:
             approved = await self.approve(
                 ApprovalRequest(
