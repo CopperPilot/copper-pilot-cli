@@ -26,6 +26,7 @@ from copper_pilot_cli.approval_detail import (
     PathState,
     changed_since,
     describe_action,
+    is_still,
 )
 from copper_pilot_cli.copper_background import (
     DEFAULT_FOREGROUND_SECONDS,
@@ -578,6 +579,7 @@ class LocalToolBroker:
             inherit_env=True,
             env=shell_environment(),
         )
+        self._native_backend.pin_reads = self.strict
         self._middleware = FilesystemMiddleware(
             backend=self._native_backend,
             tools="all",
@@ -671,9 +673,10 @@ class LocalToolBroker:
         canonical_name: str,
         *,
         external: bool = False,
+        target: str = "",
     ) -> None:
         if external:
-            if self._is_external_kicad_library_read(request, canonical_name):
+            if self._is_external_kicad_library_read(request, canonical_name, target):
                 return
             raise ToolRejected("Paths outside the workspace are not available.")
         if canonical_name == "execute":
@@ -755,10 +758,12 @@ class LocalToolBroker:
         if not approved:
             raise ToolRejected(f"blocked: outside the workspace ({scope}); the user declined")
 
-    def _strictly_gated(self, request: ToolRequest, canonical_name: str, external: bool) -> bool:
+    def _strictly_gated(
+        self, request: ToolRequest, canonical_name: str, external: bool, target: str
+    ) -> bool:
         if external:
             # Other paths outside the workspace are refused by ``_authorized``.
-            return self._is_external_kicad_library_read(request, canonical_name)
+            return self._is_external_kicad_library_read(request, canonical_name, target)
         return canonical_name in _MUTATION_TOOLS or canonical_name == "execute"
 
     async def _execute_strict(
@@ -785,6 +790,13 @@ class LocalToolBroker:
             )
         except NotShowable as exc:
             raise ToolRejected(f"{request.tool_name} was refused: {exc}.") from exc
+        # A link may have moved since the call was sorted into inside and outside.
+        for item in detail.paths:
+            library = canonical_name in _READ_TOOLS and self._is_external_kicad_library_read(
+                request, canonical_name, item.path
+            )
+            if not item.inside and not library:
+                raise ToolRejected("Paths outside the workspace are not available.")
         expected = self._if_match(request) if canonical_name in _CAS_WRITE_TOOLS else None
         if expected is not None and detail.paths[0].sha256 != expected:
             raise _Stale
@@ -835,7 +847,7 @@ class LocalToolBroker:
         if target.state not in {"file", "missing"} and canonical_name != "delete":
             return {"error": f"{target.path} is not a file."}
         guard.expected = Expected(target.sha256)
-        guard.check = lambda: changed_since(self.workspace, detail) is None
+        guard.check = lambda parent: is_still(target, parent)
         result = await self._dispatch(request, canonical_name, arguments, external, guard)
         if isinstance(guard.failure, (TargetMoved, TargetChanged)):
             raise ToolRejected(_changed_while_asking(target.path)) from guard.failure
@@ -970,7 +982,8 @@ class LocalToolBroker:
     ) -> Any:
         guard = WriteGuard()
         arguments.pop("if_match", None)
-        if self.strict and self._strictly_gated(request, canonical_name, external):
+        target = str(arguments.get("file_path") or "")
+        if self.strict and self._strictly_gated(request, canonical_name, external, target):
             result = await self._execute_strict(request, canonical_name, external, guard)
         else:
             expected = self._if_match(request) if canonical_name in _CAS_WRITE_TOOLS else None
@@ -981,7 +994,7 @@ class LocalToolBroker:
                 if current != expected:
                     raise _Stale
                 guard.expected = Expected(expected)
-            await self._authorized(request, canonical_name, external=external)
+            await self._authorized(request, canonical_name, external=external, target=target)
             result = await self._dispatch(request, canonical_name, arguments, external, guard)
             if isinstance(guard.failure, (TargetMoved, TargetChanged)):
                 raise _Stale from guard.failure
@@ -1085,25 +1098,22 @@ class LocalToolBroker:
             description=str(arguments.get("description") or ""),
         )
 
-    def _is_external_kicad_library_read(self, request: ToolRequest, canonical_name: str) -> bool:
+    @staticmethod
+    def _is_external_kicad_library_read(
+        request: ToolRequest, canonical_name: str, target: str
+    ) -> bool:
         """Only flagged, read-only requests for KiCad library files leave the workspace.
 
-        The file's real name decides: ``part.kicad_sym`` may be a link to anything.
+        ``target`` is the canonical path that will be read. Its name decides:
+        ``part.kicad_sym`` may be a link to anything.
         """
         if canonical_name not in {"read_file", "read_binary_file"}:
             return False
         if request.arguments.get("external") is not True:
             return False
-        raw = request.arguments.get("file_path")
-        target = _resolve_path(self.workspace, raw)
-        return (
-            target is not None
-            and {
-                PurePosixPath(str(raw)).suffix.lower(),
-                target.suffix.lower(),
-            }
-            <= EXTERNAL_KICAD_LIBRARY_SUFFIXES
-        )
+        raw = str(request.arguments.get("file_path"))
+        suffixes = {PurePosixPath(raw).suffix.lower(), Path(target).suffix.lower()}
+        return suffixes <= EXTERNAL_KICAD_LIBRARY_SUFFIXES
 
     def _disk_path(self, file_path: str, external: bool) -> Path:
         """Map a normalized path (absolute when external, else "/rel") to disk."""
