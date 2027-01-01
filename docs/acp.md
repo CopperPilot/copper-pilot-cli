@@ -72,7 +72,9 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    what you were shown. If one changed, the call is refused and the agent is told to try again.
    The write or read then opens the path you were shown, follows no link on the way, and compares
    the content once more on the open file. A folder on the way that was swapped for a link or for
-   another folder counts as a change too. Reads inside the project ask nobody; they stay in the
+   another folder of the same name counts as a change too, also when the file is a new one or its
+   content is the same, and so does another folder in place of `cwd`. Two CLI processes that write
+   the same file take turns. Reads inside the project ask nobody; they stay in the
    folder they started in. On Windows and macOS this is checked before and after a listing or
    search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
@@ -145,11 +147,15 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   `privacy.agentUsageReports` tells you the result. Opening a CopperPilot tool session still names
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
-  Where a tool result would carry them, updates, the saved chat and handoffs say
-  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
-  request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
-  command that contains them cannot be shown whole, so it is refused. What the agent writes in its
-  own words, and what it keeps in its own files, is not filtered.
+  Where a tool result would carry them, updates, the saved chat and handoffs say `[CopperPilot
+  instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
+  `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A command or
+  path that contains them cannot be shown whole, so it is refused. They are recognised by their
+  letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
+  one by any 320 letters in a row. An instruction of fewer than 12 letters or 3 words ("Ground
+  first") is recognised only on its own, not inside a longer text, because ordinary commands contain
+  such words. This is no barrier against an agent that rewords or splits them up. What the agent
+  writes in its own words, and what it keeps in its own files, is not filtered.
 
 ## Login, account and usage
 
@@ -176,11 +182,12 @@ does SIGTERM. `message` is one of the CLI's own fixed texts, never the server's.
  "accountId": "acct_…", "valid": true, "error": null}
 ```
 
-`valid` is `null` when it was not checked, or when CopperPilot could not be asked
-(`error` is then `network`). `error` is `unreadable` when the stored login is damaged.
+`valid` is `null` when it was not checked, or when CopperPilot could not be asked or its answer
+makes no sense (`error` is then `network`). `error` is `unreadable` when the stored login is damaged.
 Exit status is `0` when logged in and not known to be invalid, else `1`.
 
-**`copper-pilot auth logout --json`** prints `{"loggedOut": true}` (`false`: was not logged in).
+**`copper-pilot auth logout --json`** prints `{"loggedOut": true}` (`false`: was not logged in). If the
+login cannot be deleted it adds `error` with `code` and `message`, exit status `1`.
 
 **`copper-pilot usage [--json]`**
 
@@ -238,10 +245,13 @@ prompt, shortened), `updatedAt` and
 files the client named. `unfinishedTurn` is a hint here; `session/load` has the final word. `cwd`
 filters on the folder of the chat's last turn.
 
-**One turn per chat.** While a turn runs, a second `session/prompt`, `session/load` (with the opt-in)
-and `session/delete` of that chat are refused with `session_busy`. With the opt-in this holds across processes, for
-example two editor windows with a CLI each, and `busy` in `session/list` covers them too. If the
-other process dies, the chat is free again at once.
+**One turn per chat.** While a turn runs, a second `session/prompt` and a `session/delete` of that
+chat are refused with `session_busy`; with the opt-in so is `session/load`. This holds across
+processes: two editor windows with a CLI each, the terminal app and `copper-pilot -r`. The turn that
+comes second is the one refused, before anything of it is saved or sent. `busy` in `session/list`
+covers other processes too. If the other process dies, the chat is free again at once. Where the CLI
+cannot make its lock files (a read-only folder, some network drives) only turns of the same process
+are kept apart.
 
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
@@ -252,12 +262,14 @@ its provider process, and forgets the session in this process. The saved chat st
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
 another account has signed in since, or when another window has continued the chat under another
-account (the saved owner is read again for every prompt). A session opened while nobody could be asked who is signed in
-gets its account with its first prompt: that prompt is refused with `account_unknown` while
-CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
-the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a
-client without the opt-in while nobody could be asked: they load, and it is the client's choice to trust them. This keeps
-accounts apart in a client; it does not protect files from the user of the computer.
+account (the saved owner is read again for every prompt). Every prompt needs to know who is signed
+in: it is refused with `account_unknown` when nobody could be asked yet or the answer names no
+account. A session opened in that state gets its account with its first prompt, or is refused with
+`not_owner` after a new login. The account is saved with every turn. `session/delete` always checks
+the account. A chat belongs to the account of its last turn. `owner` is `unknown` for chats saved by
+an older CLI, or without the opt-in while nobody could be asked: they load, and it is the client's
+choice to trust them. This keeps accounts apart in a client; it does not protect files from the user
+of the computer.
 
 **Unfinished turns.** When a turn stopped early, `unfinishedTurn` is
 `{"resumable": true, "resumeWith": "/resume", "reason", "errorType", "rootTurnId", "startedAt"}`.

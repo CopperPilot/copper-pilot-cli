@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import signal
 import sys
@@ -62,12 +63,27 @@ def _network_message(exc: httpx.HTTPError) -> str:
     return f"Could not reach CopperPilot ({type(exc).__name__})."
 
 
+class _Malformed(ValueError):
+    """An answer of 200 that says nothing."""
+
+
+async def _limits(credential: DeviceCredential) -> dict[str, Any]:
+    """Raises ``ValueError`` for an answer that is not a JSON object with something in it."""
+    limits = await token_limits(credential, request_timeout=_LOOKUP_SECONDS)
+    if not limits:
+        raise _Malformed
+    return limits
+
+
 async def _check(credential: DeviceCredential) -> tuple[bool | None, str | None]:
     """Whether the login still works (None: could not tell) and its account."""
     try:
-        limits = await token_limits(credential, request_timeout=_LOOKUP_SECONDS)
+        limits = await _limits(credential)
     except httpx.HTTPError as exc:
         return (False if _rejected(exc) else None), known_account(credential)
+    except ValueError:
+        # Something else answered, a proxy for example: that says nothing about the login.
+        return None, known_account(credential)
     return True, remember_account(credential, limits)
 
 
@@ -195,7 +211,13 @@ async def status_json(validate: bool = False, *, emit: Emit = emit) -> int:
 
 
 def logout_json(emit: Emit = emit) -> int:
-    emit({"loggedOut": clear_credential()})
+    try:
+        removed = clear_credential()
+    except OSError as exc:
+        message = f"The login could not be deleted ({type(exc).__name__})."
+        emit({"loggedOut": False, "error": {"code": "internal", "message": message}})
+        return 1
+    emit({"loggedOut": removed})
     forget_account()
     return 0
 
@@ -209,9 +231,10 @@ def _text(value: Any) -> str | None:
 
 def _percent(value: Any) -> float | None:
     try:
-        return round(min(100.0, max(0.0, float(value))), 2)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return round(min(100.0, max(0.0, number)), 2) if math.isfinite(number) else None
 
 
 def usage_view(limits: dict[str, Any], account: str | None) -> dict[str, Any]:
@@ -255,12 +278,12 @@ async def usage_command(*, as_json: bool, emit: Emit = emit) -> int:
     credential = _stored()
     if credential is not None:
         try:
-            limits = await token_limits(credential)
+            limits = await _limits(credential)
         except httpx.HTTPError as exc:
             if not _rejected(exc):
                 code, message = "network", _network_message(exc)
         except ValueError:
-            code, message = "internal", "CopperPilot sent an answer that is not JSON."
+            code, message = "internal", "CopperPilot sent an answer that makes no sense."
         else:
             account = remember_account(credential, limits)
             if as_json:
