@@ -159,7 +159,8 @@ Launch `copper-pilot acp` on stdio. The server implements `initialize`,
 T3 Code, get `copper-pilot acp auth login`, which the CLI treats the same way.
 
 `initialize` advertises `promptCapabilities.image`. Each `image` prompt block
-is written to `.copperpilot/attachments/` in the workspace and passed to the
+is written to `.copperpilot/attachments/` in the workspace (and refused when that
+folder is a link to outside it) and passed to the
 hosted agent as a path-first attachment, the same way the TUI sends pasted
 images. The query also lists the saved paths, because clients such as T3 Code
 mention their own copy outside the workspace. A prompt with images but no text

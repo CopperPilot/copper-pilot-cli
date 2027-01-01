@@ -35,6 +35,8 @@ PROVIDERS_LIST_METHOD = "copperpilot/providers/list"
 PROVIDER_CONFIG_ID = "provider"
 DEFAULT_VALUE = "default"
 CACHE_SECONDS = 300.0
+# An agent that could not run: the user may install it, or it may answer, any moment.
+UNAVAILABLE_SECONDS = 5.0
 DISCOVERY_SECONDS = 30.0
 
 
@@ -58,6 +60,8 @@ class ProviderInfo:
     auth_label: str = ""
     # Why it cannot run a chat now; a missing login is not one (see ``auth``).
     unavailable: str | None = None
+    # False: it did not answer in time, so ``unavailable`` may be over in a moment.
+    answered: bool = True
     models: tuple[AgentModel, ...] = field(default=())
 
 
@@ -141,17 +145,21 @@ class ProviderCatalog:
     async def get(self, provider: Provider, *, refresh: bool = False) -> ProviderInfo:
         async with self._locks[provider]:
             at, info = self._found.get(provider, (0.0, None))
-            # CopperPilot's own entry costs nothing and changes with the login.
-            fresh = provider is not Provider.COPPERPILOT and time.monotonic() - at < CACHE_SECONDS
-            if info is not None and fresh and not refresh:
-                return info
+            if info is not None and not refresh:
+                keep = CACHE_SECONDS if info.unavailable is None else UNAVAILABLE_SECONDS
+                # CopperPilot's own entry costs nothing and changes with the login.
+                if provider is not Provider.COPPERPILOT and time.monotonic() - at < keep:
+                    return info
             try:
                 async with asyncio.timeout(DISCOVERY_SECONDS):
                     info = await _discover(provider, strict=self.strict)
             except Exception as exc:  # noqa: BLE001 - one broken agent must not hide the others
                 logger.warning("%s could not be checked (%s)", provider.value, type(exc).__name__)
-                return ProviderInfo(
-                    provider, installed=True, unavailable="it did not answer; try again"
+                info = ProviderInfo(
+                    provider,
+                    installed=True,
+                    unavailable="it did not answer; try again",
+                    answered=False,
                 )
             self._found[provider] = (time.monotonic(), info)
             return info

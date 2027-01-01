@@ -13,7 +13,12 @@ import pytest
 
 from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
-from copper_pilot_cli.agents.codex_driver import CodexSession, app_server_argv, codex_version
+from copper_pilot_cli.agents.codex_driver import (
+    CodexSession,
+    account_label,
+    app_server_argv,
+    codex_version,
+)
 from copper_pilot_cli.agents.isolated import CALL_TOOL, FIND_TOOL, LOCAL_TOOLS, IsolatedTools
 from copper_pilot_cli.agents.session import PLAN_READY_KIND, TurnContext
 from copper_pilot_cli.agents.tool_proxy import ToolOutcome
@@ -277,11 +282,27 @@ async def test_codex_never_sends_the_chat_to_another_provider(
         assert "thread/start" not in log.read_text(), "the guide is not sent either"
 
 
-async def test_codex_needs_its_own_login_and_a_model_of_its_own(tmp_path: Path) -> None:
-    session, context, log = codex(tmp_path, User(), FAKE_CODEX_LOGIN="none")
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"account": None, "requiresOpenaiAuth": True},
+        {"account": None, "requiresOpenaiAuth": False},
+        {"account": {"type": "amazonBedrock"}, "requiresOpenaiAuth": False},
+        {"account": {}},
+        {},
+        None,
+    ],
+)
+async def test_codex_needs_a_positive_openai_login(tmp_path: Path, answer: Any) -> None:
+    assert account_label(answer, openai=True)[0] is not True
+    session, context, log = codex(tmp_path, User(), FAKE_CODEX_LOGIN=json.dumps(answer))
     with pytest.raises(agent_errors.AgentError, match="codex login") as failed:
         [event async for event in session.run_turn("Go", context)]
     assert failed.value.kind == agent_errors.AUTH_REQUIRED
+    assert "thread/start" not in log.read_text()
+
+
+async def test_codex_uses_a_model_of_its_own(tmp_path: Path) -> None:
     session, context, log = codex(tmp_path, User(), FAKE_CODEX_CONFIG='{"model": "llama-of-mine"}')
     [event async for event in session.run_turn("Go", context)]
     await session.aclose()

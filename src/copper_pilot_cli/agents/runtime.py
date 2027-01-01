@@ -102,8 +102,8 @@ class BridgeBroker:
                 routine_kicad_writes=True,
                 strict=parent.strict,
             )
-            if parent.one_background:
-                self._broker.background = parent.background
+            if parent.agent_background is not None:
+                self._broker.background = parent.agent_background
             self._key = key
         return self._broker
 
