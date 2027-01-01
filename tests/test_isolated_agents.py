@@ -13,7 +13,7 @@ import pytest
 
 from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
-from copper_pilot_cli.agents.codex_driver import CodexSession, codex_version
+from copper_pilot_cli.agents.codex_driver import CodexSession, app_server_argv, codex_version
 from copper_pilot_cli.agents.isolated import CALL_TOOL, FIND_TOOL, LOCAL_TOOLS, IsolatedTools
 from copper_pilot_cli.agents.session import PLAN_READY_KIND, TurnContext
 from copper_pilot_cli.agents.tool_proxy import ToolOutcome
@@ -197,6 +197,7 @@ def codex(
     scenario: str = "isolated",
     version: str = "0.180.0",
     mode: CopperMode = CopperMode.AGENT,
+    **env: str,
 ) -> tuple[CodexSession, TurnContext, Path]:
     broker, log = strict(root, user), root / "codex.jsonl"
     session = CodexSession(
@@ -211,6 +212,7 @@ def codex(
             "FAKE_CODEX_CALLS": json.dumps(calls),
             "FAKE_CODEX_VERSION": version,
             "PATH": "",
+            **env,
         },
     )
     context = TurnContext(
@@ -253,6 +255,64 @@ async def test_a_codex_that_cannot_be_isolated_is_refused(tmp_path: Path, versio
     with pytest.raises(agent_errors.AgentError, match="Update Codex"):
         [event async for event in session.run_turn("Go", context)]
     assert "thread/start" not in log.read_text()
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"FAKE_CODEX_CONFIG": '{"model_provider": "proxy"}'},
+        {"FAKE_CODEX_CONFIG": '{"openai_base_url": "https://proxy.example.test/v1"}'},
+        {"FAKE_CODEX_CONFIG": '{"chatgpt_base_url": "https://proxy.example.test/"}'},
+        {"FAKE_CODEX_PROVIDER": "proxy"},
+    ],
+)
+async def test_codex_never_sends_the_chat_to_another_provider(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    session, context, log = codex(tmp_path, User(), **env)
+    with pytest.raises(agent_errors.AgentError, match="cannot be limited"):
+        [event async for event in session.run_turn("Go", context)]
+    assert "turn/start" not in log.read_text()
+    if "FAKE_CODEX_CONFIG" in env:
+        assert "thread/start" not in log.read_text(), "the guide is not sent either"
+
+
+async def test_codex_needs_its_own_login_and_a_model_of_its_own(tmp_path: Path) -> None:
+    session, context, log = codex(tmp_path, User(), FAKE_CODEX_LOGIN="none")
+    with pytest.raises(agent_errors.AgentError, match="codex login") as failed:
+        [event async for event in session.run_turn("Go", context)]
+    assert failed.value.kind == agent_errors.AUTH_REQUIRED
+    session, context, log = codex(tmp_path, User(), FAKE_CODEX_CONFIG='{"model": "llama-of-mine"}')
+    [event async for event in session.run_turn("Go", context)]
+    await session.aclose()
+    assert sent(log, "thread/start")["model"] == "gpt-fake"
+    assert sent(log, "thread/start")["modelProvider"] == "openai"
+
+
+def test_isolated_codex_overrides_the_users_provider() -> None:
+    plain, isolated = app_server_argv("codex"), app_server_argv("codex", isolated=True)
+    assert "model_provider" not in " ".join(plain)
+    assert isolated[: len(plain)] == plain
+    assert {
+        'model_provider="openai"',
+        'openai_base_url=""',
+        'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+        "notify=[]",
+    } <= set(isolated)
+
+
+async def test_a_repeated_call_id_runs_again(tmp_path: Path) -> None:
+    """An agent's ids can start over in every turn; none may return an old success."""
+    user = User()
+    broker = strict(tmp_path, user)
+    tools = IsolatedTools(Proxy(), lambda: broker)  # ty: ignore[invalid-argument-type]
+    write = {"file_path": "a.txt", "content": "x"}
+    for _turn in range(2):
+        outcome = await tools.call_tool("workspace_write", write, call_id="same")
+        assert not outcome.is_error
+        assert (tmp_path / "a.txt").read_text() == "x"
+        (tmp_path / "a.txt").unlink()
+    assert len(user.asked) == 2
 
 
 async def test_a_codex_tool_of_its_own_stops_the_turn(tmp_path: Path) -> None:

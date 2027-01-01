@@ -122,7 +122,11 @@ Several requests can be open at once. On `session/cancel`, answer the open ones 
 without their own file, shell and subagent tools and get project tools that the CLI runs itself
 (read, list, search, write, edit, delete, run), so their requests are as exact as CopperPilot's own.
 Their user settings, rules, hooks, MCP servers and instruction files are not loaded, and they keep
-only web search, todos and questions. Codex must be 0.180.0 or newer; a version that cannot be
+only web search, todos and questions. Codex always talks to OpenAI with the user's own Codex login
+here: `model_provider`, `openai_base_url` and `chatgpt_base_url` of `config.toml` are overridden, and
+a chat is refused when managed settings still win or when there is no such login. (With
+`--approval auto` the user's own provider is used.) The environment the CLI was started with applies
+in both: `HTTPS_PROXY`, `ANTHROPIC_BASE_URL` and the like are yours to set. Codex must be 0.180.0 or newer; a version that cannot be
 limited like this is refused. Other ACP agents cannot be limited: they decide themselves what to ask
 about, and those requests have `exact: false`.
 
