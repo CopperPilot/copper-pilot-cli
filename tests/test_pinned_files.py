@@ -201,6 +201,8 @@ from copper_pilot_cli import pinned_files
 from copper_pilot_cli.copper_protocol import ToolRequest
 from copper_pilot_cli.copper_tools import ApprovalMode, LocalToolBroker
 root, text, digest, pause = sys.argv[1:]
+if pause == "impatient":
+    pinned_files._FILE_LOCK_SECONDS = 0.3
 write = pinned_files._write_all
 def slowly(descriptor, data):
     if pause == "yes":
@@ -214,12 +216,14 @@ request = ToolRequest(
 )
 print("started", flush=True)
 broker = LocalToolBroker(Path(root), mode=ApprovalMode.YOLO)
-print(asyncio.run(broker.execute(request)).get("code", "written"), flush=True)
+result = asyncio.run(broker.execute(request))
+print(result.get("code") or result.get("error") or "written", flush=True)
 """
 
 
-async def test_two_processes_with_the_same_if_match_write_once(root: Path) -> None:
-    """The second one compares only after the first has written."""
+@pytest.mark.parametrize("patience", ["patient", "impatient"])
+async def test_two_processes_with_the_same_if_match_write_once(root: Path, patience: str) -> None:
+    """The second one compares only after the first has written, or gives up; it never writes."""
     target = root / "board.kicad_pcb"
     target.write_bytes(b"base")
 
@@ -238,15 +242,19 @@ async def test_two_processes_with_the_same_if_match_write_once(root: Path) -> No
     second = None
     try:
         assert [await line(first), await line(first)] == ["started", "writing"]
-        second = await writer("two", "no")
+        second = await writer("two", patience)
         assert await line(second) == "started"
         answer = asyncio.create_task(line(second))
         await asyncio.sleep(0.7)  # it has compared by now if nothing holds it
         assert target.read_bytes() == b"base", "others can still read the file"
+        if patience == "impatient":
+            assert "is being written by another CopperPilot process" in await answer
         assert first.stdin is not None
         first.stdin.write(b"\n")
         assert await line(first) == "written"
-        assert await answer == deepagents_tools.FILE_CHANGED_CODE
+        if patience == "patient":
+            assert await answer == deepagents_tools.FILE_CHANGED_CODE
+        assert target.read_bytes() == b"one"
     finally:
         for process in (first, second):
             if process is not None:
@@ -256,12 +264,15 @@ async def test_two_processes_with_the_same_if_match_write_once(root: Path) -> No
     assert target.read_bytes() == b"one"
 
 
-@pytest.mark.parametrize("broken", ["lock", "held", "pin"])
+@pytest.mark.parametrize("broken", ["lock", "pin", "held"])
 @pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file"])
 async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
     root: Path, monkeypatch: pytest.MonkeyPatch, tool: str, broken: str
 ) -> None:
-    """Network folders and the like: then it is written as it always was."""
+    """Network folders and the like: then it is written as it always was.
+
+    Not when another CopperPilot process is writing it: that would undo its work.
+    """
 
     def fail(*_args: object, **_kwargs: object) -> None:
         raise {
@@ -287,6 +298,10 @@ async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
             if_match=sha(b"base"),
         )
     )
+    if broken == "held":
+        assert "another CopperPilot process; nothing was done" in result["error"]
+        assert (root / "a.txt").read_bytes() == b"base"
+        return
     assert not result.get("error") and result["content_sha256"] == sha(b"AAAA")
     assert (root / "a.txt").read_bytes() == b"AAAA"
 
