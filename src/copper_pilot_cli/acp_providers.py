@@ -154,10 +154,12 @@ class ProviderCatalog:
             self._found[provider] = (time.monotonic(), info)
             return info
 
-    async def all(self, *, refresh: bool = False) -> list[ProviderInfo]:
-        return list(
-            await asyncio.gather(*(self.get(provider, refresh=refresh) for provider in Provider))
-        )
+    async def all(
+        self, *, only: list[Provider] | None = None, refresh: bool = False
+    ) -> list[ProviderInfo]:
+        """Every provider, or ``only`` these: no other agent is started."""
+        wanted = [item for item in Provider if only is None or item in only]
+        return list(await asyncio.gather(*(self.get(item, refresh=refresh) for item in wanted)))
 
 
 # --------------------------------------------------------------------- safety
@@ -237,6 +239,15 @@ def parse_provider(value: Any) -> Provider:
         raise UnknownChoice(
             "unknown_provider", f"Unknown provider {value!r}. Known: {known}."
         ) from exc
+
+
+def parse_providers(value: Any) -> list[Provider] | None:
+    """The providers a client wants to hear about; None (not given) means all."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise UnknownChoice("unknown_provider", "`providers` must be a list of provider ids.")
+    return [parse_provider(item) for item in value]
 
 
 def _model(info: ProviderInfo, model_id: str | None) -> AgentModel | None:
@@ -334,6 +345,7 @@ __all__ = [
     "choose_model",
     "describe",
     "parse_provider",
+    "parse_providers",
     "provider_option",
     "safety",
 ]

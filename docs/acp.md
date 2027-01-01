@@ -268,8 +268,14 @@ return these options:
 - While a local agent runs the chat, `/compact` compacts that agent, and `/effort` and `/model` point
   to these options. Only CopperPilot turns can be resumed.
 
-**`_copperpilot/providers/list`** `{refresh?: bool}` (no session needed; results are kept for five
-minutes unless `refresh`, since finding out starts the agents):
+**`_copperpilot/providers/list`** `{providers?: [id], refresh?: bool}` (no session needed; results are
+kept for five minutes unless `refresh`).
+
+Finding out starts each installed agent, and an agent may contact its maker. Name the ones the user
+turned on in `providers`: no other agent is started, and only those are returned. Without it, all are
+checked. Apart from this call, an agent is only started for a chat that uses it: by choosing it, by
+loading a chat saved with it (`session/list` says which) and by its turns.
+
 
 ```json
 {"providers": [{
