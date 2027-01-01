@@ -113,6 +113,7 @@ class AcpSession(AgentSession):
             cwd=str(workspace),
             on_request=self.permission,
             on_notification=self.update,
+            trees=broker().background.trees,
         )
         self.sid = ""
         self.context: TurnContext | None = None

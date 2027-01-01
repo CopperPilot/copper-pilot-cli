@@ -24,6 +24,7 @@ import contextvars
 import json
 import logging
 import shutil
+import sys
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -331,8 +332,11 @@ class ClaudeSession(AgentSession):
             extra_args["strict-mcp-config"] = None
             guide = f"{ISOLATED_NOTE}\n\n{guide}"
             own = {"setting_sources": [], "tools": list(ISOLATED_BUILTINS)}
+        trees = self._broker().background.trees
         return ClaudeAgentOptions(
             cli_path=self.cli_path,
+            # So that the commands Claude runs itself end with the chat.
+            env=trees.environment() if trees is not None else {},
             cwd=str(self.workspace),
             # The user's own Claude Code system prompt, plus our short guide.
             system_prompt={
@@ -384,6 +388,8 @@ class ClaudeSession(AgentSession):
 
                 client = ClaudeSDKClient(self._options())
             await client.connect()
+            if sys.platform == "win32":
+                self._track(client)
         except BaseException as exc:
             if not self._ready.done():
                 self._ready.set_exception(self._classify_startup(exc))
@@ -406,6 +412,14 @@ class ClaudeSession(AgentSession):
             with contextlib.suppress(Exception):
                 await client.disconnect()
             self._client = None
+
+    def _track(self, client: Any) -> None:
+        """Windows: the job that ends Claude's commands with the chat holds Claude itself."""
+        trees = self._broker().background.trees
+        # The SDK has no public way to ask for its process.
+        process: Any = getattr(getattr(client, "_transport", None), "_process", None)
+        if trees is not None and isinstance(pid := getattr(process, "pid", None), int):
+            trees.add(pid, lambda: process.returncode is not None)
 
     def _classify_startup(self, exc: BaseException) -> BaseException:
         if isinstance(exc, agent_errors.AgentError):

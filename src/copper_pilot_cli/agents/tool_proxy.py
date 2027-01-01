@@ -252,7 +252,7 @@ class ToolProxy:
         if mode is ApprovalMode.MANUAL and not parent.has_approver and not parent.strict:
             # Nobody can answer a prompt (headless MCP host): Auto, like `run`.
             mode = ApprovalMode.AUTO
-        return LocalToolBroker(
+        broker = LocalToolBroker(
             self.workspace,
             mode=mode,
             approve=parent.approve if parent.has_approver else None,
@@ -262,6 +262,8 @@ class ToolProxy:
             routine_kicad_writes=True,
             strict=parent.strict,
         )
+        broker.background.trees = parent.background.trees
+        return broker
 
     def _emit(self, event: CopperEvent) -> None:
         if self.emit is not None:

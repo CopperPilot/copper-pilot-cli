@@ -635,6 +635,11 @@ class LocalToolBroker:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.background.kill_all()
 
+    async def close(self) -> None:
+        """The chat is closed: nothing it started goes on."""
+        await self.cancel_all()
+        await self.background.close()
+
     async def execute(self, request: ToolRequest, *, replay: bool = True) -> Any:
         """Run one call, or return its answer when the same call is sent again.
 

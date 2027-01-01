@@ -112,10 +112,12 @@ async def _discover(provider: Provider, *, strict: bool) -> ProviderInfo:
     if provider is Provider.CODEX:
         from copper_pilot_cli.agents import codex_driver
 
-        status = await codex_driver.codex_status()
+        # A strict chat leaves the user's own model provider out, so the login must be OpenAI's.
+        status = await codex_driver.codex_status(isolated=strict)
         if not status.installed:
             return _from_status(provider, status)
-        info = _from_status(provider, status, await codex_driver.list_codex_models())
+        models = await codex_driver.list_codex_models(isolated=strict)
+        info = _from_status(provider, status, models)
         if strict and not codex_driver.can_isolate(status.version):
             needed = ".".join(map(str, codex_driver.MIN_ISOLATED_VERSION))
             info = replace(

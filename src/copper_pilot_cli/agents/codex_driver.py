@@ -325,6 +325,7 @@ class CodexSession(AgentSession):
             on_notification=self._on_notification,
             env=self.env,
             cwd=str(self.workspace),
+            trees=self._broker().background.trees,
         )
         try:
             await self.rpc.start()

@@ -55,7 +55,8 @@ command, for clients that append the arguments of a terminal login method to the
 | `COPPER_PILOT_CLI_HOME` | `~/.copper-pilot` | Login, chats and logs |
 | `COPPER_PILOT_ACP_COMMAND` | unset | JSON argument array that starts the `acp` (custom) provider |
 
-Closing stdin ends the process.
+Closing stdin ends the process: running turns are cancelled and everything a chat started ends, as with
+[`session/close`](#sessions). The same happens when the process is killed.
 
 ## Strict approvals
 
@@ -249,6 +250,14 @@ Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: f
 **`session/close`** `{sessionId}` cancels a running turn, stops the chat's background commands and
 its provider process, and forgets the session in this process. The saved chat stays.
 
+**Commands end with the chat.** That covers commands in the background, programs a finished command left
+running (`server &`), and the ones a local agent or a subagent started. It holds for `session/close`, for
+the end of stdin and when `copper-pilot acp` itself is killed (POSIX: process groups and a small
+`/bin/sh` that waits for our end; Windows: job objects). Two limits on POSIX: a command that
+CopperPilot's own tool runs with `setsid` leaves the group and goes on, and on macOS a system program
+that a local agent started itself in Auto may be missed. `session/load` of a chat that is open in the
+same process keeps its commands.
+
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
 another account has signed in since. A session opened while nobody could be asked who is signed in
@@ -282,8 +291,9 @@ return these options:
 - `provider`, `model` and `effort` can only change between turns; during a turn the call fails with
   `session_busy`.
 - A local agent stays alive between the prompts of a session, until `session/close`. A new one starts
-  when the provider, model or effort changes, when the old one died, after another login or after a
-  restart. It begins with a summary of at most 16,000 tokens: what you and the agents wrote, and the
+  when the provider, model or effort changes, when the old one died, after another login, after a
+  restart, and when the chat went on without it (Codex, then CopperPilot, then Codex; or a turn in
+  another process). It begins with a summary of at most 16,000 tokens: what you and the agents wrote, and the
   names of the tools used. Tool arguments, tool output and hidden context are left out. CopperPilot
   itself reads the saved chat, as always.
 - While a local agent runs the chat, `/compact` compacts that agent, and `/effort` and `/model` point

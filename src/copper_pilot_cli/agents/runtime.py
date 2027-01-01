@@ -102,6 +102,8 @@ class BridgeBroker:
                 routine_kicad_writes=True,
                 strict=parent.strict,
             )
+            # One list per chat, so that closing it ends these commands too.
+            self._broker.background = parent.background
             self._key = key
         return self._broker
 
@@ -138,6 +140,8 @@ class AgentSessions:
         self._sessions: dict[str, AgentSession] = {}
         self._tools: dict[str, tuple[ToolSessionClient, ToolProxy]] = {}
         self._bridges: dict[str, BridgeBroker] = {}
+        # The prompt each live session answered last.
+        self._answered: dict[str, str] = {}
         self._active: AgentSession | None = None
 
     def factories(self) -> dict[Provider, SessionFactory]:
@@ -260,6 +264,11 @@ class AgentSessions:
         prompt = content if isinstance(content, str) else str(content)
         if plan is not None:
             prompt = build_prompt(plan, prompt)
+        # Somebody else answered since (another provider, another process): this agent
+        # does not know that part, so a new one starts with the whole chat.
+        before = next((item for item in reversed(messages[:-1]) if _is_prompt(item)), None)
+        if thread_id in self._sessions and self._answered.get(thread_id) != _prompt_key(before):
+            await self.discard(thread_id)
         session, fresh = await self.session_for(
             thread_id=thread_id, selection=selection, workspace=workspace
         )
@@ -301,6 +310,7 @@ class AgentSessions:
             turn_id=turn_id,
         )
         self._active = session
+        self._answered[thread_id] = _prompt_key(messages[-1])
         tools, proxy = self._tools[thread_id]
         proxy.mode = mode
         self._bridges[thread_id].begin_turn()
@@ -340,6 +350,14 @@ class AgentSessions:
             self._active = None
             if not session.alive:
                 await self.discard(thread_id)
+
+
+def _is_prompt(message: BaseMessage) -> bool:
+    return isinstance(message, HumanMessage)
+
+
+def _prompt_key(message: BaseMessage | None) -> str:
+    return "" if message is None else message.id or str(message.content)
 
 
 def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str, str]:

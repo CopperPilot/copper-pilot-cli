@@ -196,6 +196,7 @@ from copper_pilot_cli.copper_workspace import (
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.pinned_files import create_file
+from copper_pilot_cli.process_trees import ProcessTrees
 from copper_pilot_cli.sessions import (
     ThreadInfo,
     chat_in_use,
@@ -267,6 +268,8 @@ _IMAGE_SUFFIX = re.compile(r"^[a-z0-9]{1,10}$")
 _EFFORT_COMMAND = re.compile(r"^/effort(?:\s+(\S+))?\s*$", re.IGNORECASE)
 _MODEL_COMMAND = re.compile(r"^/model(?:\s+(\S+))?\s*$", re.IGNORECASE)
 _LIMITS_TIMEOUT_SECONDS = 5.0
+# How long the process may take to end its sessions after stdin has closed.
+_EXIT_TIMEOUT_SECONDS = 15.0
 # How long session/close waits for a cancelled turn to end.
 _CLOSE_TIMEOUT_SECONDS = 10.0
 _USAGE_COMMAND = re.compile(r"^/usage\s*$", re.IGNORECASE)
@@ -1125,9 +1128,19 @@ class CopperAcpAgent:
         return session.agents
 
     async def aclose(self) -> None:
-        """Stop the local agents of every session (the process is ending)."""
-        agents = [item.agents for item in self.sessions.values() if item.agents is not None]
-        await asyncio.gather(*(item.aclose() for item in agents), return_exceptions=True)
+        """End every session with its turn, commands and local agents (stdin has closed)."""
+        sessions = list(self.sessions.values())
+        try:
+            async with asyncio.timeout(_EXIT_TIMEOUT_SECONDS):
+                await asyncio.gather(
+                    *(self._end_session(item) for item in sessions), return_exceptions=True
+                )
+        except TimeoutError:
+            logger.warning("A session did not end in time; its commands are ended now")
+        finally:
+            for session in sessions:
+                if session.broker.background.trees is not None:
+                    session.broker.background.trees.kill_all()
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == PROVIDERS_LIST_METHOD:
@@ -1184,13 +1197,15 @@ class CopperAcpAgent:
 
     def _new_broker(self, workspace: Path) -> LocalToolBroker:
         normal_shell, dangerous_shell = shell_auto_allow_settings()
-        return LocalToolBroker(
+        broker = LocalToolBroker(
             workspace,
             mode=self.approval,
             always_allow_shell_commands=normal_shell,
             always_allow_dangerous_shell_commands=dangerous_shell,
             strict=self.strict,
         )
+        broker.background.trees = ProcessTrees()
+        return broker
 
     def _register(
         self,
@@ -1348,6 +1363,7 @@ class CopperAcpAgent:
         previous = self.sessions.get(session_id)
         if previous is not None and previous.agents is not None:
             await previous.agents.aclose()
+        running = previous.broker.background if previous is not None else None
         session = self._register(
             session_id,
             workspace,
@@ -1361,6 +1377,8 @@ class CopperAcpAgent:
             ),
             login=login_id(credential),
         )
+        if running is not None:
+            session.broker.background = running  # the chat's commands go on
         for update in replay_updates(messages):
             await self.conn.session_update(session_id=session_id, update=update)
         if current_compaction(values) is not None:
@@ -1553,7 +1571,8 @@ class CopperAcpAgent:
             await asyncio.wait({turn}, timeout=_CLOSE_TIMEOUT_SECONDS)
         await session.broker.cancel_all()
         if session.agents is not None:
-            await session.agents.aclose()
+            await session.agents.aclose()  # politely first; what is left is ended below
+        await session.broker.close()
         self.sessions.pop(session.session_id, None)
 
     async def set_session_mode(
