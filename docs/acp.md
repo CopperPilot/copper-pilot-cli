@@ -64,9 +64,10 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    the content once more on the open file. A folder on the way that was swapped for a link or for
    another folder of the same name counts as a change too, also when the file is a new one or its
    content is the same, and so does another folder in place of `cwd` or of any folder above them.
-   Two CLI processes that write the same file take turns; if that is not possible for ten seconds,
-   the call ends with an error and nothing is written. The CLI does not lock your files and does
-   not mind a lock of yours. Reads inside the project ask nobody; they stay in the
+   Two CLI processes that write the same file take turns. If the other one takes longer than ten
+   seconds, or the CLI cannot reserve the file because its own data folder is read-only or full,
+   the call ends with an error that says so and nothing is written. The CLI does not lock your
+   files and does not mind a lock of yours. Reads inside the project ask nobody; they stay in the
    folder they started in. On Windows and macOS this is checked before and after a listing or
    search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
