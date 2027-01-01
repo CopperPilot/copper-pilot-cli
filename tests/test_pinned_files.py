@@ -225,8 +225,8 @@ print(result.get("code") or result.get("error") or "written", flush=True)
 """
 
 
-@pytest.mark.parametrize("second_one", ["if_match", "plain", "impatient", "strict"])
-async def test_a_process_waits_for_the_write_of_another(root: Path, second_one: str) -> None:
+@pytest.mark.parametrize("patience", ["patient", "plain", "impatient", "strict"])
+async def test_two_processes_with_the_same_if_match_write_once(root: Path, patience: str) -> None:
     """Then it compares, if it has anything to compare. After a while, only the strict
     profile gives up: otherwise a write never failed for this, and still does not."""
     target = root / "board.kicad_pcb"
@@ -248,14 +248,14 @@ async def test_a_process_waits_for_the_write_of_another(root: Path, second_one: 
     second = None
     try:
         assert [await line(first), await line(first)] == ["started", "writing"]
-        second = await writer("two", second_one)
+        second = await writer("two", patience)
         assert await line(second) == "started"
         answer = asyncio.create_task(line(second))
-        waits = second_one in {"if_match", "plain"}
+        waits = patience in {"patient", "plain"}
         if waits:
             await asyncio.sleep(0.7)  # it has written by now if nothing holds it
             assert target.read_bytes() == b"base", "others can still read the file"
-        elif second_one == "strict":
+        elif patience == "strict":
             assert "could not be reserved for this write; nothing was done" in await answer
             assert target.read_bytes() == b"base"
         else:
@@ -265,9 +265,9 @@ async def test_a_process_waits_for_the_write_of_another(root: Path, second_one: 
         first.stdin.write(b"\n")
         assert await line(first) == "written"
         if waits:
-            expected = "written" if second_one == "plain" else deepagents_tools.FILE_CHANGED_CODE
+            expected = "written" if patience == "plain" else deepagents_tools.FILE_CHANGED_CODE
             assert await answer == expected
-        assert target.read_bytes() == (b"two" if second_one == "plain" else b"one")
+        assert target.read_bytes() == (b"two" if patience == "plain" else b"one")
     finally:
         for process in (first, second):
             if process is not None:
