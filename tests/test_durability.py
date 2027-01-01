@@ -619,7 +619,7 @@ async def test_cancelled_turn_is_not_retried_and_keeps_progress(monkeypatch, tmp
 async def test_background_processes_feed_a_continuation_turn(monkeypatch, tmp_path) -> None:
     manager = BackgroundProcessManager()
     started = await run_shell(
-        py("import time; time.sleep(0.3); print('bg done')"),
+        py("import time; time.sleep(1.5); print('bg done')"),
         tmp_path,
         manager=manager,
         foreground_seconds=0.05,
