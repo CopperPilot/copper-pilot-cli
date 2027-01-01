@@ -19,6 +19,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from copper_pilot_cli.pinned_files import opened, pinned_parent, sha256_of
+
 MAX_COMMAND_BYTES = 64 * 1024
 MAX_ARGUMENT_BYTES = 256 * 1024
 MAX_PATHS = 200
@@ -84,10 +86,17 @@ def resolve_target(workspace: Path, raw: str) -> Path:
     return candidate.resolve(strict=False)
 
 
-def _tree_fingerprint(root: Path) -> str:
+def _tree_fingerprint(root: Path, parent: int | None) -> str:
+    """Of everything below ``root``; through the open folder ``parent`` if there is one."""
     digest = hashlib.sha256()
     entries = 0
-    for current, dirs, files in os.walk(root):
+    top = str(root) if parent is None else root.name
+    walk = (
+        ((current, dirs, files, None) for current, dirs, files in os.walk(top))
+        if parent is None
+        else os.fwalk(top, dir_fd=parent)
+    )
+    for current, dirs, files, folder in walk:
         dirs.sort()
         for name in sorted([*dirs, *files]):
             entries += 1
@@ -98,10 +107,14 @@ def _tree_fingerprint(root: Path) -> str:
                 )
             path = os.path.join(current, name)
             try:
-                info = os.lstat(path)
+                info = (
+                    os.lstat(path)
+                    if folder is None
+                    else os.stat(name, dir_fd=folder, follow_symlinks=False)
+                )
             except OSError:
                 continue
-            record = (os.path.relpath(path, root), info.st_mode, info.st_size, info.st_mtime_ns)
+            record = (os.path.relpath(path, top), info.st_mode, info.st_size, info.st_mtime_ns)
             digest.update(repr(record).encode("utf-8", "surrogatepass"))
     return digest.hexdigest()
 
@@ -120,23 +133,37 @@ def path_state(workspace: Path, raw: str, access: str) -> PathState:
         state="missing",
     )
     try:
-        info = os.lstat(path)
+        with pinned_parent(path) as parent:
+            return _look(found, parent)
     except (FileNotFoundError, NotADirectoryError):
         return found
     except OSError as exc:
         raise NotShowable(f"{path} cannot be read") from exc
-    if stat.S_ISDIR(info.st_mode):
-        return replace(found, state="directory", tree=_tree_fingerprint(path))
-    if not stat.S_ISREG(info.st_mode):
-        return replace(found, state="other")
-    digest = hashlib.sha256()
+
+
+def _look(target: PathState, parent: int | None) -> PathState:
+    """``target`` as it is now in the open folder ``parent`` (by its path on Windows)."""
+    path = Path(target.path)
+    target = replace(target, state="missing", sha256=None, size=None, tree=None)
+    where = path if parent is None or path == path.parent else path.name
     try:
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-    except OSError as exc:
-        raise NotShowable(f"{path} cannot be read") from exc
-    return replace(found, state="file", sha256=digest.hexdigest(), size=info.st_size)
+        info = os.stat(where, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return target
+    if stat.S_ISDIR(info.st_mode):
+        return replace(target, state="directory", tree=_tree_fingerprint(path, parent))
+    if not stat.S_ISREG(info.st_mode):
+        return replace(target, state="other")
+    with opened(path, os.O_RDONLY, parent) as descriptor:
+        return replace(target, state="file", sha256=sha256_of(descriptor), size=info.st_size)
+
+
+def is_still(target: PathState, parent: int | None) -> bool:
+    """Whether the open folder ``parent`` still holds what ``target`` showed."""
+    try:
+        return _look(target, parent) == target
+    except (NotShowable, OSError):
+        return False
 
 
 def _encoded(arguments: dict[str, Any]) -> bytes:
@@ -234,6 +261,7 @@ __all__ = [
     "PathState",
     "changed_since",
     "describe_action",
+    "is_still",
     "path_state",
     "resolve_target",
 ]

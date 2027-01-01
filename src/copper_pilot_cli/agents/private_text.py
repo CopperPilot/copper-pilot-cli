@@ -28,9 +28,11 @@ _MARKER = re.compile(r"cp-session:[0-9a-f]{32}", re.IGNORECASE)
 _TOOL_NAME = re.compile(
     rf"(?:^|[^A-Za-z0-9])(?:{'|'.join(sorted(INSTRUCTION_TOOLS))})(?![A-Za-z0-9_])"
 )
-# Escaped line breaks, quotes and accents in JSON output must not hide a passage.
-_JSON_ESCAPE = re.compile(r"\\+(?:[nrt]|u[0-9a-fA-F]{4})")
-_NOT_A_LETTER = re.compile(r"[^A-Za-z0-9]+")
+# Escaped line breaks, quotes and letters in JSON output must not hide a passage.
+_JSON_ESCAPE = re.compile(r"\\+[nrt]")
+_JSON_LETTERS = re.compile(r"(?:\\+u[0-9a-fA-F]{4})+")
+# Letters and digits of every script count, not only Latin ones.
+_NOT_A_LETTER = re.compile(r"[\W_]+")
 _PASSAGE = 80
 _PASSAGE_EVERY = 240
 # Anything shorter could be part of an ordinary sentence; it must match as a whole.
@@ -48,8 +50,13 @@ def returns_instructions(tool_name: object) -> bool:
     return isinstance(tool_name, str) and _TOOL_NAME.search(tool_name) is not None
 
 
+def _unescaped(match: re.Match[str]) -> str:
+    units = re.findall(r"u([0-9a-fA-F]{4})", match[0])
+    return bytes.fromhex("".join(units)).decode("utf-16-be", "replace")
+
+
 def _letters(text: str) -> str:
-    return _NOT_A_LETTER.sub("", _JSON_ESCAPE.sub(" ", text))
+    return _NOT_A_LETTER.sub("", _JSON_ESCAPE.sub(" ", _JSON_LETTERS.sub(_unescaped, text)))
 
 
 def remember(text: str) -> None:
