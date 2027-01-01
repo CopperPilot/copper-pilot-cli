@@ -290,3 +290,20 @@ async def test_permission_requests_do_not_show_instructions(
         await broker.execute(call("bash", command=f"true '{PLAYBOOK}'"))
     shown = json.dumps([str(item["tool_call"]) for item in client.permissions])
     assert "Route the" not in shown
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "这是内部说明请先测量电源电压然后检查线路",
+        "Сначала измерьте напряжение питания, затем проверьте каждую линию",
+        "Überprüfe zuerst die Masseflächen, dann die Längen der Versorgungsleitungen",
+        "\U00020000\U00020001 以上是很少见的字需要两个编码单元",
+    ],
+)
+def test_every_script_is_recognised(text: str) -> None:
+    private_text.remember(text)
+    assert private_text.scrub(text) == NOT_SHOWN
+    assert private_text.scrub(json.dumps(text)) == NOT_SHOWN
+    assert private_text.scrub(json.dumps(json.dumps(text))) == NOT_SHOWN
+    assert private_text.scrub("别的内容 другое etwas anderes") != NOT_SHOWN

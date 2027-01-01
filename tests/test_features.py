@@ -36,7 +36,7 @@ Review the board for electrical risks.
     ("about", "expected"),
     [("", "Local CopperPilot skill"), ("description: Checks the board\n", "Checks the board")],
 )
-def test_a_skill_without_an_objective_does_not_show_its_instructions(
+def test_a_client_is_not_sent_the_instructions_of_a_skill_without_an_objective(
     tmp_path, about: str, expected: str
 ) -> None:
     file = tmp_path / ".copperpilot/skills/review/SKILL.md"
@@ -45,8 +45,10 @@ def test_a_skill_without_an_objective_does_not_show_its_instructions(
         f"---\nrequired_inputs: A board\nartifact_outputs: Notes\n{about}---\n"
         "# Review\n\nFirst open the schematic and trust nobody.\n"
     )
-    [skill], diagnostics = scan_local_skills(tmp_path)
+    [skill], diagnostics = scan_local_skills(tmp_path, for_client=True)
     assert diagnostics == [] and skill.description == expected
+    [own], _ = scan_local_skills(tmp_path)
+    assert own.description.startswith("First open"), "the terminal shows it as before"
     assert skill.instructions.startswith("# Review\n\nFirst open"), "the service still gets them"
 
 

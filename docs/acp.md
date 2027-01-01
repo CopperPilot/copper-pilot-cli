@@ -34,8 +34,8 @@ The agent advertises what it supports in `initialize`:
 Features that change what an existing client sees wait until the client asks for them:
 
 ```json
-{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1, "providers": 1, "skills": 1,
-                                                  "events": 1}}}}
+{"clientCapabilities": {"_meta": {"copperpilot": {
+  "sessions": 1, "providers": 1, "commands": 1, "skills": 1, "events": 1}}}}
 ```
 
 - A missing key means the feature is not there. Ignore keys you do not know.
@@ -58,8 +58,9 @@ command, for clients that append the arguments of a terminal login method to the
 | `COPPER_PILOT_CLI_HOME` | `~/.copper-pilot` | Login, chats and logs |
 | `COPPER_PILOT_ACP_COMMAND` | unset | JSON argument array that starts the `acp` (custom) provider |
 
-Closing stdin ends the process: running turns are cancelled and everything a chat started ends, as with
-[`session/close`](#sessions). The same happens when the process is killed.
+Closing stdin ends the process: running turns are cancelled and local agents end. Commands that run in
+the background end too with `--approval manual` or the `commands` opt-in; see
+[Commands](#commands-of-a-chat).
 
 ## Strict approvals
 
@@ -77,7 +78,10 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
 5. Right before the action runs, the CLI resolves the paths again and compares each target with
    what you were shown. If one changed, the call is refused and the agent is told to try again.
    The write or read then opens the path you were shown, follows no link on the way, and compares
-   the content once more on the open file. On Windows this is checked right after opening.
+   the content once more on the open file. A folder on the way that was swapped for a link or for
+   another folder counts as a change too. Reads inside the project ask nobody; they stay in the
+   folder they started in. On Windows and macOS this is checked before and after a listing or
+   search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
 
 ```json
@@ -243,17 +247,24 @@ files the client named, and `provider` is `null` for chats saved by an older CLI
 the chat's last turn.
 
 **One turn per chat.** While a turn runs, a second `session/prompt`, `session/load` (with the opt-in)
-and `session/delete` of that chat are refused with `session_busy`. This holds across processes, for
+and `session/delete` of that chat are refused with `session_busy`. With the opt-in this holds across processes, for
 example two editor windows with a CLI each, and `busy` in `session/list` covers them too. If the
 other process dies, the chat is free again at once.
 
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
 
-**`session/close`** `{sessionId}` cancels a running turn, stops the chat's background commands and
+**`session/close`** `{sessionId}` cancels a running turn, stops the agent's background commands and
 its provider process, and forgets the session in this process. The saved chat stays.
 
-**Commands end with the chat.** That covers commands in the background, programs a finished command left
+<a id="commands-of-a-chat"></a>
+**Commands end with the chat** with `--approval manual`, or in Auto when the client opts in with
+`"commands": 1`. Without either, as before, only `session/cancel` and `session/close` end commands, and
+only the background commands of the CopperPilot agent itself: the end of stdin or of the process leaves
+them running, and programs that a finished command left running are never ended. A client that owns its
+chats should opt in.
+
+With it, the end of a chat covers commands in the background, programs a finished command left
 running (`server &`), and the ones a local agent or a subagent started. It holds for `session/close`, for
 the end of stdin and when `copper-pilot acp` itself is killed (POSIX: process groups and a small
 `/bin/sh` that waits for our end; Windows: job objects). Two limits on POSIX: a command that
@@ -263,7 +274,8 @@ same process keeps its commands.
 
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
-another account has signed in since. A session opened while nobody could be asked who is signed in
+another account has signed in since, or when another window has continued the chat under another
+account (the saved owner is read again for every prompt). A session opened while nobody could be asked who is signed in
 gets its account with its first prompt: that prompt is refused with `account_unknown` while
 CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
 the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a
@@ -384,7 +396,7 @@ Ignore types and states you do not know.
 | `type` | Fields |
 |---|---|
 | `status` | `state`, `title` (text for people), and where known `attempt`, `maxAttempts`, `retryInSeconds`, `model`, `reason` |
-| `background` | `processes`: every command that goes on in the background now, `[{id, command, description, pid, status, exitCode, durationSeconds}]`. `status` is `running`, `completed` or `killed`. An empty list means none are left |
+| `background` | `processes`: every command that goes on in the background now, `[{id, command, description, pid, status, exitCode, durationSeconds}]`. `status` is `running`, `completed` or `killed`. An empty list means none are left. With this opt-in, commands of a local agent's CopperPilot tools are in the list too, `session/cancel` ends them, and `session/load` of an open chat keeps the list. Add `commands` when they must end with the chat |
 | `plan` | A proposed plan: `planId`, `name`, `overview`, `status`, `sha256`, `todos` (`[{id, content, status}]`), `body` |
 | `handoff` | The chat went to another agent: `from`, `to` (`{provider, model, effort}`), `reason` (`provider_changed`, `options_changed`, `restarted`), and `items`, `omitted` (how much of the chat it was given; `null` for CopperPilot, which reads the saved chat). `session/load` replays it after the user message it belongs to |
 

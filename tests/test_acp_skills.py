@@ -287,5 +287,8 @@ def test_skill_files_outside_the_project_or_unreadable_are_skipped(tmp_path: Pat
     except OSError:
         pytest.skip("no symbolic links here")
     project_skill(root, "binary").write_bytes(b"---\n\xff\xfe")
-    skills, problems = scan_local_skills(root)
+    skills, problems = scan_local_skills(root, for_client=True)
     assert skills == [] and len(problems) == 2
+    # The terminal still uses a skill that is shared through a link.
+    [shared], [unreadable] = scan_local_skills(root)
+    assert shared.id == good.parent.name and "Unreadable" in unreadable

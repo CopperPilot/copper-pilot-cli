@@ -570,6 +570,10 @@ searches run freely. Writes, edits, deletes, and shell commands are gated:
 | Auto | `-y` / `--auto-approve`, or a saved Auto preference | Permit deterministic routine actions; still prompt for unknown actions. |
 | YOLO | `--yolo` | Permit local side effects without prompting. |
 
+A headless run (`-n`) has nobody to ask. In Manual, the default, every command and write is
+refused, including the ones CopperPilot uses to find `kicad-cli`, so checks such as ERC report
+KiCad as missing. Use `--auto-approve` there; the run says on stderr when it refused something.
+
 `--yolo` wins over `--auto-approve`. Saved preferences never enable YOLO.
 
 ### Outside the workspace

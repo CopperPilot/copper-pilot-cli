@@ -13,6 +13,7 @@ import yaml
 from copper_pilot_cli.copper_auth import DeviceCredential
 from copper_pilot_cli.copper_protocol import PlanContext, PlanTodo
 from copper_pilot_cli.copper_widgets import CompletionEntry
+from copper_pilot_cli.pinned_files import read_bytes
 
 MAX_LOCAL_SKILLS = 32
 MAX_SKILL_BYTES = 64 * 1024
@@ -74,18 +75,16 @@ class LocalSkill:
         )
 
 
-def _description(metadata: dict[str, Any], body: str) -> str:
-    """What the skill says about itself; never a line of its instructions.
-
-    The description is shown in lists and sent to clients, and the body of a skill
-    without an Objective is instructions from its first line on.
-    """
+def _description(metadata: dict[str, Any], body: str, *, for_client: bool) -> str:
+    """The skill's Objective. Without one, the body is instructions from its first line on,
+    which a client is not sent: it gets what the frontmatter says."""
     objective = re.search(
         r"^##\s+Objective\s*\n+([\s\S]*?)(?:\n##\s|\n#+\s|$)",
         body,
         re.IGNORECASE | re.MULTILINE,
     )
-    value = objective.group(1) if objective else str(metadata.get("description") or "")
+    fallback = str(metadata.get("description") or "") if for_client else body
+    value = objective.group(1) if objective else fallback
     paragraphs = [
         re.sub(r"\s+", " ", chunk).strip()
         for chunk in re.split(r"\n\s*\n", value)
@@ -94,8 +93,14 @@ def _description(metadata: dict[str, Any], body: str) -> str:
     return (paragraphs[0] if paragraphs else "Local CopperPilot skill")[:MAX_DESCRIPTION]
 
 
-def scan_local_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
-    """Read bounded `.copperpilot/skills/<id>/SKILL.md` entries."""
+def scan_local_skills(
+    workspace: Path, *, for_client: bool = False
+) -> tuple[list[LocalSkill], list[str]]:
+    """Read bounded `.copperpilot/skills/<id>/SKILL.md` entries.
+
+    ``for_client``: for a list that leaves this process. Only files that are really in the
+    project, and no line of their instructions.
+    """
     root = workspace / ".copperpilot" / "skills"
     skills: list[LocalSkill] = []
     diagnostics: list[str] = []
@@ -107,14 +112,15 @@ def scan_local_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
         if not folder.is_dir() or not SKILL_ID.fullmatch(identifier) or not file.is_file():
             diagnostics.append(f"Ignored invalid local skill folder: {folder.name}")
             continue
-        if not file.resolve().is_relative_to(workspace.resolve()):
-            diagnostics.append(f"Ignored local skill outside the project: {identifier}")
-            continue
         try:
-            if file.stat().st_size > MAX_SKILL_BYTES:
+            real = file.resolve()
+            if for_client and not real.is_relative_to(workspace.resolve()):
+                diagnostics.append(f"Ignored local skill outside the project: {identifier}")
+                continue
+            if real.stat().st_size > MAX_SKILL_BYTES:
                 diagnostics.append(f"Ignored oversized local skill: {identifier}")
                 continue
-            text = file.read_text(encoding="utf-8")
+            text = read_bytes(real).decode("utf-8")
         except (OSError, UnicodeDecodeError):
             diagnostics.append(f"Unreadable local skill: {identifier}")
             continue
@@ -146,7 +152,7 @@ def scan_local_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
             LocalSkill(
                 id=identifier,
                 label=label,
-                description=_description(metadata, body),
+                description=_description(metadata, body, for_client=for_client),
                 required_inputs=required,
                 artifact_outputs=outputs,
                 instructions=(

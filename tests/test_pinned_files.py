@@ -48,7 +48,7 @@ def test_create_replace_remove(root: Path) -> None:
     assert path.read_bytes() == b"o"
     replace_file(root / "new.txt", Expected(None), lambda _old: b"new")
     with pytest.raises(TargetChanged):
-        remove(root / "a", lambda: False)
+        remove(root / "a", lambda _folder: False)
     remove(root / "a")
     remove(root / "new.txt")
     assert list(root.iterdir()) == []

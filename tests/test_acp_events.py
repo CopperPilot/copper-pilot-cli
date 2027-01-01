@@ -15,6 +15,7 @@ from test_acp_providers import LocalAgent, connect, local  # noqa: F401 - a fixt
 from test_acp_sessions import Hosted, chat, code_of, hosted, say, until  # noqa: F401 - a fixture
 
 from copper_pilot_cli import acp_events
+from copper_pilot_cli.agents.runtime import BridgeBroker
 from copper_pilot_cli.copper_acp import CopperAcpAgent
 from copper_pilot_cli.copper_graph import resume_event, retry_event
 from copper_pilot_cli.copper_protocol import CopperEvent, EventKind
@@ -214,6 +215,18 @@ async def test_loading_an_open_chat_again_still_reports_its_commands(tmp_path: P
     await until(lambda: len(events(agent, "background")) == 2)
     assert events(agent, "background")[-1]["processes"] == []
     assert not session.sending, "the new session tells it"
+
+
+async def test_commands_of_a_local_agent_are_in_the_same_list(tmp_path: Path) -> None:
+    agent, session = await started(tmp_path)
+    assert session.broker.background.trees is None, "listing them does not end them"
+    bridge = BridgeBroker(lambda: session.broker).current()
+    bridge.foreground_seconds = 0.1
+    await bridge._execute_shell({"command": f'"{sys.executable}" -c "import time; time.sleep(60)"'})
+    await until(lambda: len(events(agent, "background")) == 1)
+    await agent.close_session(session.session_id)
+    await until(lambda: len(events(agent, "background")) == 2)
+    assert events(agent, "background")[-1]["processes"] == []
 
 
 @pytest.mark.parametrize("feature", ["sessions", "events"])

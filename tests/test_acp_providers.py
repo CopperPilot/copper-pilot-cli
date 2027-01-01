@@ -394,7 +394,7 @@ async def test_only_the_agents_the_client_names_are_started(
 
 
 async def test_loading_an_open_chat_again_keeps_its_commands(tmp_path: Path) -> None:
-    agent = await connect()
+    agent = await connect("providers", "sessions", "commands")
     session = await chat(agent, tmp_path)
     broker = agent.sessions[session].broker
     broker.foreground_seconds = 0.1
