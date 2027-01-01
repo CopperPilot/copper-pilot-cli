@@ -30,7 +30,7 @@ def _store() -> Path:
     return paths().state / "account.json"
 
 
-def _login_id(credential: DeviceCredential) -> str:
+def login_id(credential: DeviceCredential) -> str:
     """Ties the remembered account to one login without repeating its key."""
     return hashlib.sha256(f"copper-pilot login\n{credential.api_key}".encode()).hexdigest()
 
@@ -48,7 +48,7 @@ def remember_account(credential: DeviceCredential, limits: dict[str, Any]) -> st
             if _is_stored(credential):
                 atomic_write_text(
                     _store(),
-                    json.dumps({"login": _login_id(credential), "account": identifier}),
+                    json.dumps({"login": login_id(credential), "account": identifier}),
                     mode=0o600,
                 )
     return identifier
@@ -68,7 +68,7 @@ def known_account(credential: DeviceCredential) -> str | None:
         data = json.loads(_store().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("login") != _login_id(credential):
+    if not isinstance(data, dict) or data.get("login") != login_id(credential):
         return None
     identifier = data.get("account")
     return identifier if isinstance(identifier, str) else None

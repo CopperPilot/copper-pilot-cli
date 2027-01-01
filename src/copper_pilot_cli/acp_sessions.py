@@ -163,24 +163,24 @@ async def _saved_chats(
     """Chats by newest checkpoint (ids sort by time), with that checkpoint's metadata."""
     if not get_db_path().exists():
         return []
-    where = ["json_extract(metadata, '$.agent_name') = ?"]
+    # The folder is the newest checkpoint's: a chat that moved is listed where it is now.
+    inner, outer = ["json_extract(metadata, '$.agent_name') = ?"], ["1"]
     values: list[Any] = [COPPER_AGENT_NAME]
-    for column, value in (("thread_id", thread_id), ("json_extract(metadata, '$.cwd')", cwd)):
+    for clauses, clause, value in (
+        (inner, "thread_id = ?", thread_id),
+        (outer, "page.last < ?", before),
+        (outer, "json_extract(newest.metadata, '$.cwd') = ?", cwd),
+    ):
         if value is not None:
-            where.append(f"{column} = ?")
+            clauses.append(clause)
             values.append(value)
-    having = ""
-    if before is not None:
-        having = "HAVING MAX(checkpoint_id) < ?"
-        values.append(before)
     query = (
         "SELECT page.thread_id, page.first, page.last, newest.metadata FROM ("  # noqa: S608  # fixed fragments, values use ? placeholders
         "SELECT thread_id, MIN(checkpoint_id) AS first, MAX(checkpoint_id) AS last "
-        f"FROM checkpoints WHERE {' AND '.join(where)} GROUP BY thread_id {having} "
-        "ORDER BY last DESC LIMIT ?) AS page "
+        f"FROM checkpoints WHERE {' AND '.join(inner)} GROUP BY thread_id) AS page "
         "JOIN checkpoints AS newest "
         "ON newest.thread_id = page.thread_id AND newest.checkpoint_id = page.last "
-        "ORDER BY page.last DESC"
+        f"WHERE {' AND '.join(outer)} GROUP BY page.thread_id ORDER BY page.last DESC LIMIT ?"
     )
     async with _connect() as conn:
         if not await _table_exists(conn, "checkpoints"):

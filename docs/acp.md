@@ -220,7 +220,13 @@ Give only the keys you know; the rest are discovered. They are saved with the ch
 Chats of another account are left out. Each entry has `sessionId`, `cwd`, `title` (the first
 prompt, shortened), `updatedAt` and
 `_meta.copperpilot {createdAt, owner, project, loaded, busy, unfinishedTurn}`. `project` holds the
-files the client named. `unfinishedTurn` is a hint here; `session/load` has the final word.
+files the client named. `unfinishedTurn` is a hint here; `session/load` has the final word. `cwd`
+filters on the folder of the chat's last turn.
+
+**One turn per chat.** While a turn runs, a second `session/prompt`, `session/load` (with the opt-in)
+and `session/delete` of that chat are refused with `session_busy`. This holds across processes, for
+example two editor windows with a CLI each, and `busy` in `session/list` covers them too. If the
+other process dies, the chat is free again at once.
 
 **`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
 Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
@@ -230,9 +236,11 @@ its provider process, and forgets the session in this process. The saved chat st
 
 **Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
 account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
-another account has signed in since. `session/delete` always checks the account. A chat belongs to
-the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or while nobody
-could be asked who is signed in: they load, and it is the client's choice to trust them. This keeps
+another account has signed in since. A session opened while nobody could be asked who is signed in
+gets its account with its first prompt: that prompt is refused with `account_unknown` while
+CopperPilot still cannot be asked, and with `not_owner` after a new login. `session/delete` always checks the account. A chat belongs to
+the account of its last turn. `owner` is `unknown` for chats saved by an older CLI, or by a
+client without the opt-in while nobody could be asked: they load, and it is the client's choice to trust them. This keeps
 accounts apart in a client; it does not protect files from the user of the computer.
 
 **Unfinished turns.** When a turn stopped early, `unfinishedTurn` is

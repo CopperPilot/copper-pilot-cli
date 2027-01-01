@@ -179,19 +179,20 @@ class LockBusyError(RuntimeError):
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+def file_lock(path: Path, *, wait: bool = True, remove: bool = False) -> Generator[None]:
     """Hold an exclusive lock on ``path``; the system releases it if the process dies.
 
     Not reentrant: a second lock on the same file waits for the first, also here.
+    ``remove`` deletes the file afterwards, for locks that come in large numbers.
 
     Raises:
         LockBusyError: It is taken and ``wait`` is false.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as handle:
-        if sys.platform == "win32":
-            import msvcrt
+    if sys.platform == "win32":
+        import msvcrt
 
+        with open(path, "a") as handle:
             while True:
                 handle.seek(0)
                 try:
@@ -206,17 +207,31 @@ def file_lock(path: Path, *, wait: bool = True) -> Generator[None]:
             finally:
                 handle.seek(0)
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            return
-        import fcntl
+        if remove:
+            with contextlib.suppress(OSError):  # somebody else has it open by now
+                path.unlink()
+        return
+    import fcntl
 
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LockBusyError(str(path)) from exc
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    while True:
+        with open(path, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise LockBusyError(str(path)) from exc
+            try:
+                current = os.path.samestat(os.fstat(handle.fileno()), path.stat())
+            except FileNotFoundError:
+                current = False
+            if not current:
+                continue  # the last holder removed this file; lock the new one
+            try:
+                yield
+            finally:
+                if remove:
+                    path.unlink(missing_ok=True)
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            return
 
 
 @contextlib.contextmanager
