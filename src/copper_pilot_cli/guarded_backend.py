@@ -46,8 +46,8 @@ from copper_pilot_cli.pinned_files import (
     current_guard,
 )
 
-# Somebody else has the file or changed it. Anything else only means that it cannot be pinned.
-_REFUSED = (TargetBusy, TargetMoved, TargetChanged)
+# Somebody else changed it. Anything else only means that it cannot be pinned.
+_REFUSED = (TargetMoved, TargetChanged)
 
 
 def _sha256(data: bytes) -> str:
@@ -183,6 +183,24 @@ class GuardedBackend(LocalShellBackend):
             ):
                 guard.digest = pinned_files.sha256_of(handle.fileno())
 
+    @contextlib.contextmanager
+    def _writing(self, file_path: str) -> Generator[str | None]:
+        """One process at a time; yields why an approved change cannot be made now."""
+        guard = current_guard()
+        approved = guard.path if guard is not None else None
+        with contextlib.ExitStack() as stack:
+            refused = None
+            try:
+                target = approved or self._resolve_path(file_path)
+                stack.enter_context(pinned_files.writing(target, required=approved is not None))
+            except TargetBusy as exc:
+                assert guard is not None
+                guard.failure = exc
+                refused = str(exc)
+            except (OSError, RuntimeError, ValueError):
+                pass  # not a path: the write itself says so
+            yield refused
+
     def _replace(
         self, guard: WriteGuard, file_path: str, change: bytes | Callable[[bytes], bytes]
     ) -> str | None:
@@ -205,13 +223,19 @@ class GuardedBackend(LocalShellBackend):
         return None
 
     def write(self, file_path: str, content: str) -> WriteResult:
+        with self._writing(file_path) as refused:
+            if refused:
+                return WriteResult(error=f"Error writing file '{file_path}': {refused}")
+            return self._write(file_path, content)
+
+    def _write(self, file_path: str, content: str) -> WriteResult:
         guard = current_guard()
         if guard is not None and guard.expected is not None:
             try:
                 error = self._replace(guard, file_path, content.encode("utf-8"))
             except _Unguarded:
                 guard.expected = None
-                return self.write(file_path, content)
+                return self._write(file_path, content)
             if error is not None:
                 return WriteResult(error=f"Error writing file '{file_path}': {error}")
             return WriteResult(path=file_path)
@@ -227,6 +251,18 @@ class GuardedBackend(LocalShellBackend):
         old_string: str,
         new_string: str,
         replace_all: bool = False,  # noqa: FBT001, FBT002 - Deep Agents' signature
+    ) -> EditResult:
+        with self._writing(file_path) as refused:
+            if refused:
+                return EditResult(error=f"Error editing file '{file_path}': {refused}")
+            return self._edit(file_path, old_string, new_string, replace_all)
+
+    def _edit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool,  # noqa: FBT001
     ) -> EditResult:
         guard = current_guard()
         if guard is None or guard.expected is None:
@@ -257,7 +293,7 @@ class GuardedBackend(LocalShellBackend):
             error = self._replace(guard, file_path, change)
         except _Unguarded:
             guard.expected = None
-            return self.edit(file_path, old_string, new_string, replace_all)
+            return self._edit(file_path, old_string, new_string, replace_all)
         except _NotReplaced as exc:
             return EditResult(error=str(exc))
         if error is not None:
@@ -265,6 +301,12 @@ class GuardedBackend(LocalShellBackend):
         return EditResult(path=file_path, occurrences=occurrences)
 
     def delete(self, file_path: str) -> DeleteResult:
+        with self._writing(file_path) as refused:
+            if refused:
+                return DeleteResult(error=f"Error deleting '{file_path}': {refused}")
+            return self._delete(file_path)
+
+    def _delete(self, file_path: str) -> DeleteResult:
         guard = current_guard()
         if guard is None or guard.check is None:
             with pinned_files.WRITE_LOCK:
@@ -273,7 +315,7 @@ class GuardedBackend(LocalShellBackend):
             pinned_files.remove(
                 self._target(guard, file_path),
                 guard.check,
-                guard.expected.folder if guard.expected is not None else None,
+                guard.expected.folders if guard.expected is not None else None,
             )
         except FileNotFoundError:
             return DeleteResult(error=f"Error: '{file_path}' not found")
@@ -283,19 +325,29 @@ class GuardedBackend(LocalShellBackend):
         return DeleteResult(path=file_path)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        responses = []
+        for file_path, content in files:
+            with self._writing(file_path) as refused:
+                responses += (
+                    [FileUploadResponse(path=file_path, error="invalid_path")]
+                    if refused
+                    else self._upload(file_path, content)
+                )
+        return responses
+
+    def _upload(self, file_path: str, content: bytes) -> list[FileUploadResponse]:
         guard = current_guard()
-        if guard is not None and guard.expected is not None and len(files) == 1:
-            file_path, content = files[0]
+        if guard is not None and guard.expected is not None:
             try:
                 error = self._replace(guard, file_path, content)
             except _Unguarded:
                 guard.expected = None
-                return self.upload_files(files)
+                return self._upload(file_path, content)
             return [FileUploadResponse(path=file_path, error="invalid_path" if error else None)]
         with pinned_files.WRITE_LOCK:
-            responses = super().upload_files(files)
-            if len(files) == 1 and not responses[0].error:
-                self._record(guard, files[0][0])
+            responses = super().upload_files([(file_path, content)])
+            if not responses[0].error:
+                self._record(guard, file_path)
             return responses
 
 

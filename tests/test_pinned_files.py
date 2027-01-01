@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from copper_pilot_cli import deepagents_tools, pinned_files
+from copper_pilot_cli.copper_config import LockBusyError, paths
 from copper_pilot_cli.copper_protocol import ToolRequest
 from copper_pilot_cli.copper_tools import ApprovalMode, ApprovalRequest, LocalToolBroker
 from copper_pilot_cli.pinned_files import (
@@ -201,8 +202,9 @@ from copper_pilot_cli import pinned_files
 from copper_pilot_cli.copper_protocol import ToolRequest
 from copper_pilot_cli.copper_tools import ApprovalMode, LocalToolBroker
 root, text, digest, pause = sys.argv[1:]
-if pause == "impatient":
-    pinned_files._FILE_LOCK_SECONDS = 0.3
+strict = pause == "strict"
+if pause in {"impatient", "strict"}:
+    pinned_files._WRITE_LOCK_SECONDS = 0.3
 write = pinned_files._write_all
 def slowly(descriptor, data):
     if pause == "yes":
@@ -211,25 +213,29 @@ def slowly(descriptor, data):
     write(descriptor, data)
 pinned_files._write_all = slowly
 request = ToolRequest(
-    tool_call_id="1", tool_name="write_file", if_match=digest,
+    tool_call_id="1", tool_name="write_file", if_match=digest or None,
     arguments={"file_path": "board.kicad_pcb", "content": text},
 )
 print("started", flush=True)
-broker = LocalToolBroker(Path(root), mode=ApprovalMode.YOLO)
+async def yes(_request):
+    return True
+broker = LocalToolBroker(Path(root), mode=ApprovalMode.YOLO, strict=strict, approve=yes)
 result = asyncio.run(broker.execute(request))
 print(result.get("code") or result.get("error") or "written", flush=True)
 """
 
 
-@pytest.mark.parametrize("patience", ["patient", "impatient"])
-async def test_two_processes_with_the_same_if_match_write_once(root: Path, patience: str) -> None:
-    """The second one compares only after the first has written, or gives up; it never writes."""
+@pytest.mark.parametrize("second_one", ["if_match", "plain", "impatient", "strict"])
+async def test_a_process_waits_for_the_write_of_another(root: Path, second_one: str) -> None:
+    """Then it compares, if it has anything to compare. After a while, only the strict
+    profile gives up: otherwise a write never failed for this, and still does not."""
     target = root / "board.kicad_pcb"
     target.write_bytes(b"base")
 
     async def writer(text: str, pause: str) -> asyncio.subprocess.Process:
+        digest = "" if pause == "plain" else sha(b"base")
         return await asyncio.create_subprocess_exec(
-            *(sys.executable, "-c", _WRITER, str(root), text, sha(b"base"), pause),
+            *(sys.executable, "-c", _WRITER, str(root), text, digest, pause),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
         )
@@ -242,67 +248,94 @@ async def test_two_processes_with_the_same_if_match_write_once(root: Path, patie
     second = None
     try:
         assert [await line(first), await line(first)] == ["started", "writing"]
-        second = await writer("two", patience)
+        second = await writer("two", second_one)
         assert await line(second) == "started"
         answer = asyncio.create_task(line(second))
-        await asyncio.sleep(0.7)  # it has compared by now if nothing holds it
-        assert target.read_bytes() == b"base", "others can still read the file"
-        if patience == "impatient":
-            assert "is being written by another CopperPilot process" in await answer
+        waits = second_one in {"if_match", "plain"}
+        if waits:
+            await asyncio.sleep(0.7)  # it has written by now if nothing holds it
+            assert target.read_bytes() == b"base", "others can still read the file"
+        elif second_one == "strict":
+            assert "could not be reserved for this write; nothing was done" in await answer
+            assert target.read_bytes() == b"base"
+        else:
+            assert await answer == "written"
+            assert target.read_bytes() == b"two"
         assert first.stdin is not None
         first.stdin.write(b"\n")
         assert await line(first) == "written"
-        if patience == "patient":
-            assert await answer == deepagents_tools.FILE_CHANGED_CODE
-        assert target.read_bytes() == b"one"
+        if waits:
+            expected = "written" if second_one == "plain" else deepagents_tools.FILE_CHANGED_CODE
+            assert await answer == expected
+        assert target.read_bytes() == (b"two" if second_one == "plain" else b"one")
     finally:
         for process in (first, second):
             if process is not None:
                 if process.returncode is None:
                     process.kill()
                 await process.wait()
-    assert target.read_bytes() == b"one"
+    assert not list((paths().state / "writing").iterdir())
 
 
-@pytest.mark.parametrize("broken", ["lock", "pin", "held"])
-@pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file"])
-async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
-    root: Path, monkeypatch: pytest.MonkeyPatch, tool: str, broken: str
+@posix_only
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file", "delete"])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_the_lock_of_another_program_is_none_of_our_business(
+    root: Path, tool: str, strict: bool
 ) -> None:
-    """Network folders and the like: then it is written as it always was.
+    import fcntl
 
-    Not when another CopperPilot process is writing it: that would undo its work.
-    """
+    async def approve(_request: ApprovalRequest) -> bool:
+        return True
 
-    def fail(*_args: object, **_kwargs: object) -> None:
-        raise {
-            "lock": OSError(errno.ENOLCK, "no locks"),
-            "held": pinned_files.TargetBusy("x"),
-            "pin": PermissionError(errno.EACCES, "no"),
-        }[broken]
+    target = root / "a.txt"
+    target.write_bytes(b"base")
+    broker = LocalToolBroker(root, mode=ApprovalMode.YOLO, strict=strict, approve=approve)
+    with target.open("rb") as theirs:
+        fcntl.flock(theirs, fcntl.LOCK_SH)
+        result = await asyncio.wait_for(broker.execute(change_request(tool)), 5)
+    assert not result.get("error")
+    assert tool == "delete" if not target.exists() else target.read_bytes() == b"AAAA"
 
-    hook = {"lock": "_lock_now", "held": "_locked", "pin": "_open_directory"}[broken]
-    monkeypatch.setattr(pinned_files, hook, fail)
-    (root / "a.txt").write_bytes(b"base")
+
+def change_request(tool: str) -> ToolRequest:
     arguments = {
         "write_file": {"content": "AAAA"},
         "edit_file": {"old_string": "base", "new_string": "AAAA"},
         "write_binary_file": {"data": "QUFBQQ=="},
+        "delete": {},
     }[tool]
-    broker = LocalToolBroker(root, mode=ApprovalMode.YOLO)
-    result = await broker.execute(
-        ToolRequest(
-            tool_call_id="1",
-            tool_name=tool,
-            arguments={"file_path": "a.txt", **arguments},
-            if_match=sha(b"base"),
-        )
+    return ToolRequest(
+        tool_call_id="1",
+        tool_name=tool,
+        arguments={"file_path": "a.txt", **arguments},
+        if_match=None if tool == "delete" else sha(b"base"),
     )
-    if broken == "held":
-        assert "another CopperPilot process; nothing was done" in result["error"]
-        assert (root / "a.txt").read_bytes() == b"base"
+
+
+@pytest.mark.parametrize("broken", ["lock", "pin", "held"])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "write_binary_file", "delete"])
+async def test_auto_writes_where_a_file_cannot_be_locked_or_pinned(
+    root: Path, monkeypatch: pytest.MonkeyPatch, tool: str, broken: str
+) -> None:
+    """Network folders and the like: then it is written as it always was."""
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise {
+            "lock": OSError(errno.ENOLCK, "no locks"),
+            "held": LockBusyError("x"),
+            "pin": PermissionError(errno.EACCES, "no"),
+        }[broken]
+
+    monkeypatch.setattr(pinned_files, "_open_directory" if broken == "pin" else "file_lock", fail)
+    (root / "a.txt").write_bytes(b"base")
+    broker = LocalToolBroker(root, mode=ApprovalMode.YOLO)
+    result = await broker.execute(change_request(tool))
+    assert not result.get("error")
+    if tool == "delete":
+        assert not (root / "a.txt").exists()
         return
-    assert not result.get("error") and result["content_sha256"] == sha(b"AAAA")
+    assert result["content_sha256"] == sha(b"AAAA")
     assert (root / "a.txt").read_bytes() == b"AAAA"
 
 

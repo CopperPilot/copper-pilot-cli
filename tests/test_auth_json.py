@@ -361,8 +361,20 @@ def test_logins_in_several_processes_always_leave_the_account_of_the_stored_one(
     assert known_account(credential) == account_id("https://example.test", f"{name}@example.test")
 
 
-@pytest.mark.parametrize("answer", ["<html>Sign in to the Wi-Fi</html>", "[]", "{}", "null", ""])
-async def test_an_answer_that_makes_no_sense_is_an_error(service: Service, answer: str) -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [
+        *("<html>Sign in to the Wi-Fi</html>", "[]", "{}", "null", ""),
+        {"error": "upstream unavailable"},
+        {**LIMITS, "window_usage_percentage": None},
+        {**LIMITS, "window_open": "yes"},
+        {name: value for name, value in LIMITS.items() if name != "overage_valid"},
+        {name: value for name, value in LIMITS.items() if name != "week_reset_state"},
+    ],
+)
+async def test_an_answer_that_makes_no_sense_is_an_error(
+    service: Service, answer: str | dict[str, Any]
+) -> None:
     sign_in(service)
     service.limits = (200, answer)
     out: list[dict[str, Any]] = []
