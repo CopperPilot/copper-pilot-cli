@@ -33,6 +33,10 @@ class AuthenticationError(RuntimeError):
     """Authentication could not be completed."""
 
 
+class LoginExpired(AuthenticationError):
+    """Nobody approved the device login in time."""
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceCredential:
     """Credential returned by CopperPilot's device login."""
@@ -290,7 +294,8 @@ class DeviceLogin:
                         save_credential(credential)
                         return credential
                 elif poll.status_code in {401, 410}:
-                    raise AuthenticationError("Device login expired or was rejected.")
+                    kind = LoginExpired if poll.status_code == 410 else AuthenticationError
+                    raise kind("Device login expired or was rejected.")
                 elif poll.status_code == 409:
                     pending = poll.json()
                     if pending.get("error_code") not in {None, "FLOW_PENDING"}:
@@ -306,7 +311,7 @@ class DeviceLogin:
                 if time.monotonic() + delay > deadline:
                     return None
                 await asyncio.sleep(delay)
-        raise AuthenticationError("Device login timed out.")
+        raise LoginExpired("Device login timed out.")
 
     async def login(self, *, open_browser: bool = True, on_url: Any = None) -> DeviceCredential:
         """Start a flow, open the browser, and poll until ready.

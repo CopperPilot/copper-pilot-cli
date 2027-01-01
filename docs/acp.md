@@ -120,6 +120,57 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   `[CopperPilot instructions not shown]` instead. What the agent writes in its own words, and what
   it keeps in its own files, is not filtered.
 
+## Login, account and usage
+
+These are separate short-lived commands. Each prints JSON objects, one per line, on stdout. No
+output contains the API key.
+
+**`copper-pilot auth login --json [--force] [--no-browser]`**
+
+```json
+{"event": "starting"}
+{"event": "waiting", "url": "https://…", "expiresAt": "2027-01-01T10:05:00Z", "browserOpened": true}
+{"event": "approved", "alreadyLoggedIn": false, "baseUrl": "https://copperpilot.ai", "accountId": "acct_…"}
+```
+
+The last line is always one of `approved`, `expired`, `cancelled` or
+`{"event": "error", "code": "network" | "rejected" | "internal", "message": "…"}`. Exit status is
+`0` for `approved`, `130` for `cancelled`, otherwise `1`. **Keep stdin open**: closing it cancels, as
+does SIGTERM. `url` lets its holder approve this device: show it, do not log or store it.
+
+**`copper-pilot auth status --json [--validate]`**
+
+```json
+{"authenticated": true, "baseUrl": "https://copperpilot.ai", "issuedAt": "…", "expiresAt": "…",
+ "accountId": "acct_…", "valid": true, "error": null}
+```
+
+`valid` is `null` when it was not checked, or when CopperPilot could not be asked
+(`error` is then `network`). `error` is `unreadable` when the stored login is damaged.
+Exit status is `0` when logged in and not known to be invalid, else `1`.
+
+**`copper-pilot auth logout --json`** prints `{"loggedOut": true}` (`false`: was not logged in).
+
+**`copper-pilot usage [--json]`**
+
+```json
+{"accountId": "acct_…", "account": {"email": "…", "name": "…"}, "plan": "pro",
+ "window": {"open": true, "usedPercent": 41.5, "endsAt": "…"},
+ "week": {"state": "resets", "endsAt": "…"},
+ "overage": {"active": false, "usedPercent": null, "canPurchase": true},
+ "blocked": null}
+```
+
+`blocked` is `{"reason", "resetsAt", "message"}` when a limit stops new turns. On failure:
+`{"error": {"code": "login_required" | "network" | "internal", "message": "…"}}`, exit status `1`.
+
+`accountId` is a stable id of the account on that server. It is `null` until the CLI has asked
+CopperPilot about this login once (`login`, `status --validate` and `usage` do). It is a hash of the
+account's email address: no secret, but personal data.
+
+Cancelling stops the CLI only. A page the user already opened stays valid until it expires, and
+approving it then has no effect here.
+
 ## Updates, questions and commands
 
 - **Questions** use `elicitation/create` when the client advertises `elicitation.form`, else a
