@@ -1125,9 +1125,12 @@ class CopperAcpAgent:
     async def _require_provider(self, saved: Any) -> None:
         """Refuse a saved chat whose agent cannot run here; nothing falls back silently."""
         try:
-            info = await self.providers.get(parse_provider(saved))
+            provider = parse_provider(saved)
         except UnknownChoice as exc:
             raise refused(exc.code, str(exc)) from exc
+        if provider is Provider.COPPERPILOT:
+            return
+        info = await self.providers.get(provider)
         # An agent that is only slow to answer must not keep the user from the chat.
         if info.unavailable is not None and info.answered:
             raise _cannot_run(info)
