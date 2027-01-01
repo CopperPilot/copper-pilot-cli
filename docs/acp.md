@@ -154,8 +154,8 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   `privacy.agentUsageReports` tells you the result. Opening a CopperPilot tool session still names
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
-  Where a tool result would carry them, updates, the saved chat and handoffs say `[CopperPilot
-  instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
+  Where a tool result would carry them, updates, the saved chat and handoffs say
+  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
   `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A command or
   path that contains them cannot be shown whole, so it is refused. They are recognised by their
   letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
@@ -439,9 +439,9 @@ Commands the user typed, such as `/compact`, are still answered in the chat.
 the list is cleared or a new plan has none left, and `_meta.copperpilot.source` is `todos` or
 `plan_file`. A plan file bigger than 256 KiB sends its todos but no `plan` event.
 
-**Accept a plan** with `session/prompt` `_meta: {"copperpilot": {"acceptPlan": {"planId": "…",
-"sha256": "…"}}}`. The chat goes to Agent mode (`current_mode_update`), and that one turn has the
-plan attached; the text may be empty. If the file changed since the event, the prompt fails with
+**Accept a plan** with `session/prompt`
+`_meta: {"copperpilot": {"acceptPlan": {"planId": "…", "sha256": "…"}}}`. The chat goes to Agent mode
+(`current_mode_update`), and that one turn has the plan attached; the text may be empty. If the file changed since the event, the prompt fails with
 `plan_changed`, and with `unknown_plan` if it is gone or bigger than 256 KiB. It cannot be combined
 with `skill`. It is always a new request: "continue" or "/resume" as its text resumes nothing. To
 reject a plan, do nothing. The CLI does not edit the plan file.
