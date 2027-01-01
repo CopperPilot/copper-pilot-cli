@@ -359,6 +359,36 @@ async def test_the_list_says_what_is_there_and_how_safe_it_is() -> None:
         await agent.ext_method("copperpilot/nope", {})
 
 
+async def test_only_the_agents_the_client_names_are_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+
+    async def discover(provider: Provider, *, strict: bool) -> ProviderInfo:
+        del strict
+        started.append(provider.value)
+        return ProviderInfo(provider, True, "1", "ok")
+
+    monkeypatch.setattr(acp_providers, "_discover", discover)
+    agent = await connect()
+    session = await chat(agent, tmp_path)
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    assert started == [], "a CopperPilot chat starts no agent"
+
+    async def ask(**params: Any) -> list[str]:
+        found = await agent.ext_method("copperpilot/providers/list", params)
+        return [item["id"] for item in found["providers"]]
+
+    assert await ask(providers=["claude", "copperpilot"]) == ["copperpilot", "claude"]
+    assert await ask(providers=["claude"], refresh=True) == ["claude"]
+    assert await ask(providers=[]) == []
+    assert set(started) == {"claude", "copperpilot"}
+    for wrong in ("claude", ["claude", "nope"], [["claude"]], [None], {"claude": True}):
+        call = agent.ext_method("copperpilot/providers/list", {"providers": wrong})
+        assert await code_of(call) == (-32602, "unknown_provider")
+    assert set(started) == {"claude", "copperpilot"}
+
+
 def test_safety_never_promises_more_than_the_profile_keeps() -> None:
     for provider in Provider:
         relaxed = safety(provider, strict=False)
