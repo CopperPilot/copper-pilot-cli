@@ -1560,13 +1560,18 @@ async def get_checkpointer() -> AsyncGenerator[AsyncSqliteSaver]:
     conn = _new_connection()
     try:
         async with conn as opened:
+            saver = AsyncSqliteSaver(opened)
             try:
-                yield AsyncSqliteSaver(opened)
+                yield saver
             finally:
-                # A cancelled turn can leave a write open, and SQLite keeps the lock of
-                # a closed connection for as long as any cursor of it is alive.
-                with contextlib.suppress(sqlite3.Error, ValueError):
-                    await opened.rollback()
+                # A cancelled turn can leave a write open, and LangGraph may still be
+                # saving its last checkpoint in the background. SQLite keeps the lock of
+                # a closed connection for as long as any cursor of it is alive, so let a
+                # running write end and close before another one can start.
+                async with saver.lock:
+                    with contextlib.suppress(sqlite3.Error, ValueError):
+                        await opened.rollback()
+                    await opened.close()
     finally:
         await _drain_aiosqlite_worker(conn)
 
