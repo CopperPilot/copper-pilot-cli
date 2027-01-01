@@ -1475,7 +1475,7 @@ def test_acp_session_dataclass_defaults(tmp_path) -> None:
     assert session.subagents == {}
     assert session.tool_paths == {}
     assert session.last_usage is None
-    assert session.commands_sent is False
+    assert session.commands_sent == []
 
 
 # ---------------------------------------------------------- usage and plans

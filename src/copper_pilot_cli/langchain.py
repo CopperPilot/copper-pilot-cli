@@ -117,6 +117,8 @@ class CopperPilotAgent(Runnable[AgentInput, Any]):
         self.model = model
         self.workflow = workflow
         self.skill_manifest_id = skill_manifest_id
+        # Tells the user's own agent which skill to load (``workflow`` is for the service).
+        self.skill_note: str | None = None
         self.plan_context = plan_context
         self.runtime_context = runtime_context
         self.tool_broker = tool_broker or LocalToolBroker(self.workspace)

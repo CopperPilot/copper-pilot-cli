@@ -1898,6 +1898,7 @@ async def _byo_turn(
             mode=agent.mode,
             turn_id=journal.turn_id,
             plan=getattr(agent, "plan_context", None),
+            note=getattr(agent, "skill_note", None),
         ):
             data = (
                 event.data.model_dump(mode="json")

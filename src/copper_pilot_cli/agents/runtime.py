@@ -242,14 +242,20 @@ class AgentSessions:
         mode: CopperMode,
         turn_id: str,
         plan: PlanContext | None = None,
+        note: str | None = None,
     ) -> AsyncIterator[CopperEvent]:
-        """One turn of the user's agent; a fresh session gets the capped handoff."""
+        """One turn of the user's agent; a fresh session gets the capped handoff.
+
+        ``note`` goes to the agent with the user's words and is not saved with them.
+        """
         if not messages or not isinstance(messages[-1], HumanMessage):
             raise agent_errors.AgentError(agent_errors.PROTOCOL, "Nothing to send.")
         content = messages[-1].content
         prompt = content if isinstance(content, str) else str(content)
         if plan is not None:
             prompt = build_prompt(plan, prompt)
+        if note:
+            prompt = f"{note}\n\n{prompt}"
         session, fresh = await self.session_for(
             thread_id=thread_id, selection=selection, workspace=workspace
         )

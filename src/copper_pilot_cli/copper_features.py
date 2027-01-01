@@ -102,10 +102,17 @@ def scan_local_skills(workspace: Path) -> tuple[list[LocalSkill], list[str]]:
         if not folder.is_dir() or not SKILL_ID.fullmatch(identifier) or not file.is_file():
             diagnostics.append(f"Ignored invalid local skill folder: {folder.name}")
             continue
-        if file.stat().st_size > MAX_SKILL_BYTES:
-            diagnostics.append(f"Ignored oversized local skill: {identifier}")
+        if not file.resolve().is_relative_to(workspace.resolve()):
+            diagnostics.append(f"Ignored local skill outside the project: {identifier}")
             continue
-        text = file.read_text(encoding="utf-8")
+        try:
+            if file.stat().st_size > MAX_SKILL_BYTES:
+                diagnostics.append(f"Ignored oversized local skill: {identifier}")
+                continue
+            text = file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            diagnostics.append(f"Unreadable local skill: {identifier}")
+            continue
         match = FRONTMATTER.match(text)
         if not match:
             diagnostics.append(f"Missing YAML frontmatter: {identifier}")
