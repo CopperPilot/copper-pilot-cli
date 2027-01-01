@@ -226,7 +226,8 @@ version.
 sessions (Claude `--no-session-persistence`, Codex `thread/start {ephemeral:
 true}`); the CLI's `sessions.db` is the transcript. One agent session stays
 live per chat while the CLI runs. After a restart, a crash, a model change or a
-provider switch, the next turn starts a fresh session whose first prompt
+provider switch, and when another agent or another window answered in the
+chat since, the next turn starts a fresh session whose first prompt
 carries a handoff rendered from `sessions.db`: at most 16K tokens, keeping the
 last user and assistant messages and the first user message first, then the
 newest items, as `[Historical <role>; <kind>; ...]` blocks.
