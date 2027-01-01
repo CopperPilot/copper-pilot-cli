@@ -254,7 +254,8 @@ class IsolatedTools:
         request = ToolRequest(
             tool_call_id=call_id, tool_name=LOCAL_TOOLS[name], arguments=dict(arguments)
         )
-        job = asyncio.ensure_future(broker.execute(request))
+        # Every call arrives once: a repeated id is another call, not a repeated one.
+        job = asyncio.ensure_future(broker.execute(request, replay=False))
         self._jobs.add(job)
         job.add_done_callback(self._jobs.discard)
         try:

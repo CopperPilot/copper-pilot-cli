@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,13 +26,16 @@ from copper_pilot_cli import acp_providers, copper_acp
 from copper_pilot_cli.acp_providers import ProviderCatalog, ProviderInfo, describe, safety
 from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents.catalog import CLAUDE_MODELS, AgentModel
+from copper_pilot_cli.agents.claude_driver import AgentStatus
 from copper_pilot_cli.agents.handoff import build_handoff
 from copper_pilot_cli.agents.runtime import AgentSessions
 from copper_pilot_cli.agents.session import AgentSession
 from copper_pilot_cli.copper_acp import CopperAcpAgent
 from copper_pilot_cli.copper_auth import DeviceCredential, save_credential
-from copper_pilot_cli.copper_protocol import CopperEvent, EventKind
+from copper_pilot_cli.copper_protocol import CopperEvent, EventKind, ToolRequest
 from copper_pilot_cli.copper_tools import ApprovalMode, ApprovalRequest
+
+_DISCOVER = acp_providers._discover  # the fixtures replace it
 
 GPT = AgentModel(
     id="gpt-x", label="GPT X", efforts=("low", "high"), default_effort="low", is_default=True
@@ -387,6 +391,50 @@ async def test_only_the_agents_the_client_names_are_started(
         call = agent.ext_method("copperpilot/providers/list", {"providers": wrong})
         assert await code_of(call) == (-32602, "unknown_provider")
     assert set(started) == {"claude", "copperpilot"}
+
+
+async def test_loading_an_open_chat_again_keeps_its_commands(tmp_path: Path) -> None:
+    agent = await connect()
+    session = await chat(agent, tmp_path)
+    broker = agent.sessions[session].broker
+    broker.foreground_seconds = 0.1
+    script = tmp_path / "wait.py"
+    script.write_text("import time; time.sleep(60)")
+    request = ToolRequest(
+        tool_call_id="c1",
+        tool_name="execute",
+        arguments={"command": f'"{sys.executable}" "{script}"'},
+    )
+    assert (await broker.execute(request))["background"] is True
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    again = agent.sessions[session].broker
+    assert again is not broker and again.background.has_running()
+    [running] = again.background._tasks.values()
+    await agent.close_session(session)
+    assert running.process.returncode is not None
+
+
+@pytest.mark.parametrize("strict", [False, True])
+async def test_codex_is_looked_at_the_way_it_will_run(
+    monkeypatch: pytest.MonkeyPatch, strict: bool
+) -> None:
+    """A login of the user's own model provider is of no use to a strict chat."""
+    from copper_pilot_cli.agents import codex_driver
+
+    asked: list[bool] = []
+
+    async def status(*, isolated: bool = False) -> AgentStatus:
+        asked.append(isolated)
+        return AgentStatus(True, True, "ok", "/bin/codex", "99.0.0")
+
+    async def models(*, isolated: bool = False) -> list[Any]:
+        asked.append(isolated)
+        return []
+
+    monkeypatch.setattr(codex_driver, "codex_status", status)
+    monkeypatch.setattr(codex_driver, "list_codex_models", models)
+    await _DISCOVER(Provider.CODEX, strict=strict)
+    assert asked == [strict, strict]
 
 
 def test_safety_never_promises_more_than_the_profile_keeps() -> None:

@@ -113,7 +113,12 @@ from copper_pilot_cli.copper_status_events import (
     normalize_subagent_status,
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
-from copper_pilot_cli.sessions import get_checkpointer, prune_checkpoints, sessions_open
+from copper_pilot_cli.sessions import (
+    get_checkpointer,
+    mark_chat_running,
+    prune_checkpoints,
+    sessions_open,
+)
 from copper_pilot_cli.turn_journal import (
     STATUS_RUNNING,
     STATUS_UNFINISHED,
@@ -1794,8 +1799,13 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
             result[FACTS_KEY] = merge_facts(state.get(FACTS_KEY), journal.carried)
         return result
 
+    async def turn_node(state: CopperState, config: RunnableConfig) -> dict[str, Any]:
+        # So that no other process deletes the chat under a running turn.
+        async with mark_chat_running(_thread_id(config)):
+            return await hosted_node(state, config)
+
     graph = StateGraph(CopperState)  # ty: ignore[invalid-argument-type]
-    graph.add_node("copper_pilot", hosted_node)
+    graph.add_node("copper_pilot", turn_node)
     graph.add_edge(START, "copper_pilot")
     graph.add_edge("copper_pilot", END)
     compiled = graph.compile(checkpointer=checkpointer)
