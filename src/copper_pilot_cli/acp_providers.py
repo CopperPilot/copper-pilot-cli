@@ -167,7 +167,7 @@ def safety(provider: Provider, *, strict: bool) -> dict[str, Any]:
     """How far this process can hold the provider's actions back. Never rounds up."""
     if provider in ACP_PROVIDERS:
         level, settings = "agent_decides", "applied"
-        note = "This agent runs its own tools under its own rules and decides itself what to ask about."
+        note = "This agent uses its own tools under its own rules and decides what to ask about."
     elif strict:
         level, settings = "asks", "ignored"
         note = (
