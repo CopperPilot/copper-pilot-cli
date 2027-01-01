@@ -64,7 +64,9 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
    what you were shown. If one changed, the call is refused and the agent is told to try again.
    The write or read then opens the path you were shown, follows no link on the way, and compares
    the content once more on the open file. A folder on the way that was swapped for a link or for
-   another folder counts as a change too. Reads inside the project ask nobody; they stay in the
+   another folder of the same name counts as a change too, also when the file is a new one or its
+   content is the same, and so does another folder in place of `cwd`. Two CLI processes that write
+   the same file take turns. Reads inside the project ask nobody; they stay in the
    folder they started in. On Windows and macOS this is checked before and after a listing or
    search instead of holding the folder open, and on Windows right after a file was opened.
 6. An unanswered request is refused after `timeoutSeconds`. A later answer does nothing.
@@ -128,7 +130,11 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   Where a tool result would carry them, updates, the saved chat and handoffs say
   `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
   request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
-  command that contains them cannot be shown whole, so it is refused. What the agent writes in its
+  command or path that contains them cannot be shown whole, so it is refused. They are recognised by their
+  letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
+  one by any 320 letters in a row. An instruction of fewer than 12 letters or 3 words ("Ground
+  first") is recognised only on its own, not inside a longer text, because ordinary commands contain
+  such words. This is no barrier against an agent that rewords or splits them up. What the agent writes in its
   own words, and what it keeps in its own files, is not filtered.
 
 ## Login, account and usage

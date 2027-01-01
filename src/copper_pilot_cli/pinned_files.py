@@ -19,15 +19,20 @@ import hashlib
 import os
 import shutil
 import stat
+import sys
 import threading
+import time
 from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
 # One writer at a time in this process, so that "compare, then write" is one step for
-# every broker. Other programs are caught by comparing on the open file.
+# every broker. Other CopperPilot processes are held off by a lock on the open file, and
+# other programs are caught by comparing on the open file.
 WRITE_LOCK = threading.RLock()
+# A write takes milliseconds; whoever holds the file longer hangs.
+_FILE_LOCK_SECONDS = 10.0
 
 _WINDOWS = os.name == "nt"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -47,6 +52,13 @@ class TargetMoved(OSError):
         super().__init__(f"{path} was replaced or now goes through a link; nothing was done")
 
 
+class TargetBusy(OSError):
+    """Another CopperPilot process holds the file."""
+
+    def __init__(self, path: Path | str) -> None:
+        super().__init__(f"{path} is being written by another CopperPilot process")
+
+
 class TargetChanged(OSError):
     """The file is not the one the caller expected."""
 
@@ -55,17 +67,29 @@ class TargetChanged(OSError):
 
 
 @dataclass(frozen=True, slots=True)
+class Folder:
+    """The deepest folder that exists on the way to a target, and which one it is."""
+
+    path: str
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
 class Expected:
     """What a file must still be when it is opened for writing."""
 
     sha256: str | None  # None: there is no file yet
+    # Where it was when somebody decided on the write; None: wherever the path leads.
+    folder: Folder | None = None
 
 
 @dataclass(slots=True)
 class WriteGuard:
     """What one write may touch, and how it went."""
 
-    # The canonical target that was approved; None: resolve the path again.
+    # The canonical target that was approved; None: resolve the path again, and where the
+    # file cannot be pinned or locked, write like Deep Agents does.
     path: Path | None = None
     expected: Expected | None = None
     # Deletes: whether the target is still what was approved, looked at through the
@@ -114,9 +138,29 @@ def _open_directory(path: Path) -> int:
     return current
 
 
+def nearest_folder(path: Path, parent: int | None = None) -> Folder:
+    """The deepest existing folder above ``path``; ``parent`` is its open folder, if any."""
+    folder = path.parent
+    if parent is not None:
+        info = os.fstat(parent)
+        return Folder(str(folder), info.st_dev, info.st_ino)
+    while True:
+        try:
+            info = os.lstat(folder)
+        except FileNotFoundError:
+            folder = folder.parent
+            continue
+        return Folder(str(folder), info.st_dev, info.st_ino)
+
+
 @contextlib.contextmanager
-def pinned_parent(path: Path, *, create: bool = False) -> Generator[int | None]:
-    """The folder of ``path``, pinned; None on Windows, where there are no descriptors."""
+def pinned_parent(
+    path: Path, *, create: bool = False, within: Folder | None = None
+) -> Generator[int | None]:
+    """The folder of ``path``, pinned; None on Windows, where there are no descriptors.
+
+    ``within``: what ``nearest_folder`` said before; nothing is created anywhere else.
+    """
     if not path.is_absolute():
         raise ValueError("a canonical absolute path is needed")
     folder = path.parent
@@ -126,10 +170,12 @@ def pinned_parent(path: Path, *, create: bool = False) -> Generator[int | None]:
             existing = folder
             while not os.path.lexists(existing):
                 existing = existing.parent
-            if not still_canonical(existing):
+            if not still_canonical(existing) or within not in {None, nearest_folder(path)}:
                 raise TargetMoved(folder)
             folder.mkdir(parents=True, exist_ok=True)
         if folder.exists() and not still_canonical(folder):
+            raise TargetMoved(folder)
+        if not create and within not in {None, nearest_folder(path)}:
             raise TargetMoved(folder)
         yield None
         return
@@ -148,6 +194,8 @@ def pinned_parent(path: Path, *, create: bool = False) -> Generator[int | None]:
                 raise TargetMoved(folder) from exc
             raise
     try:
+        if within not in {None, nearest_folder(folder / "_", descriptor)}:
+            raise TargetMoved(folder)
         if missing:
             _confirm(folder / missing[-1], descriptor)
         for name in reversed(missing):
@@ -207,7 +255,64 @@ def opened(path: Path, flags: int, parent: int | None) -> Generator[int]:
 
 def _read_all(descriptor: int) -> bytes:
     os.lseek(descriptor, 0, os.SEEK_SET)
-    return b"".join(iter(lambda: os.read(descriptor, _CHUNK), b""))
+    with open(descriptor, "rb", buffering=0, closefd=False) as handle:
+        return handle.readall()
+
+
+@contextlib.contextmanager
+def _locked(descriptor: int, path: Path) -> Generator[None]:
+    """Hold an open file against the writes of other CopperPilot processes.
+
+    The lock is on the file itself, so that nothing is left in the project, and other
+    programs do not notice it. Without one (some network folders) the write goes on: the
+    comparison on the open file still catches all but the same instant.
+    """
+    deadline = time.monotonic() + _FILE_LOCK_SECONDS
+    held = False
+    while not held:
+        try:
+            _lock_now(descriptor)
+            held = True
+        except _TAKEN as exc:
+            if time.monotonic() >= deadline:
+                raise TargetBusy(path) from exc
+            time.sleep(0.01)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if held:
+            with contextlib.suppress(OSError):
+                _unlock(descriptor)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    # Locks on Windows stop every other program from reading what is locked, so take a
+    # byte that no design file reaches.
+    _LOCK_BYTE = 0x7FFF_FFF0
+    _TAKEN: type[OSError] = PermissionError
+
+    def _lock_now(descriptor: int) -> None:
+        os.lseek(descriptor, _LOCK_BYTE, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+
+    def _unlock(descriptor: int) -> None:
+        os.lseek(descriptor, _LOCK_BYTE, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    _TAKEN: type[OSError] = BlockingIOError
+
+    def _lock_now(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
 def _write_all(descriptor: int, data: bytes) -> None:
@@ -266,9 +371,9 @@ def read_bytes(path: Path) -> bytes:
         raise
 
 
-def create_file(path: Path, data: bytes) -> None:
+def create_file(path: Path, data: bytes, within: Folder | None = None) -> None:
     """Write a new file; ``FileExistsError`` when anything is there, a link included."""
-    with WRITE_LOCK, pinned_parent(path, create=True) as parent:
+    with WRITE_LOCK, pinned_parent(path, create=True, within=within) as parent:
         _confirm(path, parent)
         with opened(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, parent) as descriptor:
             try:
@@ -281,25 +386,32 @@ def create_file(path: Path, data: bytes) -> None:
             _write_all(descriptor, data)
 
 
-def replace_file(path: Path, expected: Expected, change: Callable[[bytes], bytes]) -> bytes:
-    """Write ``change(old bytes)`` if the file is still as ``expected``; returns what was written.
+def replace_file(path: Path, expected: Expected, change: bytes | Callable[[bytes], bytes]) -> bytes:
+    """Write if the file is still as ``expected``; returns what was written.
 
-    The comparison and the write use one open file, so nothing can come in between.
+    ``change`` is the new content, or makes it from the old. The comparison and the write
+    use one open file, so nothing can come in between.
     """
     try:
         with WRITE_LOCK:
             if expected.sha256 is None:
-                data = change(b"")
+                data = change if isinstance(change, bytes) else change(b"")
                 try:
-                    create_file(path, data)
+                    create_file(path, data, expected.folder)
                 except FileExistsError as exc:
                     raise TargetChanged(path) from exc
                 return data
-            with pinned_parent(path) as parent, opened(path, os.O_RDWR, parent) as descriptor:
-                before = _read_all(descriptor)
-                if hashlib.sha256(before).hexdigest() != expected.sha256:
+            with (
+                pinned_parent(path, within=expected.folder) as parent,
+                opened(path, os.O_RDWR, parent) as descriptor,
+                _locked(descriptor, path),
+            ):
+                # Only an edit needs the old content in memory.
+                before = b"" if isinstance(change, bytes) else _read_all(descriptor)
+                now = hashlib.sha256(before).hexdigest() if before else sha256_of(descriptor)
+                if now != expected.sha256:
                     raise TargetChanged(path)
-                data = change(before)
+                data = change if isinstance(change, bytes) else change(before)
                 _confirm(path, parent, descriptor)
                 _write_all(descriptor, data)
                 return data
@@ -310,14 +422,18 @@ def replace_file(path: Path, expected: Expected, change: Callable[[bytes], bytes
         raise
 
 
-def remove(path: Path, check: Callable[[int | None], bool] | None = None) -> None:
+def remove(
+    path: Path,
+    check: Callable[[int | None], bool] | None = None,
+    within: Folder | None = None,
+) -> None:
     """Delete a file or a whole folder.
 
     ``check`` gets the pinned folder and must look at the target through it: the path may
     lead to another folder at that moment.
     """
     try:
-        with WRITE_LOCK, pinned_parent(path) as parent:
+        with WRITE_LOCK, pinned_parent(path, within=within) as parent:
             where = path if parent is None else path.name
             before = os.stat(where, dir_fd=parent, follow_symlinks=False)
             if stat.S_ISLNK(before.st_mode):
@@ -341,12 +457,15 @@ def remove(path: Path, check: Callable[[int | None], bool] | None = None) -> Non
 __all__ = [
     "WRITE_LOCK",
     "Expected",
+    "Folder",
+    "TargetBusy",
     "TargetChanged",
     "TargetMoved",
     "WriteGuard",
     "create_file",
     "current_guard",
     "guarding",
+    "nearest_folder",
     "opened",
     "pin",
     "pinned_parent",

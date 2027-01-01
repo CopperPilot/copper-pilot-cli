@@ -1906,9 +1906,9 @@ class CopperAcpAgent:
             _MAX_ACP_RAW_STRING_CHARS if detail.action in {"write", "edit"} else MAX_ARGUMENT_BYTES
         )
         # CopperPilot's instructions are not shown to anyone. In a file's content that only
-        # shortens the preview; a command must be shown whole, so it is refused.
-        if detail.command and found_in(detail.command):
-            logger.warning("Refused a command that contains CopperPilot's instructions")
+        # shortens the preview; a command and a path must be shown whole, so it is refused.
+        if any(found_in(text) for text in [detail.command or "", *(p.path for p in detail.paths)]):
+            logger.warning("Refused an action that would show CopperPilot's instructions")
             return False
         raw_input = acp_raw(scrub(detail.arguments), limit)
         title = detail.command and f"$ {detail.command}"

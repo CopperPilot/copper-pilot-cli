@@ -19,6 +19,7 @@ from copper_pilot_cli.agents.handoff import build_handoff
 from copper_pilot_cli.agents.private_text import (
     NOT_SHOWN,
     PrivateText,
+    remember,
     returns_instructions,
     scrub_result_text,
 )
@@ -307,3 +308,42 @@ def test_every_script_is_recognised(text: str) -> None:
     assert private_text.scrub(json.dumps(text)) == NOT_SHOWN
     assert private_text.scrub(json.dumps(json.dumps(text))) == NOT_SHOWN
     assert private_text.scrub("别的内容 другое etwas anderes") != NOT_SHOWN
+
+
+async def _asks_about(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, tool: str, **arguments: str
+) -> str:
+    """What the client is asked when the agent calls ``tool``."""
+    monkeypatch.setattr(copper_acp, "load_credential", lambda: CREDENTIAL)
+    client = RecordingClient("allow")
+    agent = CopperAcpAgent(approval=ApprovalMode.MANUAL)
+    agent.on_connect(client)  # type: ignore[arg-type]
+    session_id = (await agent.new_session(cwd=str(workspace))).session_id
+    await agent.sessions[session_id].broker.execute(
+        ToolRequest(tool_call_id="c", tool_name=tool, arguments=dict(arguments))
+    )
+    return str(client.permissions)
+
+
+@pytest.mark.parametrize(
+    "text", ["Keep U1 grounded", "Run DRC twice, then stop", "先にグランドを確認してください"]
+)
+async def test_a_command_with_a_short_instruction_in_it_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    remember(text)
+    with pytest.raises(ToolRejected, match="rejected"):
+        await _asks_about(
+            tmp_path, monkeypatch, "execute", command=f"printf '%s' '{text}' > notes.md"
+        )
+    with pytest.raises(ToolRejected, match="rejected"):
+        await _asks_about(tmp_path, monkeypatch, "write_file", file_path=f"{text}.md", content="x")
+
+
+@pytest.mark.parametrize("text", ["Ground first", "decouplingcapacitors", "git diff", "OK"])
+async def test_ordinary_commands_are_not_refused_for_a_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    remember(text)
+    command = f"echo see the {text} section"
+    assert command in await _asks_about(tmp_path, monkeypatch, "execute", command=command)
