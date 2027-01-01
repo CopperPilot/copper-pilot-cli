@@ -6,6 +6,7 @@ import contextlib
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
@@ -173,17 +174,53 @@ def atomic_write_text(destination: Path, text: str, *, mode: int | None = None) 
         raise
 
 
-@contextlib.contextmanager
-def state_lock(destination: Path) -> Generator[None]:
-    """Serialize read-modify-write of a state file across processes (POSIX only)."""
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl
+class LockBusyError(RuntimeError):
+    """Another process holds the lock."""
 
-    with open(destination.with_name(f".{destination.name}.lock"), "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+
+@contextlib.contextmanager
+def file_lock(path: Path, *, wait: bool = True) -> Generator[None]:
+    """Hold an exclusive lock on ``path``; the system releases it if the process dies.
+
+    Not reentrant: a second lock on the same file waits for the first, also here.
+
+    Raises:
+        LockBusyError: It is taken and ``wait`` is false.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        if sys.platform == "win32":
+            import msvcrt
+
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if not wait:
+                        raise LockBusyError(str(path)) from exc
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        import fcntl
+
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockBusyError(str(path)) from exc
         try:
             yield
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def state_lock(destination: Path) -> Generator[None]:
+    """Serialize read-modify-write of a state file across processes."""
+    with file_lock(destination.with_name(f".{destination.name}.lock")):
+        yield

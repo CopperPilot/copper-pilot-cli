@@ -144,7 +144,7 @@ output contains the API key.
 The last line is always one of `approved`, `expired`, `cancelled` or
 `{"event": "error", "code": "network" | "rejected" | "internal", "message": "…"}`. Exit status is
 `0` for `approved`, `130` for `cancelled`, otherwise `1`. **Keep stdin open**: closing it cancels, as
-does SIGTERM. `url` lets its holder approve this device: show it, do not log or store it.
+does SIGTERM. `message` is one of the CLI's own fixed texts, never the server's. `url` lets its holder approve this device: show it, do not log or store it.
 
 **`copper-pilot auth status --json [--validate]`**
 
@@ -177,7 +177,8 @@ CopperPilot about this login once (`login`, `status --validate` and `usage` do).
 account's email address: no secret, but personal data.
 
 Cancelling stops the CLI only. A page the user already opened stays valid until it expires, and
-approving it then has no effect here.
+approving it then has no effect here. An approval that arrives after `expiresAt` is not saved. When
+two logins run at once, the last one approved is the stored one, and `accountId` belongs to it.
 
 ## Updates, questions and commands
 
