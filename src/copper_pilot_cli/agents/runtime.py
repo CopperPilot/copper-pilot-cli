@@ -290,6 +290,7 @@ class AgentSessions:
         final: list[CopperEvent] = []
         try:
             async for event in session.run_turn(seeded_prompt(handoff, prompt), context):
+                event = proxy.private.clean_event(event)
                 data = event.data if isinstance(event.data, dict) else {}
                 if event.kind is EventKind.STATUS_EVENT and data.get("kind") == AGENT_PLAN_KIND:
                     relative, name = save_agent_plan(

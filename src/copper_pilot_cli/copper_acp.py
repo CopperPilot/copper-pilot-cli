@@ -70,6 +70,7 @@ from langchain_core.messages import HumanMessage
 from websockets.exceptions import InvalidStatus
 
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.agents.private_text import found_in, scrub, scrub_result_text
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
     MAX_ARGUMENT_BYTES,
@@ -107,6 +108,7 @@ from copper_pilot_cli.copper_api import (
     usage_limit_message,
 )
 from copper_pilot_cli.copper_auth import AuthenticationError, DeviceCredential, load_credential
+from copper_pilot_cli.copper_config import agent_usage_reports
 from copper_pilot_cli.copper_features import (
     encode_runtime_context,
     parse_plan,
@@ -1058,6 +1060,7 @@ class CopperAcpAgent:
                     META_KEY: {
                         "contract": CONTRACT_VERSION,
                         "approval": approval_capability(self.strict),
+                        "privacy": {"version": 1, "agentUsageReports": agent_usage_reports()},
                     }
                 },
             ),
@@ -1833,7 +1836,7 @@ class CopperAcpAgent:
         async def approve(request: ApprovalRequest) -> bool:
             if self.strict:
                 return await self._approve_strict(session, request)
-            title = tool_title(request.tool_name, request.arguments)
+            title = str(scrub(tool_title(request.tool_name, request.arguments)))
             options = [
                 PermissionOption(option_id=OPTION_ALLOW, name="Allow", kind="allow_once"),
                 PermissionOption(
@@ -1866,7 +1869,7 @@ class CopperAcpAgent:
                     status="pending",
                     content=content,
                     locations=tool_locations(request.arguments),
-                    raw_input=acp_raw(request.arguments),
+                    raw_input=acp_raw(scrub(request.arguments)),
                 ),
                 options=options,
             )
@@ -1908,7 +1911,12 @@ class CopperAcpAgent:
         limit = (
             _MAX_ACP_RAW_STRING_CHARS if detail.action in {"write", "edit"} else MAX_ARGUMENT_BYTES
         )
-        raw_input = acp_raw(detail.arguments, limit)
+        # CopperPilot's instructions are not shown to anyone. In a file's content that only
+        # shortens the preview; a command and a path must be shown whole, so it is refused.
+        if any(found_in(text) for text in [detail.command or "", *(p.path for p in detail.paths)]):
+            logger.warning("Refused an action that would show CopperPilot's instructions")
+            return False
+        raw_input = acp_raw(scrub(detail.arguments), limit)
         title = detail.command and f"$ {detail.command}"
         if not title:
             title = " ".join([canonical, *(item.path for item in detail.paths[:1])])
@@ -2141,7 +2149,7 @@ def replay_updates(messages: list[Any]) -> list[Any]:
                 updates.append(update_agent_message_text(text))
             for call in getattr(message, "tool_calls", None) or []:
                 name = str(call.get("name") or "tool")
-                arguments = call.get("args") or {}
+                arguments = scrub(call.get("args") or {})
                 updates.append(
                     start_tool_call(
                         str(call.get("id") or ""),
@@ -2153,6 +2161,8 @@ def replay_updates(messages: list[Any]) -> list[Any]:
                     )
                 )
         elif kind == "tool":
+            # Chats saved by an older version can hold CopperPilot's instructions.
+            text = scrub_result_text(getattr(message, "name", None), text)
             status = getattr(message, "status", "success")
             updates.append(
                 update_tool_call(

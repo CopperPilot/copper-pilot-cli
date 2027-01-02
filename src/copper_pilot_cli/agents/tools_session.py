@@ -30,6 +30,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 
 from copper_pilot_cli._version import __version__
 from copper_pilot_cli.copper_auth import DeviceCredential
+from copper_pilot_cli.copper_config import agent_usage_reports
 from copper_pilot_cli.copper_protocol import (
     PING_INTERVAL_SECONDS,
     PING_TIMEOUT_SECONDS,
@@ -383,7 +384,12 @@ class ToolSessionClient:
         cached_input_tokens: int = 0,
         turn_id: str | None = None,
     ) -> None:
-        """Report the agent's own token use (logged at zero cost; never billed)."""
+        """Report the agent's own token use (logged at zero cost; never billed).
+
+        Optional: nothing depends on it, so ``agent_usage_reports`` can turn it off.
+        """
+        if not agent_usage_reports():
+            return
         if self._socket is None or not self._ready.is_set():
             return
         with contextlib.suppress(Exception):

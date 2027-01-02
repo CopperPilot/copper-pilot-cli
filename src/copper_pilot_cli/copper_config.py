@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 DEFAULT_API_URL = "https://copperpilot.ai"
 APP_HOME_ENV = "COPPER_PILOT_CLI_HOME"
 API_URL_ENV = "COPPER_PILOT_API_URL"
+AGENT_USAGE_REPORTS_ENV = "COPPER_PILOT_AGENT_USAGE_REPORTS"
 # "allow" or "refuse" the signed-in user's own ~/.copper-pilot; see `refuse_real_home`.
 REAL_HOME_ENV = "COPPER_PILOT_REAL_HOME"
 _COMMANDS = {"copper-pilot", "copper-pilot-cli"}
@@ -108,6 +109,15 @@ def app_home() -> Path:
             "mean it."
         )
     return home
+
+
+def agent_usage_reports() -> bool:
+    """Whether a local agent's own token counts are reported for analytics (default: yes).
+
+    They are never billed. Anything but an explicit yes turns the reports off.
+    """
+    value = os.environ.get(AGENT_USAGE_REPORTS_ENV, "").strip().lower()
+    return value in {"", "1", "true", "yes", "on"}
 
 
 def api_base_url() -> str:

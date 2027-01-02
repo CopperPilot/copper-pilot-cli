@@ -23,6 +23,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+from copper_pilot_cli.agents.private_text import scrub_result_text
 from copper_pilot_cli.copper_status_events import COPPER_CONTEXT_KEY
 
 DEFAULT_HANDOFF_TOKEN_CAP = 16_000
@@ -122,7 +123,8 @@ def historical_messages(messages: Sequence[BaseMessage]) -> list[HistoricalMessa
                 status = "completed"
                 if result is not None:
                     status = "failed" if getattr(result, "status", None) == "error" else status
-                    body.append(f"Result: {_clip(_text(result.content), _TOOL_RESULT_CHARS)}")
+                    output = scrub_result_text(call.get("name"), _text(result.content))
+                    body.append(f"Result: {_clip(output, _TOOL_RESULT_CHARS)}")
                 else:
                     status = "interrupted"
                 items.append(
