@@ -841,24 +841,26 @@ class HostedChatClient:
 
         The answer waits for the end of a Markdown block; a turn may end before that: with a
         final, an error, a lost connection or a stop. A reader that is cancelled still gets
-        that text, and the cancellation when it asks for more.
+        that text, and the cancellation when it asks for more. Only after a final without an
+        error is that the whole response.
         """
         answer, preview = HostedText(), HostedText(block_bytes=MAX_STATUS_BYTES)
         answered = False
 
-        def held_back() -> list[CopperEvent]:
-            text, marks = answer.feed("", final=True)
+        def held_back(*, cut_off: bool = True) -> list[CopperEvent]:
+            text, marks = answer.feed("", final=True, cut_off=cut_off)
             if text:
                 return [CopperEvent(EventKind.TEXT, text, marks=marks, turn_id=request.turn_id)]
             # As long as there is no answer, its preview is all that is shown of it.
-            text, marks = ("", ()) if answered else preview.feed("", final=True)
+            text, marks = ("", ()) if answered else preview.feed("", final=True, cut_off=cut_off)
             return [_preview(text, marks, turn_id=request.turn_id)] if text else []
 
         async with aclosing(self._frames(request, tool_handler, answer, preview)) as events:
             try:
                 async for event in events:
                     if event.kind in {EventKind.FINAL, EventKind.ERROR}:
-                        for held in held_back():
+                        whole = event.kind is EventKind.FINAL and not _cut_off(**event.data)
+                        for held in held_back(cut_off=not whole):
                             yield held
                     answered = answered or event.kind is EventKind.TEXT
                     yield event
@@ -1074,7 +1076,11 @@ class HostedChatClient:
                     }
                     echo = _echoes_resumable_error(frame_type, response)
                     last = frame_type == "final" or response.is_final
-                    text, marks = answer.feed("" if echo else response.response or "", final=last)
+                    text, marks = answer.feed(
+                        "" if echo else response.response or "",
+                        final=last,
+                        cut_off=last and _cut_off(**dict(response)),
+                    )
                     if text:
                         yield CopperEvent(EventKind.TEXT, text, marks=marks, **metadata)
                     if response.reasoning_update:
@@ -1276,6 +1282,13 @@ def _http_error(response: httpx.Response, feature: str) -> ProtocolError:
         retryable=status >= 500 or status == 429,
         resets_at=usage_reset_time(detail),
     )
+
+
+def _cut_off(
+    *, success: Any = None, error: Any = None, resumable: Any = None, **_fields: Any
+) -> bool:
+    """Whether a turn with this final is, or may be, run again."""
+    return success is False or bool(error) or resumable is True
 
 
 def _echoes_resumable_error(frame_type: Any, response: ChatResponse) -> bool:

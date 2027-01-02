@@ -4,7 +4,8 @@ The service writes its own HTML into the same string as the answer: status lines
 output of its tools in panels, and pictures. Each has one exact form (``_BLOCKS``). Only
 these, outside code, are taken out and converted. All the rest is the answer and is kept as
 the agent wrote it: net names, tables, code and the HTML it may contain. When in doubt, text
-is the answer: of a block that is never closed only the tags are left out.
+is the answer: of a block that is never closed only the tags are left out. But a response that
+was cut off is sent again when the turn is resumed, so there such a block is left out.
 
 Where the answer is shown, its simple HTML (bold, italics, line breaks, links, tables) reads
 as Markdown: a ``Mark`` says which Markdown takes the place of which HTML, so that the live
@@ -111,6 +112,8 @@ _OPENING = re.compile(
 )
 # Right after another block, or where the text begins.
 _OPENING_HERE = re.compile("|".join(re.escape(block.opening) for block in _BLOCKS))
+# A status line is a paragraph: it cannot be closed after one of these.
+_LINE_OPEN = re.compile(rf"{_OPENING.pattern}|<[pP][\s>]", re.MULTILINE)
 _LINE_ENDS = re.compile(r"[ \t]*\n")
 _TEXT_ENDS = re.compile(r"[ \t]*(?:\n|\Z)")
 
@@ -438,8 +441,13 @@ class HostedText:
         self._text = ""
         self._marks: list[Mark] = []
 
-    def feed(self, value: str, *, final: bool = False) -> tuple[str, tuple[Mark, ...]]:
-        """What can be written now. With ``final``, that is all the rest."""
+    def feed(
+        self, value: str, *, final: bool = False, cut_off: bool = False
+    ) -> tuple[str, tuple[Mark, ...]]:
+        """What can be written now. With ``final``, that is all the rest.
+
+        ``cut_off``: it ends here, but it is not the whole response.
+        """
         self._raw += value
         cut = None if final else _OPEN_ESCAPE.search(self._raw)
         end = cut.start() if cut else len(self._raw)
@@ -449,7 +457,7 @@ class HostedText:
         # Nothing is decided in the middle of a line, or as long as there is no markup.
         ready = "\n" in new and _MAYBE_MARKUP.search(text, self._ahead)
         if final or (ready and not _LONG_BLOCK < len(text) < self._looked * 1.3):
-            text = text[self._take(text, final) :]
+            text = text[self._take(text, final, cut_off) :]
             self._looked = len(text)
         self._held = text
         self._write_ahead(text)
@@ -459,14 +467,14 @@ class HostedText:
 
     # --------------------------------------------------------------- reading
 
-    def _take(self, text: str, final: bool) -> int:  # noqa: FBT001
+    def _take(self, text: str, final: bool, cut_off: bool) -> int:  # noqa: FBT001
         at = 0
         while at < len(text):
             if found := _OPENING_HERE.match(text, at):
                 block = next(item for item in _BLOCKS if item.opening == found[0])
-                close = self._block_end(text, at, block, final)
+                close = self._block_end(text, at, block, final and not cut_off)
                 if close is None:
-                    return at
+                    return len(text) if final else at
                 if close == at:
                     at = self._without_tags(text, at, block)
                     continue
@@ -505,7 +513,7 @@ class HostedText:
         """None: not known yet. ``start``: it is never closed."""
         begin = start + len(block.opening)
         if not block.title:
-            found = _OPENING.search(text, begin)
+            found = (_LINE_OPEN if block.begins_line else _OPENING).search(text, begin)
             limit = found.start() if found else len(text)
             close = text.find(block.closing, begin, limit)
             if close >= 0:

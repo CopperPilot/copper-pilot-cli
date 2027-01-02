@@ -7,16 +7,20 @@ on an open ESP32-S3 board, with two of its eleven tool panels.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from acp import RequestError
 from acp.helpers import text_block
 from test_acp_providers import connect as opted_in
 from test_acp_sessions import connect, hosted, until  # noqa: F401 - a fixture
+from websockets.exceptions import ConnectionClosedError
 
 from copper_pilot_cli.agents.handoff import historical_messages
 from copper_pilot_cli.copper_graph import create_copper_graph
@@ -342,6 +346,7 @@ IN_DOUBT = [
     (panel("T", "x")[:-1] + "Use U1.\nYes.", ["T"], "Use U1.\nYes."),
     (LINE[:-1] + "  \nUse U1.", [], "Use U1."),
     (OPEN_LINE + "Use <b>U1</b>.\n", [], "Checking *_N & /A\nUse **U1**."),
+    (OPEN_LINE + "<p>Use U1.</p>\nYes.", [], "Checking *_N & /A\n<p>Use U1.</p>\nYes."),
     ("So:" + OPEN_LINE + LINE + "Yes.", [], "So:\nChecking *_N & /A\n\nYes."),
     (OPEN_LINE + panel("T", "<p>x</p>") + "Yes.", ["T"], "Checking *_N & /A\n\nYes."),
     (OPEN_PANEL + "Yes.", [], "Nets & pins\n\n47 nets\nYes."),
@@ -362,6 +367,21 @@ def test_in_doubt_it_is_the_answer(source: str, titles: list[str], answer: str |
     for at in range(1, len(source)):
         assert fed([source[:at], source[at:]]) == whole, at
     assert fed([*source]) == whole
+
+
+@pytest.mark.parametrize("block", [panel("T", "<details>x</details>\ny"), LINE])
+def test_a_block_that_was_cut_off_is_left_out(block: str) -> None:
+    source = "Before." + block
+    begins = source.index("color: grey;") + len("color: grey;") + 2
+    for at in range(begins, source.rindex("</") + 1):
+        for pieces in ([source[:at]], [*source[:at]]):
+            parser = HostedText()
+            text = "".join(parser.feed(piece)[0] for piece in pieces)
+            text += parser.feed("", final=True, cut_off=True)[0]
+            assert text == "Before." and parser.feed("", final=True) == ("", ()), at
+    # Another panel says that the one before it was never closed, whatever is still to come.
+    source = OPEN_PANEL + panel("T", "x") + "No."
+    assert HostedText().feed(source, final=True, cut_off=True) == render(source)
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -643,7 +663,7 @@ async def test_live_is_stored_is_replayed(
 
 
 @pytest.mark.parametrize(
-    "source", [IN_DOUBT[0][0], IN_DOUBT[5][0], IN_DOUBT[9][0]], ids=["blanks", "line", "panel"]
+    "source", [IN_DOUBT[0][0], IN_DOUBT[5][0], IN_DOUBT[10][0]], ids=["blanks", "line", "panel"]
 )
 async def test_an_acp_client_gets_what_was_never_closed(
     tmp_path: Path,
@@ -687,3 +707,85 @@ async def test_an_acp_client_gets_what_was_never_closed(
     replayed = View().add(conn.updates)
     assert texts(conn.updates, "agent_message_chunk") == [answer] * len(cases)
     assert replayed.panels == live and len(live) == len(expected) * len(cases)
+
+
+ENDINGS: dict[str, Any] = {
+    "cancelled": None,
+    "dropped": ConnectionClosedError(None, None),
+    "ended by the service": {
+        "type": "final",
+        "chat_response": {"success": False, "error": "Restarting.", "resumable": True},
+    },
+    "failed": {"type": "final", "chat_response": {"success": False, "error": "It failed."}},
+    "refused": {"type": "error", "code": "chat_request_invalid", "status": 400, "message": "No."},
+}
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+@pytest.mark.parametrize("block", [panel("DRC", "Result"), LINE], ids=["panel", "line"])
+async def test_a_block_that_was_cut_off_does_not_come_twice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted: Any,  # noqa: F811
+    block: str,
+    ending: str,
+) -> None:
+    del hosted
+    whole = "Before." + block + "Done."
+    attempts = [
+        [response(whole.partition("</details>" if "details" in block else "</p>")[0])],
+        [response(whole, final=True)],
+    ]
+    if ENDINGS[ending] is not None:
+        attempts[0].append(ENDINGS[ending])
+    waiting = asyncio.Event()
+
+    class Script(Socket):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            super().__init__()
+            self.frames = iter(attempts.pop(0))
+
+        async def recv(self) -> str:
+            frame = next(self.frames, None)
+            if frame is None:
+                waiting.set()
+                await asyncio.Event().wait()
+            if isinstance(frame, BaseException):
+                raise frame
+            return json.dumps(frame)
+
+    monkeypatch.setattr("copper_pilot_cli.copper_graph._jitter", lambda _delay: 0.05)
+    monkeypatch.setattr(
+        "copper_pilot_cli.copper_graph._TurnRun._wait_until_reachable", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr("copper_pilot_cli.langchain.HostedChatClient", HostedChatClient)
+    monkeypatch.setattr("copper_pilot_cli.copper_protocol.connect", Script)
+    agent = await connect(opt_in=False)
+    conn: Any = agent.conn
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+
+    async def reloaded() -> View:
+        shown = len(conn.updates)
+        await agent.load_session(cwd=str(tmp_path), session_id=session)
+        return View().add(conn.updates[shown:])
+
+    turn = asyncio.create_task(agent.prompt(session, [text_block("Check it")]))
+    if ending == "cancelled":
+        await asyncio.wait_for(waiting.wait(), 10)
+        await agent.cancel(session)
+        await turn
+        assert View().add(conn.updates).answer == "Before."
+        await agent.prompt(session, [text_block("/resume")])
+    elif ending == "refused":  # not run again
+        with contextlib.suppress(RequestError):
+            await turn
+    else:
+        await asyncio.wait_for(turn, 15)
+    live = View().add(conn.updates)
+    replayed = await reloaded()
+    assert len(attempts) == (ending == "refused")
+    text, marks = render("Before." if ending == "refused" else whole)
+    assert live.answer == replayed.answer == answer_of(text, marks)
+    assert live.panels == replayed.panels
+    expected = [(title, output) for _, title, output in panels(text, marks)]
+    assert [*live.panels.values()] == expected
