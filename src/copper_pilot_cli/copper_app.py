@@ -515,7 +515,8 @@ class CopperPilotApp(App[None]):
                 if message.content or shown:
                     marks = message_marks(message)
                     await self._show_panels(shown, timed=False)
-                    self._finalize_work_run()
+                    if message.content:
+                        self._finalize_work_run()
                     if self._keep_answer(str(message.content), marks, before=""):
                         await self._mount(AssistantMessage(str(message.content), marks))
                 for call in message.tool_calls:

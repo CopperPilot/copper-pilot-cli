@@ -16,7 +16,7 @@ import pytest
 from acp.helpers import text_block
 from acp_fakes import CREDENTIAL
 from test_acp_sessions import connect, hosted, until  # noqa: F401 - a fixture
-from test_hosted_text import LINE, View, panel
+from test_hosted_text import LINE, View, panel, tool_requests
 from test_resume_protocol import Socket, frame, install
 from websockets.exceptions import ConnectionClosedError
 
@@ -269,3 +269,46 @@ async def test_an_acp_client_gets_them_again_in_the_same_order(
     assert [*replayed.panels.values()] == expected
     calls = [item for item in conn.updates if item.session_update == "tool_call"]
     assert len(calls) == len(expected), "each once"
+
+
+# A file is read here in between. The service repeats in its answer what it did not send as a
+# part of it before.
+@pytest.mark.parametrize(
+    ("before", "answer"),
+    [
+        ((), ANSWER),
+        ((), ERC + READ + DRC + ANSWER),
+        ((frame(response=READ),), ANSWER),
+        ((frame(response=READ),), DRC + ANSWER),
+    ],
+)
+async def test_the_order_around_a_local_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: Any, before: Any, answer: str
+) -> None:
+    service()
+    call = json.dumps(tool_requests("a.md"))
+    previews = [frame(status_update=text) for text in (ERC, READ)]
+    later = [frame(status_update=DRC), frame("final", response=answer, success=True)]
+    install(monkeypatch, Socket([*previews, *before, call, *later]))
+    (tmp_path / "a.md").write_text("R4", encoding="utf-8")
+    agent = await connect(opt_in=False)
+    conn: Any = agent.conn
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await asyncio.wait_for(agent.prompt(session, [text_block("change R4 to 1K")]), 15)
+    live = list(conn.updates)
+    conn.updates.clear()
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+
+    def order(updates: list[Any]) -> list[str]:
+        calls = [item for item in updates if item.session_update == "tool_call"]
+        return list(dict.fromkeys(item.tool_call_id for item in calls))
+
+    assert order(live) == order(conn.updates) and order(live)[2] == "a.md"
+    made = agent._new_agent(agent.sessions[session], agent._require_credential())
+    async with create_copper_graph(made) as runtime:
+        app = CopperPilotApp(runtime, made.tool_broker, tmp_path, session)
+        async with asyncio.timeout(20), app.run_test(size=(100, 40)):
+            await until(lambda: len(app.query(AssistantMessage)) == 1)
+            labels = [label for label, _ in cards(app)]
+    assert [labels[0], labels[1], labels[3]] == ["ERC Report", "Read R4 — 1K", "DRC Report"]
+    assert "a.md" in labels[2] and len(labels) == 4

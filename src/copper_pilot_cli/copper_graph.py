@@ -625,7 +625,8 @@ class _TurnRun:
         self.text_marks: dict[int, tuple[Mark, ...]] = {}
         # How often each panel came in this attempt, in the preview and in the response.
         self.panels: Counter[tuple[str, str]] = Counter()
-        # Every one by its id, in the order they came. None: it is in the response.
+        # Those since the last message, by their id, in the order they came. None: it is in
+        # the response.
         self.came: dict[str, tuple[str, str, str] | None] = {}
         self.pending_tools: dict[str, str] = {}
         self.completed_tools: list[str] = []
@@ -911,7 +912,7 @@ class _TurnRun:
                     AIMessage(
                         content="".join(self.text),
                         tool_calls=[call],
-                        additional_kwargs=self._marks_kwargs(),
+                        additional_kwargs=self._marks_kwargs() | self._panels_kwargs(),
                     )
                 )
             self.text.clear()
@@ -937,6 +938,13 @@ class _TurnRun:
             found += shifted(self.text_marks.get(index, ()), at)
             at += len(part)
         return {MARKS_KEY: plain_marks(found)} if found else {}
+
+    def _panels_kwargs(self) -> dict[str, Any]:
+        """Panels a client showed before this message, to show them again; not for the model."""
+        came, self.came = self.came, {}
+        if not any(came.values()):
+            return {}
+        return {PANELS_KEY: [list(item or (key,)) for key, item in came.items()]}
 
     async def _new_events(self, payload: dict[str, Any]) -> AsyncGenerator[CopperEvent]:
         """The attempt's events, without the saved text a resumed response may begin with."""
@@ -1523,10 +1531,7 @@ class _TurnRun:
         elif self.cancelled:
             context_parts.append(CANCELLED_CONTEXT)
         hidden_context = "\n".join(context_parts)
-        # A client showed them, and shows them again; the model is not told.
-        kept = {}
-        if any(self.came.values()):
-            kept[PANELS_KEY] = [list(item or (key,)) for key, item in self.came.items()]
+        kept = self._panels_kwargs()
         if self.text or not self.additions or hidden_context or kept:
             self.additions.append(
                 AIMessage(
