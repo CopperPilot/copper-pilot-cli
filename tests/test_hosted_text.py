@@ -98,12 +98,17 @@ def test_the_answer_is_kept_and_shown_as_markdown(text: str, before: str) -> Non
         ("`&lt;` stays, &#937; not, &nope; &amp", *["`&lt;` stays, {} not, &nope; &amp"] * 2),
         ("<b>&lt;b&gt;</b> is a tag", "**&lt;b>** is a tag", "**<b>** is a tag"),
         ("<b>`<b>` and ``&lt;``</b>", *["**`<b>` and ``&lt;``**"] * 2),
-        *[(row + "a<br>b", *[row + "a b"] * 2) for row in ("| x | ", "a | b\n- | -\n1 | ")],
+        *[
+            (row + "a<br>b", *[row + "a b"] * 2)
+            for row in ("x | y\n---|---\n1 | ", "> | x | y |\n> |---|---|\n> | 1 | ")
+        ],
+        ("<b>&amp;lt;</b> and &amp;lt;", "**&amp;lt;** and &amp;lt;", "**&lt;** and &lt;"),
+        ('<a href="https://x?a=1&amp;b=2">hi</a>', *["[hi](https://x?a=1&b=2)"] * 2),
         ("<strong>a</strong> <em>b</em> <i>c</i>", "**a** *b* *c*", "**a** *b* *c*"),
         ("one<br>\ntwo<br/><br />three<br>", "one  \ntwo  \n  \nthree", "one  \ntwo  \n  \nthree"),
         (
             "- pins\n\n  <table><tr><th>A</th></tr><tr><td>1<br>2</td></tr></table> and",
-            *["- pins\n\n  | A |\n  | --- |\n  | 1 2 |\n\n and"] * 2,
+            *["- pins\n\n  | A |\n  | --- |\n  | 1 2 |\n\n   and"] * 2,
         ),
     ],
 )
@@ -163,7 +168,7 @@ def test_a_small_place_shows_the_answer_rather_than_the_panels() -> None:
         shown = place.add(*render(source))
         assert "Before. " in shown and "Use **U1**." in shown
         assert len(shown) <= 66_000 and ("shortened" in shown) is not copied
-        row = place.add(*render("| a<br>b |"))
+        row = place.add(*render("\n\n|x|\n|-|\n| a<br>b |"))
         assert row.partition("[tool")[0].rstrip().endswith("| a<br>b |" if copied else "| a b |")
     assert GrowingText(10).add("x" * 30) == "x" * 11
 
@@ -227,6 +232,101 @@ def test_the_answer_and_the_panels_have_their_own_budget() -> None:
     assert answer_of(text, marks).endswith("x\n[truncated]") and marks[0].title == "After"
 
 
+def fed(pieces: list[str]) -> tuple[str, tuple[Mark, ...]]:
+    """The same as ``render`` for a response in pieces."""
+    parser, text, marks = HostedText(), "", ()
+    for piece in [*pieces, None]:
+        more, found = parser.feed(piece or "", final=piece is None)
+        marks += shifted(found, len(text))
+        text += more
+    return text, marks
+
+
+CODE = ("<b>x</b>", "&lt;i&gt;", "a<br>b", "<a href='https://x?a=1&amp;b=2'>", "**&amp;lt;**")
+
+
+class Answers:
+    """Puts an answer together from Markdown and HTML, and knows what is code in it."""
+
+    def __init__(self, seed: int) -> None:
+        self.rng = random.Random(seed)  # noqa: S311
+        self.code: list[str] = []
+
+    def _some_code(self) -> str:
+        # The number says which one it is.
+        self.code.append(f"{self.rng.choice(CODE)} c{len(self.code)}c")
+        return self.code[-1]
+
+    def inline(self, depth: int = 2) -> str:
+        kinds = ["word", "net", "entity", "code", "ticks"]
+        kind = self.rng.choice(kinds + ["b", "em", "a", "pair"] * bool(depth))
+        if kind == "pair":
+            return f"{self.inline(depth - 1)} {self.inline(depth - 1)}"
+        if kind == "a":
+            href = self.rng.choice(["https://x?a=1&amp;b=2", "https://x/a_b"])
+            return f'<a href="{href}">{self.inline(0)}</a>'
+        if kind in {"b", "em"}:
+            return f"<{kind}>{self.inline(depth - 1)}</{kind}>"
+        if kind in {"code", "ticks"}:
+            ticks = "`" if kind == "code" else "``"
+            return f"{ticks}{self._some_code()}{ticks}"
+        return {"word": "U1", "net": "*_N", "entity": self.rng.choice(["&lt;", "&amp;lt;"])}[kind]
+
+    def block(self, depth: int = 2) -> list[str]:
+        kinds = ["text", "text", "fence", "table", "html"]
+        kind = self.rng.choice(kinds + ["list", "list", "quote", "details"] * bool(depth))
+        if kind == "text":
+            return [self.inline() for _ in range(self.rng.randint(1, 2))]
+        if kind == "fence":
+            fence = self.rng.choice(["```", "~~~", "````"])
+            return [fence + self.rng.choice(["", "html"]), self._some_code(), "", fence]
+        if kind == "table":
+            return ["| A | B |", "|---|---|", f"| {self.inline()} | 1<br>2 |"]
+        if kind == "html":
+            cells = f"<td>{self.inline()}</td><td>2</td>"
+            return [f"<table><tr><th>A</th><th>B</th></tr><tr>{cells}</tr></table>"]
+        inside = self.blocks(depth - 1)
+        if kind == "details":
+            return ["<details><summary>More</summary>", "", *inside, "", "</details>"]
+        if kind == "quote":
+            return [f"> {line}".rstrip() for line in inside]
+        marker = self.rng.choice(["- ", "* ", "+ ", "1. ", "1) "])
+        return [marker + inside[0], *(" " * len(marker) + line for line in inside[1:])]
+
+    def blocks(self, depth: int) -> list[str]:
+        first, *rest = [self.block(depth) for _ in range(self.rng.randint(1, 2))]
+        return [*first, *(line for block in rest for line in ("", *block))]
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_any_answer_is_read_the_same_in_pieces_and_its_code_never_changes(seed: int) -> None:
+    answers = Answers(seed)
+    source = "\n".join([*answers.blocks(2), "", *answers.blocks(1), "", "End"])
+    whole = render(source)
+    for at in range(1, len(source)):
+        assert fed([source[:at], source[at:]]) == whole, at
+    assert fed([*source]) == whole
+    for plain in (True, False):
+        shown = as_shown(*whole, plain=plain)
+        for code in answers.code:
+            assert shown.count(code) == 1, code
+            shown = shown.replace(code, "")
+        # And what is not code did change.
+        assert not any(tag in shown for tag in ("<b>", "<em>", "<a ", "<table", "<br>")), shown
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~", "````"])
+@pytest.mark.parametrize(
+    "first", ["- ", "* ", "+ ", "1. ", "1) ", "> ", "- - ", "- 1. ", "> - ", "- > ", "- a\n  - "]
+)
+def test_code_in_a_list_or_a_quote(first: str, fence: str) -> None:
+    line = first.rpartition("\n")[2]
+    following = "".join(character if character in "> " else " " for character in line)
+    code = f"{first}{fence}html\n{following}<b>x</b> &amp;<br>\n{following}{fence}\n"
+    text, marks = render(f"{code}\n<b>after</b> it")
+    assert as_shown(text, marks, plain=True) == f"{code}\n**after** it"
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_any_pieces_give_the_same_text(seed: int) -> None:
     rng = random.Random(seed)  # noqa: S311
@@ -239,17 +339,8 @@ def test_any_pieces_give_the_same_text(seed: int) -> None:
     source = "".join(parts)
     whole = render(source)
     for _ in range(10):
-        pieces = HostedText()
-        text, marks = "", ()
-        cuts = [0, *sorted(rng.choices(range(len(source) + 1), k=rng.randint(0, 25)))]
-        for start, end in zip(cuts, [*cuts[1:], len(source)], strict=True):
-            more, found = pieces.feed(source[start:end], final=end == len(source))
-            marks += shifted(found, len(text))
-            text += more
-        if cuts[-1] == len(source):
-            more, found = pieces.feed("", final=True)
-            marks, text = marks + shifted(found, len(text)), text + more
-        assert (text, marks) == whole
+        cuts = [0, *sorted(rng.choices(range(len(source) + 1), k=rng.randint(0, 25))), None]
+        assert fed([source[a:b] for a, b in zip(cuts, cuts[1:], strict=False)]) == whole
 
 
 @pytest.mark.parametrize(

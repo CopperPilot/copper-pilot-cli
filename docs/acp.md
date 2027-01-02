@@ -470,13 +470,13 @@ reject a plan, do nothing. The CLI does not edit the plan file.
   and long strings in raw input and output to 2,000.
 - **The answer** is Markdown, as the agent wrote it, except for simple HTML outside code: `<b>`,
   `<strong>`, `<i>`, `<em>`, `<br>`, `<a href>` and `<table>` come as their Markdown. Anything else
-  stays as it is: `&lt;`, a `<br>` in a row of a Markdown table, other tags and tags that are not
-  closed. So the answer may still contain HTML: do not run it. It comes as
-  `agent_message_chunk` when it is complete. Before that, pieces of it come as `answer_preview`
-  events, or as thoughts without the `events` opt-in, converted the same way; a piece waits until it is
-  known what it is, so a table comes in one. They are only a preview: the message counts, and only the
-  message is saved. `session/load` sends the same text. If a turn is resumed and the service repeats
-  what it said before, you do not get that again.
+  stays as it is: `&lt;`, a `<br>` in a row of a Markdown table, other tags, tags that are not closed,
+  and a `<table>` with blank lines in it. So the answer may still contain HTML: do not run it. It comes
+  as `agent_message_chunk` when it is complete. Before that, pieces of it come as `answer_preview`
+  events, or as thoughts without the `events` opt-in, converted the same way. From its first tag or `&`
+  on, a paragraph, list or table waits until it is complete. They are only a preview: the message
+  counts, and only the message is saved. `session/load` sends the same text. If a turn is resumed and
+  the service repeats what it said before, you do not get that again.
 - **Tools that run at CopperPilot** (net lists, component data, rule checks) each come as one finished
   `tool_call`: the id starts with `panel-`, the title says what was looked up, and the content is the
   output as Markdown, at most 4,000 characters. Their output is never in a message or a thought. They
