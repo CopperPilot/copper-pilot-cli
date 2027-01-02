@@ -2,7 +2,8 @@
 
 ``FAKE_CODEX_LOG`` names a file that receives every client message (JSON
 lines). ``FAKE_CODEX_SCENARIO`` picks the turn: ``ok`` (default), ``auth``,
-``usage``, ``exit`` or ``input``.
+``usage``, ``exit``, ``input``, ``isolated`` or ``own_tool``. ``FAKE_CODEX_VERSION`` is the
+version it reports.
 """
 
 from __future__ import annotations
@@ -111,6 +112,23 @@ def run_turn() -> None:
             },
         )
         notify("item/agentMessage/delta", {"itemId": "m1", "delta": json.dumps(answer)})
+        notify("turn/completed", {"turn": {"id": TURN, "items": [], "status": "completed"}})
+        return
+    if SCENARIO in {"isolated", "own_tool"}:
+        if SCENARIO == "own_tool":
+            item = {"type": "commandExecution", "id": "x1", "command": "ls", "status": "inProgress"}
+            notify("item/started", {"item": item})
+            request("item/commandExecution/requestApproval", {"threadId": THREAD, "itemId": "x1"})
+        calls = json.loads(os.environ.get("FAKE_CODEX_CALLS", "[]"))
+        for number, (tool, arguments) in enumerate(calls):
+            item = {"type": "dynamicToolCall", "id": f"d{number}", "tool": tool}
+            item |= {"arguments": arguments, "status": "inProgress"}
+            notify("item/started", {"item": item})
+            call = {"threadId": THREAD, "turnId": TURN, "callId": item["id"]}
+            answer = request("item/tool/call", {**call, "tool": tool, "arguments": arguments})
+            notify("item/completed", {"item": {**item, **(answer or {}), "status": "completed"}})
+        text = {"type": "agentMessage", "id": "m9", "text": "1. Add C9"}
+        notify("item/completed", {"item": text})
         notify("turn/completed", {"turn": {"id": TURN, "items": [], "status": "completed"}})
         return
     notify(
@@ -241,7 +259,7 @@ def main() -> None:
                 {
                     "id": identifier,
                     "result": {
-                        "userAgent": "fake",
+                        "userAgent": f"x/{os.environ.get('FAKE_CODEX_VERSION', '0.180.0')} (linux)",
                         "codexHome": "/codex-home",
                         "platformFamily": "unix",
                         "platformOs": "linux",
@@ -255,7 +273,7 @@ def main() -> None:
                     "result": {
                         "thread": {"id": THREAD},
                         "model": "gpt-fake",
-                        "modelProvider": "openai",
+                        "modelProvider": os.environ.get("FAKE_CODEX_PROVIDER", "openai"),
                         "cwd": "/",
                         "approvalPolicy": "on-request",
                         "approvalsReviewer": "user",
@@ -273,6 +291,17 @@ def main() -> None:
             run_turn()
         elif method == "turn/interrupt":
             send({"id": identifier, "result": {}})
+        elif method == "config/read":
+            config = {
+                "model": "gpt-fake",
+                "model_provider": "openai",
+                "openai_base_url": "",
+                "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+            }
+            config |= json.loads(os.environ.get("FAKE_CODEX_CONFIG", "{}"))
+            send({"id": identifier, "result": {"config": config, "origins": {}}})
+        elif method == "account/read" and "FAKE_CODEX_LOGIN" in os.environ:
+            send({"id": identifier, "result": json.loads(os.environ["FAKE_CODEX_LOGIN"])})
         elif method == "account/read":
             send(
                 {

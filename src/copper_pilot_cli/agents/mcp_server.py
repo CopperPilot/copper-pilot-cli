@@ -114,7 +114,8 @@ def build_mcp_server(backend: ToolBackend, *, instructions: str | None = None) -
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         progress = _progress_reporter(server)
-        outcome = await backend.call_tool(name, dict(arguments or {}), progress=progress)
+        extra = _call_id(server) if getattr(backend, "uses_call_ids", False) else {}
+        outcome = await backend.call_tool(name, dict(arguments or {}), progress=progress, **extra)
         if getattr(backend, "tools_changed", False):
             setattr(backend, "tools_changed", False)  # noqa: B010 - optional attribute
             with contextlib.suppress(Exception):
@@ -141,6 +142,13 @@ def build_mcp_server(backend: ToolBackend, *, instructions: str | None = None) -
         return await backend.read_guide()
 
     return server
+
+
+def _call_id(server: Server) -> dict[str, Any]:
+    """Claude Code names its tool call in the request's ``_meta``."""
+    meta = server.request_context.meta
+    value = (meta.model_dump() if meta is not None else {}).get("claudecode/toolUseId")
+    return {"call_id": value} if isinstance(value, str) and value else {}
 
 
 def _progress_reporter(server: Server) -> ProgressFn | None:
