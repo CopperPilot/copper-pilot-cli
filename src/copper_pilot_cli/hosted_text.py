@@ -68,6 +68,10 @@ _ROW_BREAK = "row"
 _HELD = "\ue000"
 # In ``Mark.shown``: characters that would be markup. Rendered Markdown needs the reference.
 _LT, _AMP = "\ue001", "\ue002"
+# ``[name]: address "title"``. Without a tag, and not a footnote, which goes on as a paragraph.
+_DEFINITION = re.compile(
+    r"\[(?!\^)[^\[\]]+\]:[ \t]*[^\s<]+([ \t]+(\"[^\"<]*\"|'[^'<]*'|\([^()<]*\)))?[ \t]*"
+)
 # No markup of any kind begins before this.
 _MAYBE_MARKUP = re.compile(r"<(?=[A-Za-z]|\Z)|&(?=[#A-Za-z]|\Z)")
 # From here on, blocks are only looked for again when a good part of the text is new.
@@ -164,8 +168,20 @@ def clip(text: str, limit: int) -> str:
 def _parser() -> Any:
     from markdown_it import MarkdownIt  # noqa: PLC0415 - only when there is an answer
 
-    # Without link definitions: whether a line is one may depend on the next line.
-    return MarkdownIt("commonmark").enable("table").disable("reference")
+    # Whether a line is a link definition may depend on the next line, except with our rule.
+    parser = MarkdownIt("commonmark").enable("table").disable("reference")
+    parser.block.ruler.before("paragraph", "definition", _definition)
+    return parser
+
+
+def _definition(state: Any, line: int, _last: int, silent: bool) -> bool:  # noqa: FBT001
+    """A link definition in one line: indented lines after it are code, not its text."""
+    begin = state.bMarks[line] + state.tShift[line]
+    if silent or not _DEFINITION.fullmatch(state.src, begin, state.eMarks[line]):
+        return False
+    state.line = line + 1
+    state.push("inline", "", 0).map = [line, line + 1]
+    return True
 
 
 def _parse(text: str) -> list[Any]:

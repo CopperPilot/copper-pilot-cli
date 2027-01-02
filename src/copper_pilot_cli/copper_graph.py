@@ -42,7 +42,7 @@ import os
 import random
 import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -279,8 +279,11 @@ class CopperGraphRuntime:
         graph: Any,
         checkpointer_context: Any,
         agent: CopperPilotAgent,
+        unread: deque[dict[str, Any]] | None = None,
     ) -> None:
         self.graph = graph
+        # Text the node gave out that the reader of ``astream`` does not have yet.
+        self._unread = unread if unread is not None else deque()
         self._checkpointer_context = checkpointer_context
         self.agent = agent
         self._lease = contextlib.AsyncExitStack()
@@ -333,13 +336,23 @@ class CopperGraphRuntime:
     async def astream(self, values: dict[str, Any], config: dict[str, Any]) -> Any:
         """Run one turn. Raises ``ChatBusyError`` before anything is read if it cannot."""
         async with self.holding(config):
-            async for item in self.graph.astream(
-                values,
-                config=config,
-                stream_mode=["messages", "updates", "custom"],
-                subgraphs=True,
-            ):
-                yield item
+            self._unread.clear()
+            try:
+                async for item in self.graph.astream(
+                    values,
+                    config=config,
+                    stream_mode=["messages", "updates", "custom"],
+                    subgraphs=True,
+                ):
+                    if self._unread and item[2] is self._unread[0]:
+                        self._unread.popleft()
+                    yield item
+            except asyncio.CancelledError:
+                # LangGraph drops what a node writes once it is stopped. The text is part of
+                # the saved turn, so the reader gets it before it is stopped too.
+                while self._unread:
+                    yield (), "custom", self._unread.popleft()
+                raise
             await self._prune(config)
 
     async def _prune(self, config: dict[str, Any]) -> None:
@@ -1733,8 +1746,16 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
 
     store = JournalStore()
 
+    unread: deque[dict[str, Any]] = deque()
+
     async def hosted_node(state: CopperState, config: RunnableConfig) -> dict[str, Any]:
-        writer = get_stream_writer()
+        write = get_stream_writer()
+
+        def writer(event: dict[str, Any]) -> None:
+            if event.get("type") == "copper.text" or event.get("preview"):
+                unread.append(event)
+            write(event)
+
         thread_id = _thread_id(config)
         try:
             agent.mode = CopperMode(state.get("copper_mode", agent.mode.value))
@@ -1913,7 +1934,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
     graph.add_edge(START, "copper_pilot")
     graph.add_edge("copper_pilot", END)
     compiled = graph.compile(checkpointer=checkpointer)
-    runtime = CopperGraphRuntime(compiled, checkpointer_context, agent)
+    runtime = CopperGraphRuntime(compiled, checkpointer_context, agent, unread)
     sessions = getattr(agent, "agent_sessions", None)
     owns_sessions = sessions is None
     if owns_sessions:
