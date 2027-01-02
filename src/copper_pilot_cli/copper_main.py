@@ -76,7 +76,7 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.diagnostics import configure_diagnostics
-from copper_pilot_cli.hosted_text import event_as_shown, message_as_shown
+from copper_pilot_cli.hosted_text import event_as_shown, event_for_json, message_as_shown
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     NotEnoughSpaceError,
@@ -694,17 +694,22 @@ def json_event(data: dict[str, Any]) -> dict[str, Any]:
     A ``capacity_wait`` line (the hosted model is waiting for LLM provider
     capacity) also carries its fields (``phase``, ``model``, ``retry_in_s``,
     ``waited_s``, ``budget_s``, ``attempt``, ``message``) at the top level.
+    A ``text`` line has the answer; the output of tools that ran at CopperPilot and came with
+    it is in ``panels``.
     """
     kind = str(data.get("type") or "").removeprefix("copper.")
+    shown = event_for_json(data)
     line: dict[str, Any] = {
         "type": kind,
-        "data": event_as_shown(data) if data.get("marks") else data.get("data"),
+        "data": shown.get("data"),
         "title": data.get("title"),
         "turn_id": data.get("turn_id"),
         "root_turn_id": data.get("root_turn_id"),
         "resume_attempt": data.get("turn_attempt"),
         "ts": data.get("ts") if isinstance(data.get("ts"), (int, float)) else time.time(),
     }
+    if shown.get("panels"):
+        line["panels"] = shown["panels"]
     if data.get("sequence") is not None:
         line["sequence"] = data["sequence"]
     if data.get("resume_attempt") is not None:
@@ -857,13 +862,7 @@ async def _headless(
                 json.dumps(
                     {
                         "messages": [{"role": "assistant", "content": assistant_content}],
-                        "events": [
-                            {key: value for key, value in event.items() if key != "marks"}
-                            | {"data": event_as_shown(event)}
-                            if event.get("marks")
-                            else event
-                            for event in events
-                        ],
+                        "events": [event_for_json(event) for event in events],
                         "thread_id": thread_id,
                     }
                 )

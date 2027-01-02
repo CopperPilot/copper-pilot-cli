@@ -38,7 +38,6 @@ MAX_TEXT_BYTES = 1024 * 1024
 # The service reports its own failures in a panel of this title. That is for the user to
 # read, not the output of a tool.
 _ERROR_TITLE = "Error"
-_SHORTENED = "[tool output shortened]"
 # More than any client is shown of one.
 _SHORT_PANEL_CHARS = 8_000
 
@@ -637,10 +636,7 @@ def shifted(marks: Sequence[Mark], by: int) -> tuple[Mark, ...]:
 def shorten_panels(
     text: str, marks: Sequence[Mark], limit: int, chars: int = _SHORT_PANEL_CHARS
 ) -> tuple[str, tuple[Mark, ...]]:
-    """Keep only ``chars`` of panels, oldest first, until ``text`` fits if it can.
-
-    With 0 nothing is left of them, nor of status lines.
-    """
+    """Keep only ``chars`` of panels, oldest first, until ``text`` fits if it can."""
     size = len(text.encode())
     if size <= limit:
         return text, tuple(marks)
@@ -648,13 +644,12 @@ def shorten_panels(
     for mark in marks:
         start, end = mark.start, mark.end
         keep = end
-        if size > limit and mark.shown is None and (mark.title is not None or not chars):
+        if size > limit and mark.title is not None:
             keep = min(end, start + chars)
             size -= len(text[keep:end].encode())
         parts.append(text[at:keep])
         at = end
-        if keep > start:
-            kept.append(replace(mark, start=start - gone, end=keep - gone))
+        kept.append(replace(mark, start=start - gone, end=keep - gone))
         gone += end - keep
     return "".join([*parts, text[at:]]), tuple(kept)
 
@@ -716,32 +711,6 @@ def answer_of(text: str, marks: Sequence[Mark]) -> str:
     return as_shown(text, marks, row_breaks=True, answer_only=True)
 
 
-class GrowingText:
-    """A text as it arrives, as it is shown where only ``limit`` bytes are.
-
-    The output of tools is shortened first, then left out; the answer comes last. ``copied``
-    is for a text that goes to the clipboard, not to the screen.
-    """
-
-    def __init__(self, limit: int, *, copied: bool = False) -> None:
-        self._limit = limit
-        self._copied = copied
-        self._text = ""
-        self._marks: tuple[Mark, ...] = ()
-
-    def add(self, text: str, marks: Sequence[Mark] = ()) -> str:
-        self._marks += shifted(marks, len(self._text))
-        self._text += text
-        if not self._marks:
-            self._text = self._text[: self._limit + 1]
-            return self._text
-        short, left = self._text, self._marks
-        for chars in (_SHORT_PANEL_CHARS, 1_000, 0):
-            short, left = shorten_panels(short, left, self._limit, chars)
-        shown = as_shown(short, left, plain=self._copied, row_breaks=self._copied)
-        return shown if short is self._text or self._copied else f"{shown}\n\n{_SHORTENED}"
-
-
 def status_lines(text: str, marks: Sequence[Mark]) -> Iterator[str]:
     for mark in marks:
         if (
@@ -765,13 +734,36 @@ def event_marks(event: dict[str, Any]) -> tuple[Mark, ...]:
 
 
 def event_as_shown(event: dict[str, Any]) -> str:
-    """The text of an event, for a place that prints it."""
-    return as_shown(str(event.get("data") or ""), event_marks(event), plain=True)
+    """The text of an event, for a place that prints it. The output of tools is not in it.
+
+    Of a status, its lines and the titles of its panels are.
+    """
+    text, marks = str(event.get("data") or ""), event_marks(event)
+    shown = as_shown(text, marks, plain=True, answer_only=True)
+    if event.get("type") == "copper.text":
+        return shown
+    titles = (title for _, title, _ in panels(text, marks))
+    return "\n".join(part for part in (*status_lines(text, marks), *titles, shown) if part)
+
+
+def event_for_json(event: dict[str, Any]) -> dict[str, Any]:
+    """``data`` without marks; what tools had put into the answer is in ``panels``."""
+    if not event.get("marks"):
+        return event
+    plain = {key: value for key, value in event.items() if key != "marks"}
+    text, marks = str(event.get("data") or ""), event_marks(event)
+    if event.get("type") != "copper.text":
+        return plain | {"data": as_shown(text, marks, plain=True)}
+    found = [
+        dict(zip(("id", "title", "output"), item, strict=True)) for item in panels(text, marks)
+    ]
+    return plain | {"data": event_as_shown(event)} | ({"panels": found} if found else {})
 
 
 def message_as_shown(message: Any, *, row_breaks: bool = False) -> str:
-    """The content of a saved message, for a place that prints it."""
-    return as_shown(str(message.content), message_marks(message), plain=True, row_breaks=row_breaks)
+    """The answer in a saved message, for a place that prints it."""
+    text, marks = str(message.content), message_marks(message)
+    return as_shown(text, marks, plain=True, row_breaks=row_breaks, answer_only=True)
 
 
 def message_marks(message: Any) -> tuple[Mark, ...]:
@@ -785,7 +777,6 @@ def message_marks(message: Any) -> tuple[Mark, ...]:
 
 __all__ = [
     "MARKS_KEY",
-    "GrowingText",
     "HostedText",
     "Mark",
     "answer_of",
@@ -793,6 +784,7 @@ __all__ = [
     "as_shown",
     "clean",
     "event_as_shown",
+    "event_for_json",
     "event_marks",
     "message_as_shown",
     "message_marks",
