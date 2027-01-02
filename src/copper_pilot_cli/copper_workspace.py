@@ -28,6 +28,11 @@ IGNORED_NAMES = {
 }
 
 
+PROJECT_SUFFIXES = frozenset({".kicad_pro", ".prjpcb"})
+SCHEMATIC_SUFFIXES = frozenset({".kicad_sch", ".schdoc"})
+PCB_SUFFIXES = frozenset({".kicad_pcb", ".pcbdoc"})
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceContext:
     root: Path
@@ -64,32 +69,45 @@ def _relative(root: Path, value: Path | None) -> str | None:
     return value.relative_to(root).as_posix() if value else None
 
 
-def discover_workspace(root: Path) -> WorkspaceContext:
-    """Discover KiCad/Altium artifacts without requiring them."""
+def discover_workspace(
+    root: Path,
+    *,
+    project: str | None = None,
+    schematic: str | None = None,
+    pcb: str | None = None,
+) -> WorkspaceContext:
+    """Discover KiCad/Altium artifacts without requiring them.
+
+    Files the caller names (relative to ``root``) win; what is left out is
+    discovered, next to the named project when there is one.
+    """
     files = _walk(root)
     projects = sorted(
-        (path for path in files if path.suffix.lower() in {".kicad_pro", ".prjpcb"}),
+        (path for path in files if path.suffix.lower() in PROJECT_SUFFIXES),
         key=lambda item: (len(item.relative_to(root).parts), item.as_posix().lower()),
     )
     schematics = sorted(
-        (path for path in files if path.suffix.lower() in {".kicad_sch", ".schdoc"}),
+        (path for path in files if path.suffix.lower() in SCHEMATIC_SUFFIXES),
         key=lambda item: item.as_posix().lower(),
     )
     pcbs = sorted(
-        (path for path in files if path.suffix.lower() in {".kicad_pcb", ".pcbdoc"}),
+        (path for path in files if path.suffix.lower() in PCB_SUFFIXES),
         key=lambda item: item.as_posix().lower(),
     )
+    if project is not None:
+        named = root / project
+        projects = [named, *(item for item in projects if item != named)]
     preferred_schematic: Path | None = None
     preferred_pcb: Path | None = None
     if projects:
-        project = projects[0]
-        matching_schematic = project.with_suffix(".kicad_sch")
-        matching_pcb = project.with_suffix(".kicad_pcb")
+        main = projects[0]
+        matching_schematic = main.with_suffix(".kicad_sch")
+        matching_pcb = main.with_suffix(".kicad_pcb")
         preferred_schematic = (
             matching_schematic
             if matching_schematic in schematics
             else next(
-                (item for item in schematics if item.parent == project.parent),
+                (item for item in schematics if item.parent == main.parent),
                 schematics[0] if schematics else None,
             )
         )
@@ -97,7 +115,7 @@ def discover_workspace(root: Path) -> WorkspaceContext:
             matching_pcb
             if matching_pcb in pcbs
             else next(
-                (item for item in pcbs if item.parent == project.parent),
+                (item for item in pcbs if item.parent == main.parent),
                 pcbs[0] if pcbs else None,
             )
         )
@@ -106,8 +124,8 @@ def discover_workspace(root: Path) -> WorkspaceContext:
         preferred_pcb = pcbs[0] if pcbs else None
     return WorkspaceContext(
         root=root,
-        schematic_path=_relative(root, preferred_schematic),
-        pcb_path=_relative(root, preferred_pcb),
+        schematic_path=schematic or _relative(root, preferred_schematic),
+        pcb_path=pcb or _relative(root, preferred_pcb),
         project_files=tuple(_relative(root, item) or "" for item in projects),
     )
 

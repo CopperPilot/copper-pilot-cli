@@ -16,14 +16,22 @@ The agent advertises what it supports in `initialize`:
 {"agentCapabilities": {
   "loadSession": true,
   "promptCapabilities": {"image": true},
+  "sessionCapabilities": {"list": {}, "close": {}, "delete": {}},
   "_meta": {"copperpilot": {
     "contract": 1,
     "approval": {"version": 1, "profile": "manual", "sessionGrants": false,
                  "maxCommandBytes": 65536, "maxArgumentBytes": 262144, "maxPaths": 200,
                  "timeoutSeconds": 540},
-    "privacy": {"version": 1, "agentUsageReports": true}
+    "privacy": {"version": 1, "agentUsageReports": true},
+    "sessions": {"version": 1}
   }}
 }}
+```
+
+Features that change what an existing client sees wait until the client asks for them:
+
+```json
+{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1}}}}
 ```
 
 - A missing key means the feature is not there. Ignore keys you do not know.
@@ -193,6 +201,73 @@ Cancelling stops the CLI only. A page the user already opened stays valid until 
 approving it then has no effect here. An approval that arrives after `expiresAt` is not saved. When
 two logins run at once, the last one approved is the stored one, and `accountId` belongs to it.
 
+## Sessions
+
+One ACP session is one CopperPilot chat. The id is kept across restarts once the first prompt has
+started; a session that was never prompted leaves nothing behind.
+
+**Project files.** `session/new` and `session/load` take the files instead of guessing them from
+`cwd`. Paths are absolute or relative to `cwd`, must exist inside it, and have the right suffix:
+
+```json
+{"cwd": "/abs/board", "mcpServers": [],
+ "_meta": {"copperpilot": {"project": {"project": "main.kicad_pro",
+                                       "schematic": "main.kicad_sch", "pcb": "main.kicad_pcb"}}}}
+```
+
+Give only the keys you know; the rest are discovered. They are saved with the chat, and
+`session/load` uses the saved ones unless you pass new ones.
+
+**Result metadata** of both calls, for clients that opted in:
+
+```json
+{"_meta": {"copperpilot": {
+  "approval": "manual",
+  "accountId": "acct_…",
+  "owner": "verified",
+  "project": {"project": "main.kicad_pro", "schematic": "main.kicad_sch", "pcb": "main.kicad_pcb"},
+  "unfinishedTurn": null}}}
+```
+
+**`session/list`** `{cwd?, cursor?}`: newest first, 50 per page, `nextCursor` while there is more.
+Chats of another account are left out. Each entry has `sessionId`, `cwd`, `title` (the first
+prompt, shortened), `updatedAt` and
+`_meta.copperpilot {createdAt, owner, project, loaded, busy, unfinishedTurn}`. `project` holds the
+files the client named. `unfinishedTurn` is a hint here; `session/load` has the final word. `cwd`
+filters on the folder of the chat's last turn.
+
+**One turn per chat.** While a turn runs, a second `session/prompt` and a `session/delete` of that
+chat are refused with `session_busy`; with the opt-in so is `session/load`. This holds across
+processes: two editor windows with a CLI each, the terminal app and `copper-pilot -r`. The turn that
+comes second is the one refused, before anything of it is saved or sent. `busy` in `session/list`
+covers other processes too. If the other process dies, the chat is free again at once. Where the CLI
+cannot make its lock files (a read-only folder, some network drives) only turns of the same process
+are kept apart.
+
+**`session/delete`** `{sessionId}` removes the chat and its journal. It is refused while a turn runs.
+Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: false`.
+
+**`session/close`** `{sessionId}` cancels a running turn, stops the chat's background commands and
+its provider process, and forgets the session in this process. The saved chat stays.
+
+**Ownership.** With the `sessions` opt-in, `session/load` refuses a chat that belongs to another
+account (`not_owner`) or was made for another `cwd` (`wrong_cwd`), and `session/prompt` refuses when
+another account has signed in since, or when another window has continued the chat under another
+account (the saved owner is read again for every prompt). Every prompt needs to know who is signed
+in: it is refused with `account_unknown` when nobody could be asked yet or the answer names no
+account. A session opened in that state gets its account with its first prompt, or is refused with
+`not_owner` after a new login. The account is saved with every turn. `session/delete` always checks
+the account. A chat belongs to the account of its last turn. `owner` is `unknown` for chats saved by
+an older CLI, or without the opt-in while nobody could be asked: they load, and it is the client's
+choice to trust them. This keeps accounts apart in a client; it does not protect files from the user
+of the computer.
+
+**Unfinished turns.** When a turn stopped early, `unfinishedTurn` is
+`{"resumable": true, "resumeWith": "/resume", "reason", "errorType", "rootTurnId", "startedAt"}`.
+Send the `resumeWith` text as the next prompt to continue it. Any other prompt starts a new turn and
+gives the old one up. When `stopReason` is `max_turn_requests`, the prompt result says the
+same under `_meta.copperpilot`, as `unfinishedTurn: true` with the fields next to it.
+
 ## Updates, questions and commands
 
 - **Questions** use `elicitation/create` when the client advertises `elicitation.form`, else a
@@ -216,4 +291,5 @@ two logins run at once, the last one approved is the stored one, and `accountId`
 | `-32602` | Bad parameter |
 | `-32603` | The turn failed |
 
-`data.details` is text for people.
+`data.details` is text for people. `data.code`, when present, is one of `session_busy`, `not_owner`,
+`account_unknown`, `wrong_cwd` or `invalid_project_path`.

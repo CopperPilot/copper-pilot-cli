@@ -16,6 +16,9 @@ from typing import Any
 from copper_pilot_cli.copper_auth import AuthenticationError, DeviceCredential, load_credential
 from copper_pilot_cli.copper_config import atomic_write_text, paths, state_lock
 
+# Checkpoint metadata key of the account a chat's last turn ran under.
+ACCOUNT_KEY = "copper_account"
+
 
 def account_id(base_url: str, email: str) -> str:
     """A stable id for one account on one server."""
@@ -27,7 +30,7 @@ def _store() -> Path:
     return paths().state / "account.json"
 
 
-def _login_id(credential: DeviceCredential) -> str:
+def login_id(credential: DeviceCredential) -> str:
     """Ties the remembered account to one login without repeating its key."""
     return hashlib.sha256(f"copper-pilot login\n{credential.api_key}".encode()).hexdigest()
 
@@ -45,7 +48,7 @@ def remember_account(credential: DeviceCredential, limits: dict[str, Any]) -> st
             if _is_stored(credential):
                 atomic_write_text(
                     _store(),
-                    json.dumps({"login": _login_id(credential), "account": identifier}),
+                    json.dumps({"login": login_id(credential), "account": identifier}),
                     mode=0o600,
                 )
     return identifier
@@ -65,7 +68,7 @@ def known_account(credential: DeviceCredential) -> str | None:
         data = json.loads(_store().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("login") != _login_id(credential):
+    if not isinstance(data, dict) or data.get("login") != login_id(credential):
         return None
     identifier = data.get("account")
     return identifier if isinstance(identifier, str) else None
@@ -82,4 +85,4 @@ def forget_account() -> None:
             _store().unlink()
 
 
-__all__ = ["account_id", "forget_account", "known_account", "remember_account"]
+__all__ = ["ACCOUNT_KEY", "account_id", "forget_account", "known_account", "remember_account"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -1371,8 +1372,9 @@ async def test_question_handler_maps_options_onto_permissions(tmp_path, monkeypa
 def test_run_acp_runs_the_sdk_agent(monkeypatch) -> None:
     captured: dict[str, Any] = {}
 
-    async def fake_run_agent(agent):
+    async def fake_run_agent(agent, **options):
         captured["agent"] = agent
+        captured["options"] = options
 
     monkeypatch.setattr(copper_acp, "run_agent", fake_run_agent)
     run_acp(ApprovalMode.MANUAL)
@@ -2478,6 +2480,9 @@ class ContextRuntime(FakeRuntime):
 
     async def aupdate_state(self, _config, values, *, as_node=None):
         self.updates.append((values, as_node))
+
+    def holding(self, _config):
+        return contextlib.nullcontext()
 
 
 def usage_updates(conn: FakeConn) -> list[tuple[int, int]]:
