@@ -98,6 +98,7 @@ from copper_pilot_cli.copper_graph import (
     RESUME_EVENT,
     RETRY_EVENT,
     CopperGraphRuntime,
+    read_turn,
 )
 from copper_pilot_cli.copper_hooks import HookRunner
 from copper_pilot_cli.copper_models import (
@@ -1073,11 +1074,7 @@ class CopperPilotApp(App[None]):
                     "copper_agent": self.agent_selection.options(),
                 }
             )
-            async for item in self.runtime.astream(values, self._config()):
-                namespace, mode, data = item
-                del namespace
-                if mode == "custom" and isinstance(data, dict):
-                    await self._custom_event(data)
+            await read_turn(self.runtime.astream(values, self._config()), self._custom_event)
             await self.hooks.run("after_turn")
             if self._cancel_requested:
                 self.notify("Turn cancelled.", severity="warning", markup=False)

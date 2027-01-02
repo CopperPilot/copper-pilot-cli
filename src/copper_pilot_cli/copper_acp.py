@@ -183,6 +183,7 @@ from copper_pilot_cli.copper_graph import (
     create_copper_graph,
     headless_resume_policy,
     load_unfinished_turn,
+    read_turn,
 )
 from copper_pilot_cli.copper_models import (
     AUTO_MODEL,
@@ -2116,11 +2117,12 @@ class CopperAcpAgent:
             session.skill = skill
             if skill is not None:
                 await self._use_skill(agent, session, credential, skill)
-            async for item in runtime.astream(values, config):
-                _namespace, stream_mode, data = item
-                if stream_mode != "custom" or not isinstance(data, dict):
-                    continue
-                failure = await self._emit(session, data) or failure
+
+            async def show(event: dict[str, Any]) -> None:
+                nonlocal failure
+                failure = await self._emit(session, event) or failure
+
+            await read_turn(runtime.astream(values, config), show)
             state = await runtime.aget_state(config)
         values = getattr(state, "values", None) or {}
         await self._send_stored_usage(session, values)
