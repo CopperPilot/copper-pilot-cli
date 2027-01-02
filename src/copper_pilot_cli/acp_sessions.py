@@ -30,6 +30,9 @@ _FILE_KEYS = {
     "pcb": ("copper_pcb", PCB_SUFFIXES),
 }
 
+# Checkpoint metadata: who runs the chat.
+PROVIDER_KEY = "copper_chat_provider"
+
 VERIFIED = "verified"
 UNKNOWN = "unknown"
 OTHER = "other"

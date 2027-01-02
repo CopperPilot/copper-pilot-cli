@@ -30,7 +30,7 @@ from copper_pilot_cli._version import __version__
 from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
 from copper_pilot_cli.agents.catalog import AgentModel, codex_models
-from copper_pilot_cli.agents.claude_driver import AgentStatus
+from copper_pilot_cli.agents.claude_driver import AgentStatus, _run
 from copper_pilot_cli.agents.isolated import (
     ISOLATED_NOTE,
     IsolatedTools,
@@ -164,11 +164,20 @@ def turn_policy(approval: ApprovalMode, mode: CopperMode) -> dict[str, Any]:
     return {"approvalPolicy": "untrusted", "sandboxPolicy": {"type": "readOnly"}}
 
 
+def _version(text: str | None, before: str = "") -> tuple[int, ...] | None:
+    found = re.search(before + r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(part) for part in found.groups()) if found else None
+
+
 def codex_version(initialized: Any) -> tuple[int, ...] | None:
     """``(0, 180, 0)`` from the ``userAgent`` of the ``initialize`` answer."""
     agent = initialized.get("userAgent") if isinstance(initialized, dict) else None
-    found = re.search(r"/(\d+)\.(\d+)\.(\d+)", agent) if isinstance(agent, str) else None
-    return tuple(int(part) for part in found.groups()) if found else None
+    return _version(agent, "/") if isinstance(agent, str) else None
+
+
+def can_isolate(version: str | None) -> bool:
+    """Whether this Codex can run without its own tools (the strict profile)."""
+    return (_version(version) or (0,)) >= MIN_ISOLATED_VERSION
 
 
 _NO_LOGIN = "not logged in: run `codex login` (or set OPENAI_API_KEY)"
@@ -221,14 +230,17 @@ async def codex_status(*, isolated: bool = False) -> AgentStatus:
     path = find_codex()
     if path is None:
         return AgentStatus(False, None, "not installed (`codex` not on PATH)")
+    _code, printed = await _run([path, "--version"])
+    numbers = _version(printed)
+    version = ".".join(map(str, numbers)) if numbers else None
     try:
         payload = await _probe("account/read", {"refreshToken": False}, isolated=isolated)
     except (JsonRpcError, ProcessExited, TimeoutError, OSError) as exc:
         return AgentStatus(
-            True, None, f"installed; status unavailable ({type(exc).__name__})", path
+            True, None, f"installed; status unavailable ({type(exc).__name__})", path, version
         )
     logged_in, label = account_label(payload, openai=isolated)
-    return AgentStatus(True, logged_in, label, path, detail="" if logged_in else "auth")
+    return AgentStatus(True, logged_in, label, path, version, "" if logged_in else "auth")
 
 
 async def list_codex_models(*, isolated: bool = False) -> list[AgentModel]:
@@ -322,6 +334,7 @@ class CodexSession(AgentSession):
             on_notification=self._on_notification,
             env=self.env,
             cwd=str(self.workspace),
+            trees=self._broker().background.trees,
         )
         try:
             await self.rpc.start()

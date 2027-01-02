@@ -82,7 +82,29 @@ from websockets.exceptions import InvalidStatus
 
 from copper_pilot_cli import acp_sessions
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.acp_providers import (
+    PROVIDER_CONFIG_ID,
+    PROVIDERS_FEATURE,
+    PROVIDERS_LIST_METHOD,
+    ProviderCatalog,
+    ProviderInfo,
+    UnknownChoice,
+    agent_options,
+    choose_effort,
+    choose_model,
+    describe,
+    parse_provider,
+    parse_providers,
+    provider_option,
+)
+from copper_pilot_cli.agents import (
+    PROVIDER_LABELS,
+    AgentSelection,
+    Provider,
+    selection_from_state,
+)
 from copper_pilot_cli.agents.private_text import found_in, scrub, scrub_result_text
+from copper_pilot_cli.agents.runtime import AgentSessions
 from copper_pilot_cli.approval_detail import (
     APPROVAL_TIMEOUT_SECONDS,
     MAX_ARGUMENT_BYTES,
@@ -175,6 +197,7 @@ from copper_pilot_cli.copper_workspace import (
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.pinned_files import create_file
+from copper_pilot_cli.process_trees import ProcessTrees
 from copper_pilot_cli.sessions import (
     ChatBusyError,
     ThreadInfo,
@@ -242,10 +265,13 @@ _MAX_TOOL_OUTPUT_CHARS = 4_000
 # its backend out of memory. Strings longer than this are shortened in what the client
 # sees; the tool and the server still get the full value.
 _MAX_ACP_RAW_STRING_CHARS = 2_000
+_MAX_AGENT_TITLE_CHARS = 500
 _IMAGE_SUFFIX = re.compile(r"^[a-z0-9]{1,10}$")
 _EFFORT_COMMAND = re.compile(r"^/effort(?:\s+(\S+))?\s*$", re.IGNORECASE)
 _MODEL_COMMAND = re.compile(r"^/model(?:\s+(\S+))?\s*$", re.IGNORECASE)
 _LIMITS_TIMEOUT_SECONDS = 5.0
+# How long the process may take to end its sessions after stdin has closed.
+_EXIT_TIMEOUT_SECONDS = 15.0
 # How long session/close waits for a cancelled turn to end.
 _CLOSE_TIMEOUT_SECONDS = 10.0
 _USAGE_COMMAND = re.compile(r"^/usage\s*$", re.IGNORECASE)
@@ -338,6 +364,11 @@ class AcpSession:
     # the session was opened under (clients that opted in to ``sessions`` only).
     files: dict[str, str] = field(default_factory=dict)
     account: str | None = None
+    # Who runs the chat, and (clients that opted in to ``providers``) the local agents
+    # kept alive between its prompts, for the login they were started with.
+    selection: AgentSelection = field(default_factory=AgentSelection)
+    agents: AgentSessions | None = None
+    agents_key: str | None = None
     # Which login that was: tells logins apart while the account is not known.
     login: str | None = None
     # A prompt is being prepared: claimed before the first await, so that a second
@@ -666,6 +697,8 @@ UNFINISHED_META_KEY = META_KEY
 
 # Features a client turns on in ``clientCapabilities._meta.copperpilot``.
 SESSIONS_FEATURE = "sessions"
+# Everything a chat started ends with it. Always so in the strict profile.
+COMMANDS_FEATURE = "commands"
 
 
 def client_features(capabilities: Any) -> frozenset[str]:
@@ -684,6 +717,11 @@ def refused(code: str, details: str, *, busy: bool = False) -> RequestError:
     """An error a client can act on: ``data.code`` is listed in docs/acp.md."""
     make = RequestError.invalid_request if busy else RequestError.invalid_params
     return make({"code": code, "details": details})
+
+
+def _cannot_run(info: ProviderInfo) -> RequestError:
+    label = PROVIDER_LABELS[info.provider]
+    return refused("provider_unavailable", f"{label} cannot run here: {info.unavailable}.")
 
 
 def route_session_delete(conn: Any, agent: Any) -> bool:
@@ -714,14 +752,19 @@ def approval_capability(strict: bool) -> dict[str, Any]:
 
 
 def permission_meta(
-    request: ApprovalRequest, detail: ActionDetail, *, clipped: bool, remaining: float
+    request: ApprovalRequest,
+    detail: ActionDetail,
+    *,
+    provider: Provider,
+    clipped: bool,
+    remaining: float,
 ) -> dict[str, Any]:
     """``_meta.copperpilot.permission`` of a strict ``session/request_permission``."""
     expires = datetime.now(UTC) + timedelta(seconds=remaining)
     return {
         "version": 1,
         "requestId": uuid.uuid4().hex,
-        "provider": "copperpilot" if detail.exact else "unknown",
+        "provider": provider.value,
         "action": detail.action,
         "tool": detail.tool,
         "exact": detail.exact,
@@ -1026,6 +1069,7 @@ class CopperAcpAgent:
         self.elicitation_form = False
         self.features: frozenset[str] = frozenset()
         self.can_delete = False
+        self.providers = ProviderCatalog(strict=self.strict)
         self.sessions: dict[str, AcpSession] = {}
         self._conn: Client | None = None
 
@@ -1034,8 +1078,103 @@ class CopperAcpAgent:
         """Server model catalog when loaded, else the bundled list."""
         return cached_chat_model_catalog()
 
-    def _config_options(self, session: AcpSession) -> list[SessionConfigOptionSelect]:
-        return config_options(session.mode, session.effort, session.model, self.catalog)
+    async def _config_options(self, session: AcpSession) -> list[SessionConfigOptionSelect]:
+        options = config_options(session.mode, session.effort, session.model, self.catalog)
+        if not self._opted_in(PROVIDERS_FEATURE):
+            return options
+        provider = session.selection.provider
+        if provider is not Provider.COPPERPILOT:
+            info = await self.providers.get(provider)
+            options = [item for item in options if item.id == MODE_CONFIG_ID] + agent_options(
+                session.selection, info, model_id=MODEL_CONFIG_ID, effort_id=EFFORT_CONFIG_ID
+            )
+        return [provider_option(provider), *options]
+
+    async def _require_provider(self, saved: Any) -> None:
+        """Refuse a saved chat whose agent cannot run here; nothing falls back silently."""
+        try:
+            provider = parse_provider(saved)
+        except UnknownChoice as exc:
+            raise refused(exc.code, str(exc)) from exc
+        if provider is Provider.COPPERPILOT:
+            return
+        info = await self.providers.get(provider)
+        # An agent that is only slow to answer must not keep the user from the chat.
+        if info.unavailable is not None and info.answered:
+            raise _cannot_run(info)
+
+    async def _choose_agent(self, session: AcpSession, config_id: str, value: str) -> bool:
+        """``provider``, ``model`` and ``effort`` for clients that opted in; False: not ours."""
+        if config_id not in {PROVIDER_CONFIG_ID, MODEL_CONFIG_ID, EFFORT_CONFIG_ID}:
+            return False
+        if session.busy:
+            raise refused("session_busy", "Wait for the turn to end, or stop it.", busy=True)
+        selection = session.selection
+        try:
+            if config_id == PROVIDER_CONFIG_ID:
+                provider = parse_provider(value)
+                if provider is selection.provider:
+                    return True
+                info = await self.providers.get(provider)
+                if info.unavailable is not None:
+                    raise _cannot_run(info)
+                chosen = AgentSelection(provider=provider)
+            elif not selection.is_byo:
+                return False
+            else:
+                info = await self.providers.get(selection.provider)
+                choose = choose_model if config_id == MODEL_CONFIG_ID else choose_effort
+                chosen = choose(selection, info, value)
+        except UnknownChoice as exc:
+            raise refused(exc.code, str(exc)) from exc
+        if session.busy:
+            # A prompt started while the agent was being looked up.
+            raise refused("session_busy", "Wait for the turn to end, or stop it.", busy=True)
+        session.selection = chosen
+        return True
+
+    async def _agents_for(self, session: AcpSession, credential: DeviceCredential) -> AgentSessions:
+        """The session's local agents; a new login starts over."""
+        if session.agents is not None and session.agents_key != credential.api_key:
+            await session.agents.aclose()
+            session.agents = None
+        if session.agents is None:
+            session.agents = AgentSessions(
+                credential=lambda: credential,
+                broker=lambda: session.broker,
+                files=session.files,
+                prose_handoff=True,
+            )
+            session.agents_key = credential.api_key
+        return session.agents
+
+    async def aclose(self) -> None:
+        """Stdin has closed: end every session with its turn, commands and local agents.
+
+        Without ``_commands_end`` only the local agents end here. Commands go on, as they
+        always did.
+        """
+        sessions = list(self.sessions.values())
+        end = self._end_session if self._commands_end else self._end_agents
+        try:
+            async with asyncio.timeout(_EXIT_TIMEOUT_SECONDS):
+                await asyncio.gather(*(end(item) for item in sessions), return_exceptions=True)
+        except TimeoutError:
+            logger.warning("A session did not end in time; its commands are ended now")
+        finally:
+            for session in sessions:
+                if session.broker.background.trees is not None:
+                    session.broker.background.trees.kill_all()
+
+    async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == PROVIDERS_LIST_METHOD:
+            try:
+                only = parse_providers(params.get("providers"))
+            except UnknownChoice as exc:
+                raise refused(exc.code, str(exc)) from exc
+            found = await self.providers.all(only=only, refresh=params.get("refresh") is True)
+            return {"providers": [describe(item, strict=self.strict) for item in found]}
+        raise RequestError.method_not_found(f"_{method}")
 
     def _set_model(self, session: AcpSession, value: str) -> ChatModelCatalog:
         """Apply a model choice; any model but the Balanced one selects Intelligence."""
@@ -1082,13 +1221,22 @@ class CopperAcpAgent:
 
     def _new_broker(self, workspace: Path) -> LocalToolBroker:
         normal_shell, dangerous_shell = shell_auto_allow_settings()
-        return LocalToolBroker(
+        broker = LocalToolBroker(
             workspace,
             mode=self.approval,
             always_allow_shell_commands=normal_shell,
             always_allow_dangerous_shell_commands=dangerous_shell,
             strict=self.strict,
         )
+        if self._commands_end:
+            broker.background.trees = ProcessTrees()
+            broker.agent_background = broker.background  # one list: both end together
+        return broker
+
+    @property
+    def _commands_end(self) -> bool:
+        """Whether nothing a chat started may outlive it."""
+        return self.strict or self._opted_in(COMMANDS_FEATURE)
 
     def _register(
         self,
@@ -1100,6 +1248,7 @@ class CopperAcpAgent:
         model: str | None = None,
         files: dict[str, str] | None = None,
         account: str | None = None,
+        selection: AgentSelection | None = None,
         login: str | None = None,
     ) -> AcpSession:
         remember_workspace(discover_workspace(workspace))
@@ -1112,6 +1261,7 @@ class CopperAcpAgent:
             broker=self._new_broker(workspace),
             files=files or {},
             account=account,
+            selection=selection or AgentSelection(),
             login=login,
         )
         session.broker.approve = self._approval_handler(session)
@@ -1147,6 +1297,8 @@ class CopperAcpAgent:
                         "approval": approval_capability(self.strict),
                         "privacy": {"version": 1, "agentUsageReports": agent_usage_reports()},
                         SESSIONS_FEATURE: {"version": 1},
+                        PROVIDERS_FEATURE: {"version": 1},
+                        COMMANDS_FEATURE: {"version": 1},
                     }
                 },
             ),
@@ -1198,7 +1350,7 @@ class CopperAcpAgent:
             field_meta=self._session_meta(session, acp_sessions.VERIFIED if account else None),
             session_id=session.session_id,
             modes=mode_state(session.mode),
-            config_options=self._config_options(session),
+            config_options=await self._config_options(session),
         )
 
     async def load_session(
@@ -1236,9 +1388,14 @@ class CopperAcpAgent:
         messages = values.get("messages") or []
         if not messages:
             raise RequestError.resource_not_found(session_id)
+        if self._opted_in(PROVIDERS_FEATURE):
+            await self._require_provider(values.get("copper_provider") or Provider.COPPERPILOT)
         mode = _coerce_mode(values.get("copper_mode"), self.default_mode)
         effort = normalize_effort(values.get("copper_effort") or self.default_effort)
         saved = getattr(state, "metadata", None) or {}
+        previous = self.sessions.get(session_id)
+        if previous is not None and previous.agents is not None:
+            await previous.agents.aclose()
         session = self._register(
             session_id,
             workspace,
@@ -1247,8 +1404,15 @@ class CopperAcpAgent:
             model=values.get("copper_model"),
             files={**acp_sessions.saved_project_files(workspace, saved), **files},
             account=account,
+            selection=selection_from_state(
+                values.get("copper_provider"), values.get("copper_agent")
+            ),
             login=login_id(credential),
         )
+        if previous is not None and session.broker.agent_background is not None:
+            # The chat still ends them.
+            session.broker.background = previous.broker.background
+            session.broker.agent_background = previous.broker.agent_background
         for update in replay_updates(messages):
             await self.conn.session_update(session_id=session_id, update=update)
         if current_compaction(values) is not None:
@@ -1267,7 +1431,7 @@ class CopperAcpAgent:
                 ),
             ),
             modes=mode_state(session.mode),
-            config_options=self._config_options(session),
+            config_options=await self._config_options(session),
         )
 
     # --------------------------------------------------------------- saved chats
@@ -1379,6 +1543,7 @@ class CopperAcpAgent:
                     field_meta={
                         META_KEY: {
                             "createdAt": chat.created_at,
+                            "provider": chat.metadata.get(acp_sessions.PROVIDER_KEY),
                             "owner": acp_sessions.ownership(chat.metadata, account),
                             "project": {
                                 name: chat.metadata.get(f"copper_{name}")
@@ -1436,11 +1601,23 @@ class CopperAcpAgent:
 
     async def _end_session(self, session: AcpSession) -> None:
         turn = session.turn
-        await self.cancel(session.session_id)
+        await self._stop_turn(session)
         if turn is not None:
             await asyncio.wait({turn}, timeout=_CLOSE_TIMEOUT_SECONDS)
         await session.broker.cancel_all()
+        if session.agents is not None:
+            await session.agents.aclose()  # politely first; what is left is ended below
+        await session.broker.close()
         self.sessions.pop(session.session_id, None)
+
+    @staticmethod
+    async def _end_agents(session: AcpSession) -> None:
+        if session.agents is None:
+            return
+        if session.turn is not None:
+            session.turn.cancel()
+            await asyncio.wait({session.turn}, timeout=_CLOSE_TIMEOUT_SECONDS)
+        await session.agents.aclose()
 
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: Any
@@ -1455,6 +1632,12 @@ class CopperAcpAgent:
     ) -> SetSessionConfigOptionResponse | None:
         del kwargs
         session = self._session(session_id)
+        if self._opted_in(PROVIDERS_FEATURE) and await self._choose_agent(
+            session, config_id, str(value)
+        ):
+            return SetSessionConfigOptionResponse(
+                config_options=await self._config_options(session)
+            )
         if config_id == MODE_CONFIG_ID:
             session.mode = _parse_mode(str(value))
         elif config_id == EFFORT_CONFIG_ID:
@@ -1463,12 +1646,22 @@ class CopperAcpAgent:
             self._set_model(session, str(value))
         else:
             raise RequestError.invalid_params({"details": f"Unknown config option {config_id!r}."})
-        return SetSessionConfigOptionResponse(config_options=self._config_options(session))
+        return SetSessionConfigOptionResponse(config_options=await self._config_options(session))
 
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         del kwargs
         session = self.sessions.get(session_id)
-        if session is None or not session.busy:
+        if session is None:
+            return
+        await self._stop_turn(session)
+        if session.broker.agent_background is not None:
+            # Also with no turn running: the client shows or owns these commands, and this
+            # is its way to stop them. For others an idle cancel stays without effect.
+            await session.broker.background.kill_all()
+            await session.broker.agent_background.kill_all()
+
+    async def _stop_turn(self, session: AcpSession) -> None:
+        if not session.busy:
             return
         session.cancelled = True
         if session.runtime is not None:
@@ -1530,6 +1723,11 @@ class CopperAcpAgent:
             raise RequestError.invalid_params({"details": "The prompt has no text or images."})
         await self._announce_commands(session)
         first_block = first_text_block(prompt)
+        if self._opted_in(PROVIDERS_FEATURE) and session.selection.is_byo:
+            answer = await self._agent_command(session, first_block)
+            if answer is not None:
+                await self._say(session, answer)
+                return PromptResponse(stop_reason="end_turn")
         is_command, argument = effort_command(first_block)
         if is_command:
             await self._apply_effort_command(session, argument)
@@ -1565,7 +1763,9 @@ class CopperAcpAgent:
                 credential,
                 query,
                 attachments,
-                resume=None if images else resume_request(first_block),
+                resume=None
+                if images or self._runs_local_agent(session)
+                else resume_request(first_block),
             )
         )
         try:
@@ -1688,6 +1888,13 @@ class CopperAcpAgent:
             session, credential, runtime_context=encode_runtime_context(attachments=attachments)
         )
         failure: str | None = None
+        chosen: dict[str, Any] = {}
+        if self._opted_in(PROVIDERS_FEATURE):
+            agent.agent_sessions = await self._agents_for(session, credential)
+            chosen = {
+                "copper_provider": session.selection.provider.value,
+                "copper_agent": session.selection.options(),
+            }
         async with create_copper_graph(agent) as runtime:
             session.runtime = runtime
             config = runtime.config(session.session_id, session.workspace)
@@ -1696,6 +1903,7 @@ class CopperAcpAgent:
                 "copper_mode": session.mode.value,
                 "copper_effort": session.effort.value,
                 "copper_model": session.model or "",
+                **chosen,
             }
             if resume == "explicit" or (
                 resume == "implicit" and await runtime.unfinished_turn(config) is not None
@@ -1703,7 +1911,7 @@ class CopperAcpAgent:
                 # Continue the unfinished turn from its journal instead of
                 # sending "continue" to the hosted agent as a new request. The
                 # graph picks the reason: app_restart after a crash, else manual.
-                values = {"copper_resume": {}}
+                values = {"copper_resume": {}, **chosen}
             async for item in runtime.astream(values, config):
                 _namespace, stream_mode, data = item
                 if stream_mode != "custom" or not isinstance(data, dict):
@@ -1734,6 +1942,22 @@ class CopperAcpAgent:
                 )
             raise RuntimeError(failure)
 
+    def _runs_local_agent(self, session: AcpSession) -> bool:
+        return self._opted_in(PROVIDERS_FEATURE) and session.selection.is_byo
+
+    async def _agent_command(self, session: AcpSession, text: str) -> str | None:
+        """Commands that mean something else while a local agent runs the chat."""
+        label = PROVIDER_LABELS[session.selection.provider]
+        if compact_command(text)[0]:
+            if session.agents is None:
+                return f"{label} has not started in this chat yet, so there is nothing to compact."
+            return await session.agents.compact(session.session_id)
+        if resume_request(text) == "explicit":
+            return "Only a CopperPilot turn can be resumed. Switch this chat to CopperPilot first."
+        if effort_command(text)[0] or model_command(text)[0]:
+            return f"This chat runs on {label}. Change its model and effort in the chat's options."
+        return None
+
     async def _announce_commands(self, session: AcpSession) -> None:
         """Advertise local slash commands once per session."""
         if session.commands_sent:
@@ -1760,7 +1984,7 @@ class CopperAcpAgent:
             session_id=session.session_id,
             update=ConfigOptionUpdate(
                 session_update="config_option_update",
-                config_options=self._config_options(session),
+                config_options=await self._config_options(session),
             ),
         )
 
@@ -1858,7 +2082,10 @@ class CopperAcpAgent:
             agent.account = session.account
         if session.files:
             agent.context = discover_workspace(agent.workspace, **session.files)
-            agent.chat_metadata = acp_sessions.project_metadata(session.files)
+        agent.chat_metadata = {
+            acp_sessions.PROVIDER_KEY: session.selection.provider.value,
+            **acp_sessions.project_metadata(session.files),
+        }
         return agent
 
     def _context_limit(self, session: AcpSession) -> int | None:
@@ -2251,6 +2478,8 @@ class CopperAcpAgent:
             return False
         raw_input = acp_raw(scrub(detail.arguments), limit)
         title = detail.command and f"$ {detail.command}"
+        if not detail.exact and not title:
+            title = str(raw_input.get("title") or "")[:_MAX_AGENT_TITLE_CHARS]
         if not title:
             title = " ".join([canonical, *(item.path for item in detail.paths[:1])])
         if request.outside_workspace:
@@ -2280,6 +2509,7 @@ class CopperAcpAgent:
                             "permission": permission_meta(
                                 request,
                                 detail,
+                                provider=session.selection.provider,
                                 clipped=raw_input != detail.arguments,
                                 remaining=remaining,
                             )
@@ -2511,6 +2741,13 @@ def replay_updates(messages: list[Any]) -> list[Any]:
 
 def run_acp(approval: ApprovalMode = ApprovalMode.AUTO) -> None:
     """Serve ACP over stdin/stdout. Do not write to stdout."""
-    agent = cast(Agent, CopperAcpAgent(approval=approval))
-    # "Unstable" only adds session/close here: fork and resume are not implemented.
-    asyncio.run(run_agent(agent, use_unstable_protocol=True))
+    agent = CopperAcpAgent(approval=approval)
+
+    async def serve() -> None:
+        try:
+            # "Unstable" only adds session/close here: fork and resume are not implemented.
+            await run_agent(cast(Agent, agent), use_unstable_protocol=True)
+        finally:
+            await agent.aclose()
+
+    asyncio.run(serve())

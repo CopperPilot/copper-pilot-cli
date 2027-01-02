@@ -113,6 +113,7 @@ class AcpSession(AgentSession):
             cwd=str(workspace),
             on_request=self.permission,
             on_notification=self.update,
+            trees=broker().background.trees,
         )
         self.sid = ""
         self.context: TurnContext | None = None
@@ -173,7 +174,9 @@ class AcpSession(AgentSession):
             and ctx.mode == CopperMode.AGENT
             and ctx.broker.has_approver
             and await ctx.broker.approve(
-                ApprovalRequest(
+                self.described(call)
+                if ctx.broker.strict
+                else ApprovalRequest(
                     tool_call_id=call["toolCallId"],
                     tool_name="execute",
                     arguments={"command": call.get("title", ""), "input": call.get("rawInput")},
@@ -184,6 +187,16 @@ class AcpSession(AgentSession):
         ):
             return {"outcome": {"outcome": "selected", "optionId": once["optionId"]}}
         return {"outcome": {"outcome": "cancelled"}}
+
+    def described(self, call: dict[str, Any]) -> ApprovalRequest:
+        """The agent's own words. Not shown as a command: nobody checked that it is one."""
+        shown = ("title", "kind", "rawInput", "locations", "content")
+        return ApprovalRequest(
+            tool_call_id=call["toolCallId"],
+            tool_name="agent_action",
+            arguments={key: call[key] for key in shown if call.get(key) is not None},
+            reason=f"{self.provider.value} describes this action itself",
+        )
 
     def title(self, update: dict[str, Any]) -> str:
         """What a call is called. Later updates may leave it out or reword it, but a call

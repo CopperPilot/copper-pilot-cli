@@ -547,6 +547,9 @@ class LocalToolBroker:
         # batch of edits to one file does not invalidate its own approvals.
         self._strict_write_lock = asyncio.Lock()
         self.background = BackgroundProcessManager()
+        # Where the background commands of the chat's local agent are kept, for a client that
+        # wants to see or end them. None: the agent's broker keeps its own, as always.
+        self.agent_background: BackgroundProcessManager | None = None
         self.foreground_seconds = DEFAULT_FOREGROUND_SECONDS
         self._middleware: FilesystemMiddleware[Any, Any] | None = None
         self._native_backend: LocalShellBackend | None = None
@@ -640,6 +643,11 @@ class LocalToolBroker:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.background.kill_all()
+
+    async def close(self) -> None:
+        """The chat is closed: nothing it started goes on."""
+        await self.cancel_all()
+        await self.background.close()
 
     async def execute(self, request: ToolRequest, *, replay: bool = True) -> Any:
         """Run one call, or return its answer when the same call is sent again.

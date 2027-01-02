@@ -44,6 +44,7 @@ from copper_pilot_cli.copper_protocol import (
     PlanContext,
     ToolRequest,
 )
+from copper_pilot_cli.copper_status_events import HANDOFF_KIND
 from copper_pilot_cli.copper_tools import LocalToolBroker
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,8 @@ class BridgeBroker:
                 routine_kicad_writes=True,
                 strict=parent.strict,
             )
+            if parent.agent_background is not None:
+                self._broker.background = parent.agent_background
             self._key = key
         return self._broker
 
@@ -123,14 +126,22 @@ class AgentSessions:
         broker: Callable[[], LocalToolBroker],
         factories: dict[Provider, SessionFactory] | None = None,
         tool_session_factory: ToolSessionFactory = ToolSessionClient,
+        files: dict[str, str] | None = None,
+        prose_handoff: bool = False,
     ) -> None:
         self._credential = credential
         self._broker = broker
         self._factories = factories
         self._tool_session_factory = tool_session_factory
+        # Design files the client named, instead of the discovered ones.
+        self._files = files or {}
+        # Hand over what was written, without tool arguments, output or hidden context.
+        self._prose_handoff = prose_handoff
         self._sessions: dict[str, AgentSession] = {}
         self._tools: dict[str, tuple[ToolSessionClient, ToolProxy]] = {}
         self._bridges: dict[str, BridgeBroker] = {}
+        # The prompt each live session answered last.
+        self._answered: dict[str, str] = {}
         self._active: AgentSession | None = None
 
     def factories(self) -> dict[Provider, SessionFactory]:
@@ -175,6 +186,7 @@ class AgentSessions:
             executor=bridge.execute,
             agent={"provider": selection.provider.value, "model": selection.model or ""},
             turn_end=True,
+            **({"files": self._files} if self._files else {}),
         )
         proxy = ToolProxy(tools, workspace=workspace, broker=self._broker())
         session = factory(selection, workspace=workspace, proxy=proxy, broker=self._broker)
@@ -252,6 +264,11 @@ class AgentSessions:
         prompt = content if isinstance(content, str) else str(content)
         if plan is not None:
             prompt = build_prompt(plan, prompt)
+        # Somebody else answered since (another provider, another process): this agent
+        # does not know that part, so a new one starts with the whole chat.
+        before = next((item for item in reversed(messages[:-1]) if _is_prompt(item)), None)
+        if thread_id in self._sessions and self._answered.get(thread_id) != _prompt_key(before):
+            await self.discard(thread_id)
         session, fresh = await self.session_for(
             thread_id=thread_id, selection=selection, workspace=workspace
         )
@@ -263,6 +280,7 @@ class AgentSessions:
                 provider_label=PROVIDER_LABELS[selection.provider],
                 thread_id=thread_id,
                 model_context_window=session.context_window,
+                prose_only=self._prose_handoff,
             )
         if handoff is not None:
             logger.info(
@@ -276,6 +294,14 @@ class AgentSessions:
                 f"Handing the chat to {PROVIDER_LABELS[selection.provider]} "
                 f"({handoff.selected} earlier items)",
             )
+            yield CopperEvent(
+                EventKind.STATUS_EVENT,
+                {
+                    "kind": HANDOFF_KIND,
+                    "items": handoff.selected,
+                    "omitted": handoff.omitted,
+                },
+            )
         context = TurnContext(
             workspace=workspace,
             broker=self._broker(),
@@ -284,6 +310,7 @@ class AgentSessions:
             turn_id=turn_id,
         )
         self._active = session
+        self._answered[thread_id] = _prompt_key(messages[-1])
         tools, proxy = self._tools[thread_id]
         proxy.mode = mode
         self._bridges[thread_id].begin_turn()
@@ -323,6 +350,14 @@ class AgentSessions:
             self._active = None
             if not session.alive:
                 await self.discard(thread_id)
+
+
+def _is_prompt(message: BaseMessage) -> bool:
+    return isinstance(message, HumanMessage)
+
+
+def _prompt_key(message: BaseMessage | None) -> str:
+    return "" if message is None else message.id or str(message.content)
 
 
 def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str, str]:

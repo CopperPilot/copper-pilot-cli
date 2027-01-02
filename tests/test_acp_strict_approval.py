@@ -16,7 +16,7 @@ import pytest
 from acp_fakes import CREDENTIAL, RecordingClient, cancelled
 
 from copper_pilot_cli import approval_detail, copper_acp, deepagents_tools
-from copper_pilot_cli.agents import Provider
+from copper_pilot_cli.agents import AgentSelection, Provider
 from copper_pilot_cli.agents.runtime import BridgeBroker, save_agent_plan, set_plan_status
 from copper_pilot_cli.agents.tool_proxy import ToolProxy
 from copper_pilot_cli.approval_detail import MAX_COMMAND_BYTES, NotShowable, describe_action
@@ -46,12 +46,16 @@ def strict(board: Path, monkeypatch: pytest.MonkeyPatch):
     """(client, broker) of a strict ACP session on ``board``."""
     monkeypatch.setattr(copper_acp, "load_credential", lambda: CREDENTIAL)
 
-    async def make(answer: Any = "allow") -> tuple[RecordingClient, LocalToolBroker]:
+    async def make(
+        answer: Any = "allow", provider: str = "copperpilot"
+    ) -> tuple[RecordingClient, LocalToolBroker]:
         agent = CopperAcpAgent(approval=ApprovalMode.MANUAL)
         client = RecordingClient(answer)
         agent.on_connect(client)  # type: ignore[arg-type]
         session = await agent.new_session(cwd=str(board))
-        return client, agent.sessions[session.session_id].broker
+        opened = agent.sessions[session.session_id]
+        opened.selection = AgentSelection(provider=Provider(provider))
+        return client, opened.broker
 
     return make
 
@@ -383,13 +387,13 @@ async def test_derived_brokers_stay_strict(strict) -> None:
 
 
 async def test_self_described_action_is_marked_not_exact(strict, board: Path) -> None:
-    client, broker = await strict()
+    client, broker = await strict(provider="opencode")
     request = ApprovalRequest(
         tool_call_id="p1", tool_name="execute", arguments={"command": "make"}, reason="wants to"
     )
     assert await broker.approve(request) is True
     assert client.permissions[0]["permission"]["exact"] is False
-    assert client.permissions[0]["permission"]["provider"] == "unknown"
+    assert client.permissions[0]["permission"]["provider"] == "opencode"
     oversized = ApprovalRequest(
         tool_call_id="p2", tool_name="mcp:x", arguments={"blob": "a" * 300_000}, reason="wants to"
     )

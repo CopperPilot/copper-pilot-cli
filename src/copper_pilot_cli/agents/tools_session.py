@@ -167,6 +167,7 @@ class ToolSessionClient:
         connect: Callable[..., Any] = ws_connect,
         reconnect_window: float = RECONNECT_WINDOW_SECONDS,
         turn_end: bool = False,
+        files: dict[str, str] | None = None,
     ) -> None:
         self.credential = credential
         self.workspace = workspace.resolve()
@@ -179,6 +180,8 @@ class ToolSessionClient:
         # The owner of the turns (the TUI) calls ``send_turn_end``; a standalone
         # MCP server cannot see turns, so it must not advertise ``turn_end_v1``.
         self.turn_end = turn_end
+        # Design files the client named (``discover_workspace`` arguments).
+        self.files = files or {}
         self._turn_ends: dict[str, asyncio.Future[dict[str, Any]]] = {}
         # Calls actually sent on a socket (only those can need a replay).
         self._sent: set[str] = set()
@@ -205,7 +208,7 @@ class ToolSessionClient:
         return list(self.info.tools) if self.info is not None else []
 
     def _start_frame(self, session_id: str) -> dict[str, Any]:
-        context = discover_workspace(self.workspace)
+        context = discover_workspace(self.workspace, **self.files)
         tree = build_initial_file_tree(self.workspace)
         return {
             "type": "tool_session_start",
