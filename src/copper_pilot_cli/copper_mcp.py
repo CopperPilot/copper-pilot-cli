@@ -292,7 +292,7 @@ async def collect_turn(
                     answered_model = final_model
         state = await runtime.aget_state(config)
     messages = (getattr(state, "values", {}) or {}).get("messages", [])
-    assistant = message_as_shown(messages[-1]) if messages else ""
+    assistant = message_as_shown(messages[-1], row_breaks=True) if messages else ""
     failed, error = _turn_failed(events)
     if progress is not None:
         await progress("CopperPilot turn complete")
