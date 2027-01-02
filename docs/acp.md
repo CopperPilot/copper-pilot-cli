@@ -130,6 +130,9 @@ Start with `--approval manual` and check `approval.profile == "manual"`. Then:
 | `outsideWorkspace` | Why it reaches outside the project, else `null`. For a command this is a heuristic over its words: `null` is not proof |
 | `rawInputClipped` | `rawInput` is for display and long strings in it are shortened (never `command`). `argumentsSha256` covers the full arguments |
 
+An `edit` keeps the line ends of the file (CRLF, LF or mixed) and changes only its lines. A `write`
+is saved exactly as it was sent.
+
 Several requests can be open at once. On `session/cancel`, answer the open ones with the standard
 `cancelled` outcome.
 
