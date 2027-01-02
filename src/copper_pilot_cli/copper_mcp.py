@@ -39,6 +39,7 @@ from copper_pilot_cli.copper_workspace import (
     discover_workspace,
     remember_workspace,
 )
+from copper_pilot_cli.hosted_text import message_as_shown
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import generate_thread_id, list_threads
 
@@ -291,7 +292,7 @@ async def collect_turn(
                     answered_model = final_model
         state = await runtime.aget_state(config)
     messages = (getattr(state, "values", {}) or {}).get("messages", [])
-    assistant = str(messages[-1].content) if messages else ""
+    assistant = message_as_shown(messages[-1]) if messages else ""
     failed, error = _turn_failed(events)
     if progress is not None:
         await progress("CopperPilot turn complete")

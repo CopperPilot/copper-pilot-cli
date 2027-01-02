@@ -45,6 +45,7 @@ from copper_pilot_cli.copper_config import paths
 from copper_pilot_cli.copper_preferences import last_tip_index, save_last_tip_index, tips_enabled
 from copper_pilot_cli.copper_theme import ascii_mode, color_mode_for_app, glyph
 from copper_pilot_cli.copper_tools import ApprovalRequest, canonical_tool_name
+from copper_pilot_cli.hosted_text import GrowingText, Mark
 from copper_pilot_cli.sessions import ThreadInfo, list_threads
 
 MAX_WIDGET_TEXT = 64 * 1024
@@ -719,9 +720,10 @@ class AssistantMessage(Vertical):
     AssistantMessage Markdown { padding: 0; }
     """
 
-    def __init__(self, content: str = "") -> None:
+    def __init__(self, content: str = "", marks: Sequence[Mark] = ()) -> None:
         super().__init__()
-        self.content = bounded_widget_text(content)
+        self._source = GrowingText(MAX_WIDGET_TEXT)
+        self.content = bounded_widget_text(self._source.add(content, marks))
         self._rendered_content = self.content
         self._flush_timer: Timer | None = None
         self._flush_lock = asyncio.Lock()
@@ -729,8 +731,8 @@ class AssistantMessage(Vertical):
     def compose(self) -> ComposeResult:
         yield Markdown(self.content)
 
-    async def append_content(self, text: str) -> None:
-        self.content = bounded_widget_text(self.content + text)
+    async def append_content(self, text: str, marks: Sequence[Mark] = ()) -> None:
+        self.content = bounded_widget_text(self._source.add(text, marks))
         if self._flush_timer is None:
             self._flush_timer = self.set_timer(0.05, self._flush)
 

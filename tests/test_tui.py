@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -39,6 +39,7 @@ from copper_pilot_cli.copper_widgets import (
     WorkRunGroup,
     format_work_duration,
 )
+from copper_pilot_cli.hosted_text import MARKS_KEY, plain_marks, render
 
 
 class FakeAgent:
@@ -199,6 +200,41 @@ async def test_real_composer_submission_streams_without_app_state_collision(tmp_
         await pilot.pause()
         assert app._turn_task is None
         assert list(app.query(AssistantMessage))[-1].content == "chat response"
+
+
+@pytest.mark.asyncio
+async def test_the_answer_is_shown_and_copied_behind_a_huge_panel(tmp_path) -> None:
+    panel = (
+        "<details class='tool-call'><summary class='tool-call' style='font-size: 0.8em; "
+        f"color: grey;'>Nets</summary>\n{'x' * 200_000}</details>\n"
+    )
+    html = "<b>U1</b><br><table><tr><th>Pin</th></tr><tr><td>7 &lt; 8</td></tr></table>"
+    text, marks = render(panel + html)
+    runtime = FakeRuntime()
+
+    async def astream(_values, _config):
+        event = {"type": "copper.text", "data": text, "marks": plain_marks(marks)}
+        yield (), "custom", event
+
+    runtime.astream = astream
+    saved = AIMessage(content=text, additional_kwargs={MARKS_KEY: plain_marks(marks)})
+    for load in (False, True):
+        app = CopperPilotApp(runtime, LocalToolBroker(tmp_path), tmp_path, "thread")
+        if load:
+            runtime.aget_state = AsyncMock(
+                return_value=SimpleNamespace(values={"messages": [saved]})
+            )
+        async with app.run_test(size=(100, 30)) as pilot:
+            if not load:
+                await app._submit("Which pin?")
+                await app._turn_task
+            await _wait_until(pilot, lambda: app._last_assistant_content)  # noqa: B023
+            shown = [item.content for item in app.query(AssistantMessage) if "U1" in item.content]
+            copied = app._last_assistant_content
+        assert len(shown) == 1 and shown[0].startswith("Nets\n\nxxx")
+        assert "**U1**  \n" in shown[0] and "| 7 < 8 |" in shown[0]
+        assert shown[0].endswith("[tool output shortened]")
+        assert copied.endswith("| 7 < 8 |") and len(copied) < 10_000
 
 
 @pytest.mark.asyncio
