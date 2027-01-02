@@ -592,7 +592,7 @@ KiCad as missing. Use `--auto-approve` there; the run says on stderr when it ref
 
 CopperPilot sends `which kicad-cli` and `kicad-cli --version` before every check. The CLI runs each
 once and then repeats the answer until the program changes, a command with it fails or the CLI ends,
-so they are asked about once at most.
+so they are asked about once at most. With a relative folder such as `.` in `PATH` nothing is kept.
 
 ### Outside the workspace
 

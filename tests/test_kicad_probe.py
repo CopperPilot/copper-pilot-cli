@@ -139,6 +139,25 @@ async def test_a_program_found_in_the_project_is_not_remembered(
     assert len(kicad.asked) == 8
 
 
+@pytest.mark.parametrize("entry", [".", "bin"])
+@pytest.mark.parametrize("place", ["first", "last"])
+async def test_nothing_is_remembered_with_a_relative_folder_in_path(
+    kicad: Kicad, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, place: str
+) -> None:
+    broker = kicad.broker(tmp_path / "a", strict=True)
+    assert (await run(broker, "kicad-cli --version"))["result"].strip() == "10.0.1"
+    paths = [entry, os.environ["PATH"]]
+    monkeypatch.setenv("PATH", os.pathsep.join(paths if place == "first" else paths[::-1]))
+    own = Kicad(tmp_path / "a" / entry, tmp_path)
+    for version in ("10.0.7", "10.0.8"):
+        own.install(version)
+        expected = version if place == "first" else "10.0.1"
+        assert (await run(broker, "kicad-cli --version"))["result"].strip() == expected
+    other = kicad.broker(tmp_path / "b", strict=True)
+    assert (await run(other, "kicad-cli --version"))["result"].strip() == "10.0.1"
+    assert len(kicad.asked) == 4
+
+
 async def test_what_was_refused_is_not_known(kicad: Kicad, tmp_path: Path) -> None:
     async def no(_request: ApprovalRequest) -> bool:
         return False

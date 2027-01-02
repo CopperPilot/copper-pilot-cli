@@ -4,11 +4,13 @@ CopperPilot sends ``which kicad-cli`` and ``kicad-cli --version`` before every E
 and export. They arrive like any other command, so each was a question to the user. Now
 the first answer is kept and given again without running anything, until the program is
 another file or a command with it fails. Only these exact commands count, and only for a
-program outside the project: one in the project can be changed by the agent.
+program outside the project: one in the project can be changed by the agent. Nothing is kept
+either while PATH has a relative folder, which is another one in every project.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -39,6 +41,16 @@ def _program(command: str, output: str) -> Path | None:
     return path if path.is_absolute() and re.split(r"[\\/]", str(path))[-1] in _NAMES else None
 
 
+def _depends_on_the_folder(workspace: Path) -> bool:
+    """Whether the name ``kicad-cli`` may mean something else in another folder."""
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    if os.name == "nt":  # skips empty entries, and looks in the current folder before PATH
+        entries = [entry for entry in entries if entry]
+        if shutil.which("kicad-cli", path=str(workspace)):
+            return True
+    return not all(Path(entry.strip('"')).is_absolute() for entry in entries)
+
+
 def _identity(path: Path, workspace: Path) -> _Identity | None:
     try:
         real = path.resolve(strict=True)
@@ -46,6 +58,8 @@ def _identity(path: Path, workspace: Path) -> _Identity | None:
     except (OSError, RuntimeError):
         return None
     if not real.is_file() or any(item.is_relative_to(workspace) for item in (path, real)):
+        return None
+    if _depends_on_the_folder(workspace):
         return None
     # Another program may come first in PATH by now.
     first = shutil.which("kicad-cli")
