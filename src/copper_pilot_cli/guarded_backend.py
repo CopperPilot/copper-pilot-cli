@@ -17,10 +17,12 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import sys
 from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,61 @@ from copper_pilot_cli.pinned_files import (
 
 # Somebody else changed it. Anything else only means that it cannot be pinned.
 _REFUSED = (TargetMoved, TargetChanged)
+
+
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+def _with_lf(text: str) -> str:
+    return _LINE_END.sub("\n", text)
+
+
+def _ends_of(new: str, old: str, ends: list[str], near: str) -> list[str]:
+    """The line ends of ``new`` in place of ``old``, whose line ends were ``ends``."""
+    count = new.count("\n")
+    if len(set(ends)) < 2:
+        return [ends[0] if ends else near] * count
+    # A mixed file: lines that stay keep theirs, a changed line has that of the old one.
+    found: list[str | None] = [None] * (count + 1)
+    for _, start, stop, at, end in SequenceMatcher(
+        None, old.split("\n"), new.split("\n")
+    ).get_opcodes():
+        for line, place in zip(range(start, min(stop, len(ends))), range(at, end), strict=False):
+            found[place] = ends[line]
+    last = ends[0]
+    return [last := item or last for item in found[:count]]
+
+
+def _replace_text(content: str, old: str, new: str, replace_all: bool) -> tuple[str, int] | str:  # noqa: FBT001
+    """Deep Agents' replacement, which reads every line end as LF, without turning them into LF.
+
+    Lines that are not replaced keep their line ends; new ones get that of the lines they
+    replace or stand in. Returns the text and the count, or why nothing was replaced.
+    """
+    flat, old, new = _with_lf(content), _with_lf(old), _with_lf(new)
+    result = perform_string_replacement(flat, old, new, replace_all)
+    if isinstance(result, str) or flat == content:
+        return result
+    ends = _LINE_END.findall(content)
+    kept: list[str] = []
+    line = at = 0  # in ``ends`` and in ``flat``
+    size = old.count("\n")
+    while (start := flat.find(old, at)) >= 0:
+        first = line + flat.count("\n", at, start)
+        near = ends[min(first, len(ends) - 1)]
+        kept += ends[line:first]
+        kept += _ends_of(new, old, ends[first : first + size], near)
+        line, at = first + size, start + len(old)
+    parts: list[str] = []
+    for text, end in zip(result[0].split("\n"), [*kept, *ends[line:], ""], strict=True):
+        # An empty line between these two would be lost.
+        joined = not text and end == "\n" and parts[-1:] == ["\r"]
+        parts += [text] * bool(text) + ["\r\n" if joined else end]
+    return "".join(parts), result[1]
+
+
+def _no_link(path: str, flags: int) -> int:
+    return os.open(path, (flags & ~os.O_CREAT) | getattr(os, "O_NOFOLLOW", 0))
 
 
 def _sha256(data: bytes) -> str:
@@ -265,7 +322,7 @@ class GuardedBackend(LocalShellBackend):
         guard = current_guard()
         if guard is None or guard.expected is None:
             with pinned_files.WRITE_LOCK:
-                result = super().edit(file_path, old_string, new_string, replace_all)
+                result = self._edit_file(file_path, old_string, new_string, replace_all)
                 if not result.error:
                     self._record(guard, file_path)
                 return result
@@ -273,15 +330,9 @@ class GuardedBackend(LocalShellBackend):
             return EditResult(error=f"Error: File '{file_path}' not found")
         occurrences = 0
 
-        def lines(text: str) -> str:
-            return text.replace("\r\n", "\n").replace("\r", "\n")
-
         def change(old: bytes) -> bytes:
             nonlocal occurrences
-            # Line endings as Deep Agents treats them: everything becomes LF.
-            replaced = perform_string_replacement(
-                lines(old.decode("utf-8")), lines(old_string), lines(new_string), replace_all
-            )
+            replaced = _replace_text(old.decode("utf-8"), old_string, new_string, replace_all)
             if isinstance(replaced, str):
                 raise _NotReplaced(replaced)
             occurrences = int(replaced[1])
@@ -297,6 +348,30 @@ class GuardedBackend(LocalShellBackend):
         if error is not None:
             return EditResult(error=f"Error editing file '{file_path}': {error}")
         return EditResult(path=file_path, occurrences=occurrences)
+
+    def _edit_file(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool,  # noqa: FBT001
+    ) -> EditResult:
+        """Deep Agents' ``edit``, except that the file keeps its line ends."""
+        try:
+            path = self._resolve_path(file_path)
+            if not path.is_file():
+                return EditResult(error=f"Error: File '{file_path}' not found")
+            with open(path, "rb", opener=_no_link) as file:
+                content = file.read().decode("utf-8")
+            result = _replace_text(content, old_string, new_string, replace_all)
+            if isinstance(result, str):
+                return EditResult(error=result)
+            data = result[0].encode("utf-8")
+            with open(path, "wb", opener=_no_link) as file:
+                file.write(data)
+        except (OSError, RuntimeError, UnicodeError) as exc:
+            return EditResult(error=f"Error editing file '{file_path}': {exc}")
+        return EditResult(path=file_path, occurrences=int(result[1]))
 
     def delete(self, file_path: str) -> DeleteResult:
         with self._writing(file_path) as refused:

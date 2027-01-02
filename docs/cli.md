@@ -88,6 +88,12 @@ level of the line:
 
 `phase` is `queued`, `retrying` or `resumed` (the wait is over).
 
+### Line ends
+
+An edit keeps the line ends of the file, so a file KiCad wrote on Windows stays CRLF and only the
+edited lines change. New lines get the line end of the lines they replace or stand in. The text to
+replace matches with either line end. A write is saved exactly as it was sent.
+
 ### Side questions (`/btw`)
 
 ```text
