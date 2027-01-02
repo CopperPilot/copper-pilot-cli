@@ -11,13 +11,14 @@ from test_acp_sessions import connect, hosted, until  # noqa: F401 - a fixture
 from test_resume_protocol import Socket, client, dropped, frame, install, request
 
 from copper_pilot_cli.copper_app import CopperPilotApp
-from copper_pilot_cli.copper_graph import create_copper_graph
+from copper_pilot_cli.copper_graph import create_copper_graph, read_turn
 from copper_pilot_cli.copper_protocol import (
     CopperEvent,
     EventKind,
     HostedChatClient,
     ProtocolError,
 )
+from copper_pilot_cli.copper_widgets import AssistantMessage
 from copper_pilot_cli.hosted_text import event_as_shown, message_as_shown
 from copper_pilot_cli.langchain import CopperPilotAgent
 
@@ -112,7 +113,7 @@ async def test_a_preview_is_not_repeated_after_the_answer(monkeypatch: pytest.Mo
     ]
 
 
-@pytest.mark.parametrize("ending", ["stop", "final", "event", "dropped"])
+@pytest.mark.parametrize("ending", ["stop", "slow stop", "final", "event", "dropped"])
 async def test_an_acp_client_gets_it_and_it_is_saved(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -121,7 +122,8 @@ async def test_an_acp_client_gets_it_and_it_is_saved(
 ) -> None:
     del hosted
     source, shown = PARTS["complete"]
-    socket = Watched([frame(response=source), *ENDINGS[ending]])
+    stops = ending.endswith("stop")
+    socket = Watched([frame(response=source), *ENDINGS.get(ending, [])])
     if ending == "dropped":  # and the next attempt has the rest
         socket.frames.append(frame("final", response=" Then <i>R2</i>.", success=True))
         shown += " Then *R2*."
@@ -131,6 +133,14 @@ async def test_an_acp_client_gets_it_and_it_is_saved(
     monkeypatch.setattr("copper_pilot_cli.copper_graph._jitter", lambda _delay: 0.0)
     agent = await connect(opt_in=False)
     conn: Any = agent.conn
+    if ending == "slow stop":  # it comes while the client still takes the first word
+        send = conn.session_update
+
+        async def slow(**update: Any) -> None:
+            await send(**update)
+            await asyncio.sleep(0.2)
+
+        conn.session_update = slow
 
     def answer() -> str:
         kind = "agent_message_chunk"
@@ -138,16 +148,16 @@ async def test_an_acp_client_gets_it_and_it_is_saved(
 
     session = (await agent.new_session(cwd=str(tmp_path))).session_id
     turn = asyncio.create_task(agent.prompt(session, [text_block("What first?")]))
-    if ending == "stop":
+    if stops:
         await until(lambda: answer() == "Check ")
         await agent.cancel(session)
     result = await asyncio.wait_for(turn, 20)
-    assert result.stop_reason == ("cancelled" if ending == "stop" else "end_turn")
+    assert result.stop_reason == ("cancelled" if stops else "end_turn")
     assert answer() == shown
     made = agent._new_agent(agent.sessions[session], agent._require_credential())
     async with create_copper_graph(made) as runtime:
         config = runtime.config(session, tmp_path)
-        if ending == "stop":
+        if stops:
             journal = await runtime.unfinished_turn(config)
             assert journal is not None and journal.assistant_text == source.rstrip()
         else:
@@ -155,24 +165,70 @@ async def test_an_acp_client_gets_it_and_it_is_saved(
             assert message_as_shown(messages[-1]) == shown
 
 
+def slowly(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, seconds: float) -> None:
+    """That method takes longer, as on a slow computer."""
+    method = getattr(owner, name)
+
+    async def slow(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(seconds)
+        return await method(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, slow)
+
+
+@pytest.mark.parametrize("seconds", [0, 0.2, 60])
 async def test_the_terminal_shows_it_when_a_turn_is_stopped(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
     hosted: Any,  # noqa: F811
+    seconds: float,
 ) -> None:
+    """Also when the stop comes while the first word is still drawn; but not for ever."""
     del hosted
     source, shown = PARTS["complete"]
     install(monkeypatch, Watched([frame(response=source)]))
     monkeypatch.setattr("copper_pilot_cli.langchain.HostedChatClient", HostedChatClient)
+    if seconds:
+        slowly(monkeypatch, AssistantMessage, "append_content", seconds)
+    limit = 10 if seconds < 1 else 0.3  # a slow test computer is not what is tested
+    monkeypatch.setattr("copper_pilot_cli.copper_graph.STOP_SECONDS", limit)
     agent = CopperPilotAgent(tmp_path, conversation_id="chat")
     async with create_copper_graph(agent) as runtime:
         app = CopperPilotApp(runtime, agent.tool_broker, tmp_path, "chat")
         async with asyncio.timeout(20), app.run_test(size=(100, 30)):
             await app._submit("What first?")
             await until(lambda: app._last_assistant_content == "Check ")
-            await until(lambda: app._assistant is not None and app._assistant.is_mounted)
             await app.action_cancel_or_quit()
             await until(lambda: app._turn_task is None)
-            assert app._last_assistant_content == shown
+            assert app._last_assistant_content == (shown if seconds < 1 else "Check ")
+            if seconds < 1:
+                assert app.query(AssistantMessage).last().content == shown
         journal = await runtime.unfinished_turn(runtime.config("chat", tmp_path))
         assert journal is not None and journal.assistant_text == source.rstrip()
+
+
+@pytest.mark.parametrize("stops", [1, 2])
+async def test_a_second_stop_ends_the_drawing_at_once(stops: int) -> None:
+    shown, begun = [], asyncio.Event()
+
+    async def turn() -> Any:
+        try:
+            yield (), "custom", {"data": 1}
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            yield (), "custom", {"data": 2}
+            raise
+
+    async def show(event: dict[str, Any]) -> None:
+        begun.set()
+        await asyncio.sleep(0.2)
+        shown.append(event["data"])
+
+    reading = asyncio.create_task(read_turn(turn(), show))
+    await begun.wait()
+    for _ in range(stops):
+        reading.cancel()
+        await asyncio.sleep(0.01)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(reading, 5)
+    assert shown == ([1, 2] if stops == 1 else [])
