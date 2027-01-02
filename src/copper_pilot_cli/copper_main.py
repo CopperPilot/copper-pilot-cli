@@ -75,6 +75,7 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.diagnostics import configure_diagnostics
+from copper_pilot_cli.hosted_text import event_as_shown, message_as_shown
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     NotEnoughSpaceError,
@@ -694,7 +695,7 @@ def json_event(data: dict[str, Any]) -> dict[str, Any]:
     kind = str(data.get("type") or "").removeprefix("copper.")
     line: dict[str, Any] = {
         "type": kind,
-        "data": data.get("data"),
+        "data": event_as_shown(data) if data.get("marks") else data.get("data"),
         "title": data.get("title"),
         "turn_id": data.get("turn_id"),
         "root_turn_id": data.get("root_turn_id"),
@@ -773,12 +774,12 @@ async def _headless(
         if args.json:
             print(json.dumps(json_event(data), default=str), flush=True)
         elif kind == EventKind.TEXT.value:
-            print(str(payload), end="", flush=True)
+            print(event_as_shown(data), end="", flush=True)
         elif not args.quiet and kind in {
             EventKind.STATUS.value,
             EventKind.REASONING.value,
         }:
-            console.print(f"\n{payload}", style="dim", markup=False, highlight=False)
+            console.print(f"\n{event_as_shown(data)}", style="dim", markup=False, highlight=False)
         elif not args.quiet and data.get("type") == RETRY_EVENT:
             console.print(f"\n{data.get('title')}", style="yellow", markup=False, highlight=False)
         elif not args.quiet and data.get("type") == CAPACITY_WAIT_EVENT:
@@ -846,14 +847,20 @@ async def _headless(
 
     state = await runtime.aget_state(config)
     messages = (getattr(state, "values", {}) or {}).get("messages", [])
-    assistant_content = str(messages[-1].content) if messages else ""
+    assistant_content = message_as_shown(messages[-1]) if messages else ""
     if args.no_stream:
         if args.json:
             print(
                 json.dumps(
                     {
                         "messages": [{"role": "assistant", "content": assistant_content}],
-                        "events": events,
+                        "events": [
+                            {key: value for key, value in event.items() if key != "marks"}
+                            | {"data": event_as_shown(event)}
+                            if event.get("marks")
+                            else event
+                            for event in events
+                        ],
                         "thread_id": thread_id,
                     }
                 )

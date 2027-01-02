@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -175,6 +176,13 @@ from copper_pilot_cli.copper_workspace import (
     recent_workspaces,
     remember_workspace,
 )
+from copper_pilot_cli.hosted_text import (
+    GrowingText,
+    Mark,
+    event_as_shown,
+    event_marks,
+    message_marks,
+)
 from copper_pilot_cli.media_utils import get_clipboard_image
 from copper_pilot_cli.sessions import generate_thread_id
 
@@ -315,6 +323,7 @@ class CopperPilotApp(App[None]):
         self._cancel_requested = False
         self._assistant: AssistantMessage | None = None
         self._last_assistant_content = ""
+        self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
         self._reasoning: ReasoningMessage | None = None
         self._tools: dict[str, ToolCallMessage] = {}
         self._subagent_tools: dict[str, ToolCallMessage] = {}
@@ -501,8 +510,10 @@ class CopperPilotApp(App[None]):
             elif isinstance(message, AIMessage):
                 if message.content:
                     self._finalize_work_run()
-                    self._last_assistant_content = str(message.content)[:MAX_WIDGET_TEXT]
-                    await self._mount(AssistantMessage(str(message.content)))
+                    marks = message_marks(message)
+                    self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
+                    self._keep_answer(str(message.content), marks)
+                    await self._mount(AssistantMessage(str(message.content), marks))
                 for call in message.tool_calls:
                     arguments = call.get("args")
                     tool = ToolCallMessage(
@@ -923,6 +934,10 @@ class CopperPilotApp(App[None]):
         if loading.is_mounted:
             await loading.remove()
 
+    def _keep_answer(self, text: str, marks: Sequence[Mark]) -> None:
+        """For the clipboard and for side questions."""
+        self._last_assistant_content = self._answer.add(text, marks)[:MAX_WIDGET_TEXT]
+
     async def _close_streams(self) -> None:
         if self._assistant is not None:
             await self._assistant.stop_stream()
@@ -1015,6 +1030,7 @@ class CopperPilotApp(App[None]):
         self._turn_tool_start = len(self._tools)
         self._assistant = None
         self._last_assistant_content = ""
+        self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
         self._reasoning = None
         self._turn_error_rendered = False
         self._turn_task = asyncio.create_task(self._run_turn(value))
@@ -1031,6 +1047,7 @@ class CopperPilotApp(App[None]):
         self._turn_tool_start = len(self._tools)
         self._assistant = None
         self._last_assistant_content = ""
+        self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
         self._reasoning = None
         self._turn_error_rendered = False
         self._turn_task = asyncio.create_task(self._run_turn(None))
@@ -1172,13 +1189,12 @@ class CopperPilotApp(App[None]):
             if self._reasoning is not None:
                 await self._reasoning.stop_stream()
                 self._reasoning = None
-            self._last_assistant_content = (self._last_assistant_content + str(data))[
-                :MAX_WIDGET_TEXT
-            ]
+            marks = event_marks(event)
+            self._keep_answer(str(data), marks)
             if self._assistant is None:
                 self._assistant = AssistantMessage()
                 await self._mount(self._assistant)
-            await self._assistant.append_content(str(data))
+            await self._assistant.append_content(str(data), marks)
         elif kind == "copper.reasoning":
             if self._reasoning is None:
                 self._reasoning = ReasoningMessage()
@@ -1221,7 +1237,7 @@ class CopperPilotApp(App[None]):
             self._assistant = None
             self._reasoning = None
         elif kind == "copper.status":
-            self._update_status(str(data)[:120].replace("\n", " "))
+            self._update_status(event_as_shown(event)[:120].replace("\n", " "))
         elif kind == CAPACITY_WAIT_EVENT and isinstance(data, dict):
             self._show_capacity_wait(data, str(event.get("title") or "High demand"))
         elif (

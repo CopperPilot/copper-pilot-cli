@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +23,12 @@ from copper_pilot_cli.copper_graph import create_copper_graph
 from copper_pilot_cli.copper_main import json_event
 from copper_pilot_cli.copper_protocol import HostedChatClient, sanitize_status
 from copper_pilot_cli.hosted_text import (
+    GrowingText,
     HostedText,
     Mark,
     answer_of,
     as_marks,
+    as_shown,
     message_marks,
     panels,
     render,
@@ -62,17 +65,106 @@ MARKDOWN = [
     "Example:\n\n    <b>*_N</b>\n    <style>R<1k</style>",
     "Net | Pins\n---|---\n~{RESET} | A<br>B",
     "<details><summary>More</summary>\n\n**x**\n</details>\n\n`/USB_D+`\n~~striked~~",
+    "<b>Power &amp; ground</b><br>See <a href='https://example.test/ds'>the datasheet</a>",
+    "Pins:\n<table><tr><th>Pin</th><th>Net</th></tr><tr><td>7</td><td>VBUS</td></tr></table>\nEnd",
+    "- a\n- `<b>` and ``a ` <br>`` and <b>`<b>`\nnext</b> line",
+    "1. one\n\n    <i>two</i>\n\nText\n\n    <i>code</i>\n    <br>\n",
 ]
+# What is shown differs from what was written only for simple HTML outside code.
+SHOWN = {
+    MARKDOWN[3]: MARKDOWN[3].replace("<br>", " "),
+    MARKDOWN[12]: MARKDOWN[12].replace("<br>", " "),
+    MARKDOWN[14]: "**Power & ground**  \nSee [the datasheet](https://example.test/ds)",
+    MARKDOWN[15]: "Pins:\n\n| Pin | Net |\n| --- | --- |\n| 7 | VBUS |\n\nEnd",
+    MARKDOWN[16]: "- a\n- `<b>` and ``a ` <br>`` and **`<b>`\nnext** line",
+    MARKDOWN[17]: MARKDOWN[17].replace("<i>two</i>", "*two*"),
+}
 
 
 @pytest.mark.parametrize("text", MARKDOWN)
 @pytest.mark.parametrize("before", ["", LINE, panel("Net List", "<p><b>5</b> nets</p>")])
-def test_the_answer_comes_through_unchanged(text: str, before: str) -> None:
-    shown, marks = render(before + text)
-    assert answer_of(shown, marks) == text.strip()
-    assert shown.endswith(text.strip())
+def test_the_answer_is_kept_and_shown_as_markdown(text: str, before: str) -> None:
+    kept, marks = render(before + text)
+    shown = SHOWN.get(text, text).strip()
+    assert answer_of(kept, marks) == shown
+    assert kept.endswith(text.strip())
     after, marks = render(text + before)
-    assert answer_of(after, marks) == text.strip()
+    assert answer_of(after, marks) == shown
+    assert after.startswith(text.strip())
+
+
+@pytest.mark.parametrize(
+    ("source", "rendered", "printed"),
+    [
+        ("R1 &lt; 1k &amp; U1", "R1 &lt; 1k &amp; U1", "R1 < 1k & U1"),
+        ("`&lt;` stays, &#937; not, &nope; &amp", *["`&lt;` stays, {} not, &nope; &amp"] * 2),
+        ("<b>&lt;b&gt;</b> is a tag", "**&lt;b>** is a tag", "**<b>** is a tag"),
+        ("<b>`<b>` and ``&lt;``</b>", *["**`<b>` and ``&lt;``**"] * 2),
+        ("<strong>a</strong> <em>b</em> <i>c</i>", "**a** *b* *c*", "**a** *b* *c*"),
+        ("one<br>\ntwo<br/><br />three<br>", "one  \ntwo  \n  \nthree", "one  \ntwo  \n  \nthree"),
+        (
+            "- pins\n\n  <table><tr><th>A</th></tr><tr><td>1<br>2</td></tr></table> and",
+            *["- pins\n\n  | A |\n  | --- |\n  | 1 2 |\n\n and"] * 2,
+        ),
+    ],
+)
+def test_simple_html_outside_code(source: str, rendered: str, printed: str) -> None:
+    text, marks = render(source)
+    assert text == source
+    assert as_shown(text, marks) == rendered.format("&#937;")
+    assert as_shown(text, marks, plain=True) == printed.format("Ω")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use <table> and `</table>`, or <b> and `</b>`.",
+        "List<b> and Map<i> are open, <b>x\n\ny</b>",
+        "\\<b>x</b> and <script>x</script> and <u>u</u> and <a name='b'>here</a>",
+        "<table>\n```html\n<table><tr><td>1</td></tr></table>\n```\n</table>",
+        "<pre><b>x</b>\n\n<br></pre> <code><b>y</b></code>",
+        "<table><tr>" + "<td colspan=1000></td>" * 50 + "</tr></table>",
+        "<table>" * 5_000 + "<tr><td>x" + "</table>" * 5_000,
+    ],
+)
+def test_what_stays_html(text: str) -> None:
+    assert answer_of(*render(text)) == text
+
+
+def test_a_long_answer_of_tags_takes_no_time() -> None:
+    for part in ("<b>", "<b>x</b>", "`x ", "<table>", "a<br>", "&lt;", "<a href='"):
+        source = part * (1_000_000 // len(part))
+        begin = time.monotonic()
+        text, marks = render(source)
+        assert time.monotonic() - begin < 10 and text.rstrip() == source.rstrip()
+        assert len(marks) <= 2_000
+
+
+@pytest.mark.parametrize("end", ["\n", ""])
+def test_a_panel_ends_with_its_own_details(end: str) -> None:
+    pin = "<details>\n<summary>\nPin {} (VIN)\n</summary>\n<p>5 V</p>\n</details>"
+    body = pin.format(1) + "\n" + pin.format(2)
+    source = (panel("Pins", body) + panel("After", "x")).rstrip("\n") + end
+    text, marks = render(source + "Connect VBUS." * bool(end))
+    assert [title for _, title, _ in panels(text, marks)] == ["Pins", "After"]
+    assert answer_of(text, marks) == "Connect VBUS." * bool(end)
+    # An opening tag in the text of a panel does not take the next one or the answer.
+    text, marks = render(panel("Odd", "a <details> b") + panel("After", "x") + "Yes.")
+    assert [title for _, title, _ in panels(text, marks)] == ["Odd", "After"]
+    assert answer_of(text, marks) == "Yes."
+    text, marks = render(panel("Odd", "a <details> b") + "Yes.")
+    assert answer_of(text, marks) == "Yes."
+
+
+def test_a_small_place_shows_the_answer_rather_than_the_panels() -> None:
+    source = "".join(panel(f"T{n}", "x" * 3_000) for n in range(100)) + LINE + "Use <b>U1</b>."
+    for plain in (False, True):
+        place = GrowingText(64 * 1024, plain=plain)
+        place.add("Before. ")
+        shown = place.add(*render(source))
+        assert "Before. " in shown and "Use **U1**." in shown
+        assert len(shown) <= 66_000 and ("shortened" in shown) is not plain
+    assert GrowingText(10).add("x" * 30) == "x" * 11
 
 
 @pytest.mark.parametrize("fence", ["```", "~~~~"])
@@ -138,7 +230,11 @@ def test_the_answer_and_the_panels_have_their_own_budget() -> None:
 def test_any_pieces_give_the_same_text(seed: int) -> None:
     rng = random.Random(seed)  # noqa: S311
     blocks = [LINE, panel("A", "<p>1</p>"), panel("A", "<p>1</p>"), panel("B & C", "```\n*")]
-    parts = [rng.choice([*MARKDOWN, *blocks]) + rng.choice(["", "\n", "\n\n"]) for _ in range(6)]
+    parts = [
+        rng.choice([*MARKDOWN, *blocks, "<b>", "a <br>", "`", "<table>", "- "])
+        + rng.choice(["", "\n", "\n\n"])
+        for _ in range(6)
+    ]
     source = "".join(parts)
     whole = render(source)
     for _ in range(10):
@@ -260,6 +356,8 @@ async def test_the_history_and_the_terminal_keep_everything(tmp_path: Path) -> N
     (text,) = [data for data in events if data["type"] == "copper.text"]
     assert text["data"] == full, "printed by -n and the terminal app"
     assert all(not {"marks", "preview"} & json_event(data).keys() for data in events)
+    html = {"type": "copper.text", "data": "<b>x</b>", "marks": [[0, 8, None, "", "**x**"]]}
+    assert json_event(html)["data"] == "**x**"
     # Another agent is told what was written; tool output was never meant to be in it.
     assert historical_messages(saved, prose_only=True)[-1].text == ANSWER
     assert historical_messages(saved)[-1].text == full
@@ -326,8 +424,9 @@ async def test_live_is_stored_is_replayed(
 ) -> None:
     del hosted
     rng = random.Random(f"{case}-{seed}")  # noqa: S311
-    answer = ANSWER + "\n\n" + rng.choice(MARKDOWN).rstrip()
-    source = RESPONSE + "\n\n" + answer[len(ANSWER) + 2 :]
+    more = rng.choice(MARKDOWN)
+    answer = ANSWER + "\n\n" + SHOWN.get(more, more).rstrip()
+    source = RESPONSE + "\n\n" + more.rstrip()
     names = ["Net List", "Read D3 — BLUE"]
     if case == "big":
         source = panel("Big", "y" * 1_050_000) + source
@@ -344,11 +443,14 @@ async def test_live_is_stored_is_replayed(
     elif case in {"cancelled", "restarted"}:
         # The first attempt ends after some of the response; the second has the rest. What a
         # panel in two halves was is lost with the connection, so cut behind the panels.
-        # So are line breaks there.
+        # So is what only the rest decides on: line breaks, or code that is not closed.
         begins = source.index("This is a")
-        at = begins + rng.choice(
-            [n for n in range(1, len(ANSWER)) if "\n" not in ANSWER[n - 1 : n + 1]]
-        )
+        cuts = [
+            n
+            for n in rng.sample(range(1, len(ANSWER)), 100)
+            if HostedText().feed(ANSWER[:n])[0] == ANSWER[:n] and ANSWER[n] != "\n"
+        ]
+        at = begins + cuts[0]
         first_part = source[begins:at]
         frames += [response(text) for text in cut(rng, source[:at], 3)]
         later = [response(source[at:], final=True)]
@@ -403,6 +505,7 @@ async def test_live_is_stored_is_replayed(
     stored = [(str(m.content), message_marks(m)) for m in saved if m.type == "ai"]
     assert live.answer == replayed.answer == answer
     assert "".join(answer_of(*message) for message in stored) == answer
+    assert "".join(text for text, _ in stored).endswith(more.rstrip())
     assert live.panels == replayed.panels
     assert [title for title, _content in live.panels.values()] == names
     assert [title for message in stored for _, title, _ in panels(*message)] == names
