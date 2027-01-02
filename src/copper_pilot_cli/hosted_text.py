@@ -69,6 +69,9 @@ _DETAILS_TAG = re.compile(r"<(/?)details\b[^<>]*>", re.IGNORECASE)
 _MAX_CONVERTED = 2_000
 # ``Mark.key`` of a character reference.
 _REFERENCE = "reference"
+# And of a line break in a row of a Markdown table. Markdown has no other way to write it, so
+# editors get the tag; the terminal shows a space.
+_ROW_BREAK = "row"
 # The beginning of a line that may still become one.
 _MAYBE_FENCE = re.compile(r"[ \t]*(`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)?")
 # The same for a list item, and for the line below the head of a Markdown table.
@@ -451,7 +454,7 @@ class HostedText:
         self._answer(source)
         if shown is None or not self._text.endswith(source):
             return  # code, or there was no room for it
-        key = piece.key if piece.key == _REFERENCE else ""
+        key = piece.key if piece.key in {_REFERENCE, _ROW_BREAK} else ""
         end = len(self._text)
         self._marks.append(Mark(end - len(source), end, None, key, shown))
         self._converted += 1
@@ -569,7 +572,7 @@ class _Scan:
 
     def _line_break(self, start: int, end: int, *, in_row: bool) -> _Piece:
         if in_row:
-            return _Piece(start, end, " ")
+            return _Piece(start, end, " ", _ROW_BREAK)
         rest = end
         while rest < len(self._text) and self._text[rest] in " \t":
             rest += 1
@@ -696,6 +699,8 @@ def as_shown(
         at = mark.end
         if mark.shown is None:
             shown = "" if answer_only else text[mark.start : mark.end]
+        elif answer_only and mark.key == _ROW_BREAK:
+            shown = text[mark.start : mark.end]
         elif plain:
             shown = mark.shown if mark.key == _REFERENCE else _without_references(mark.shown)
         else:
@@ -705,7 +710,7 @@ def as_shown(
 
 
 def answer_of(text: str, marks: Sequence[Mark]) -> str:
-    """Only the answer, as Markdown: without status lines and panels."""
+    """Only the answer, as Markdown for an editor: without status lines and panels."""
     return as_shown(text, marks, answer_only=True)
 
 

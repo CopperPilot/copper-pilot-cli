@@ -72,8 +72,6 @@ MARKDOWN = [
 ]
 # What is shown differs from what was written only for simple HTML outside code.
 SHOWN = {
-    MARKDOWN[3]: MARKDOWN[3].replace("<br>", " "),
-    MARKDOWN[12]: MARKDOWN[12].replace("<br>", " "),
     MARKDOWN[14]: "**Power & ground**  \nSee [the datasheet](https://example.test/ds)",
     MARKDOWN[15]: "Pins:\n\n| Pin | Net |\n| --- | --- |\n| 7 | VBUS |\n\nEnd",
     MARKDOWN[16]: "- a\n- `<b>` and ``a ` <br>`` and **`<b>`\nnext** line",
@@ -100,6 +98,7 @@ def test_the_answer_is_kept_and_shown_as_markdown(text: str, before: str) -> Non
         ("`&lt;` stays, &#937; not, &nope; &amp", *["`&lt;` stays, {} not, &nope; &amp"] * 2),
         ("<b>&lt;b&gt;</b> is a tag", "**&lt;b>** is a tag", "**<b>** is a tag"),
         ("<b>`<b>` and ``&lt;``</b>", *["**`<b>` and ``&lt;``**"] * 2),
+        *[(row + "a<br>b", *[row + "a b"] * 2) for row in ("| x | ", "a | b\n- | -\n1 | ")],
         ("<strong>a</strong> <em>b</em> <i>c</i>", "**a** *b* *c*", "**a** *b* *c*"),
         ("one<br>\ntwo<br/><br />three<br>", "one  \ntwo  \n  \nthree", "one  \ntwo  \n  \nthree"),
         (
