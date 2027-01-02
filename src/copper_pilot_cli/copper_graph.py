@@ -43,7 +43,7 @@ import random
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -145,6 +145,8 @@ RESUME_WINDOW_SECONDS = 600.0
 # count only toward the server's cap on ``request.resume.attempt``.
 IMMEDIATE_RESUME_CODES = frozenset({"server_restarting", "socket_rotation"})
 IMMEDIATE_RESUME_MAX_DELAY = 2.0
+# How long a front end may go on showing what a stopped turn still gave out.
+STOP_SECONDS = 2.0
 MAX_TOTAL_RESUMES = 20
 # A resumed attempt that stays connected this long starts a new failure streak
 # (the desktop client's STREAK_RESET_CONNECTED_MS): the budget above is per run
@@ -392,6 +394,45 @@ class CopperGraphRuntime:
         state = await self.aget_state(config)
         values = getattr(state, "values", None) or {}
         return load_unfinished_turn(_thread_id(config), dict(values))
+
+
+async def read_turn(
+    items: AsyncGenerator[Any], show: Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
+) -> None:
+    """Hand every event of ``runtime.astream`` to ``show``, the last ones of a stop too.
+
+    A stop that comes while an event is shown waits for it, so that ``astream`` is the one that
+    is stopped and can give out the rest. All that takes at most ``STOP_SECONDS``; a second
+    stop ends it at once.
+    """
+    reader = asyncio.current_task()
+    assert reader is not None  # noqa: S101 - in a coroutine there is one
+    clock = asyncio.get_running_loop().time
+    stop_by: float | None = None
+    async with contextlib.aclosing(items):
+        async for _namespace, mode, event in items:
+            if mode != "custom" or not isinstance(event, dict):
+                continue
+            showing = asyncio.ensure_future(show(event))
+            stopped = False
+            try:
+                while not showing.done():
+                    if stop_by is None and reader.cancelling():
+                        stop_by = clock() + STOP_SECONDS
+                    left = None if stop_by is None else stop_by - clock()
+                    if left is not None and left <= 0:
+                        raise asyncio.CancelledError  # noqa: TRY301
+                    try:
+                        await asyncio.wait({showing}, timeout=left)
+                    except asyncio.CancelledError:
+                        if stop_by is not None:
+                            raise
+                        stopped = True
+            finally:
+                showing.cancel()
+            if stopped:
+                reader.cancel()  # once more, for ``astream``
+            showing.result()
 
 
 def retry_event(
