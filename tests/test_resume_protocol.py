@@ -40,6 +40,7 @@ from copper_pilot_cli.copper_protocol import (
     idle_frame_timeout,
     make_chat_start,
 )
+from copper_pilot_cli.hosted_text import render
 from copper_pilot_cli.turn_journal import (
     MAX_TOOL_EVENTS,
     MAX_TOOL_RESULT_BYTES,
@@ -854,7 +855,7 @@ async def test_wire_resume_after_a_drop_mid_tool(graph_env, monkeypatch) -> None
     resume = second["request"]["resume"]
     assert resume["root_turn_id"] == first["request"]["turn_id"]
     assert resume["reason"] == "tool_result_undeliverable"
-    assert resume["assistant_text"] == "Reading."
+    assert resume["assistant_text"] == "Reading. "
     assert resume["tool_events"] == [
         {
             "tool_call_id": "r1",
@@ -1089,3 +1090,42 @@ async def test_headless_turn_rides_out_more_drops_than_the_interactive_budget(
     _events, values, unfinished = await run_turn(agent, graph_env, FIRST)
     assert len(agent.payloads) == 13 and unfinished is None
     assert values["messages"][-1].content == " done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pieces", "expected"),
+    [
+        (["Start. End."], "Start. End."),
+        (["Sta", "rt.", " End."], "Start. End."),
+        (["Start."], "Start."),
+        (["Sta", "nd by."], "Start.Stand by."),
+        (["Start"], "Start.Start"),
+        ([" End."], "Start. End."),
+    ],
+)
+async def test_a_resumed_response_may_repeat_what_is_saved(graph_env, pieces, expected) -> None:
+    again = [CopperEvent(EventKind.TEXT, piece) for piece in pieces]
+    agent = Agent([[CopperEvent(EventKind.TEXT, "Start."), DROP], [*again, DONE[-1]]])
+    events, values, _unfinished = await run_turn(agent, graph_env, FIRST)
+    texts = [event["data"] for event in events if event["type"] == "copper.text"]
+    assert "".join(texts) == values["messages"][-1].content == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [[], ["--no-stream"], ["--json"], ["--json", "--no-stream"]])
+async def test_headless_prints_simple_html_as_markdown(graph_env, capsys, options) -> None:
+    from copper_pilot_cli.copper_main import _headless, parser
+
+    source = "<b>R1</b> &lt; 1k<br>`<b>`"
+    text, marks = render(source)
+    agent = Agent([[CopperEvent(EventKind.TEXT, text, marks=marks), DONE[-1]]])
+    args = parser().parse_args([str(graph_env), "-n", "-m", "Route the board", *options])
+    async with create_copper_graph(agent) as runtime:
+        assert await _headless(runtime, graph_env, "t", "Route the board", args) == 0
+        saved = (await runtime.aget_state(runtime.config("t", graph_env))).values["messages"]
+    shown = "**R1** < 1k  \n`<b>`"
+    output = capsys.readouterr().out
+    assert saved[-1].content == source
+    assert "marks" not in output
+    assert (json.dumps(shown) if "--json" in options else shown) in output

@@ -30,6 +30,7 @@ from copper_pilot_cli.copper_protocol import (
     ProtocolError,
     ToolRequest,
 )
+from copper_pilot_cli.hosted_text import as_shown
 from copper_pilot_cli.langchain import _context
 
 logger = logging.getLogger(__name__)
@@ -292,7 +293,7 @@ async def run_side_question(
             async for event in client.stream(request, deny):
                 if event.kind is not EventKind.TEXT or truncated:
                     continue
-                piece = str(event.data)
+                piece = as_shown(str(event.data), event.marks)
                 room = MAX_ANSWER_CHARS - kept
                 if len(piece) > room:
                     piece = piece[:room]

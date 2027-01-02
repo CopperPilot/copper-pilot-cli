@@ -42,9 +42,10 @@ import os
 import random
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections import Counter, deque
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated, Any, TypedDict
 
@@ -113,6 +114,7 @@ from copper_pilot_cli.copper_status_events import (
     format_subagent_transcript,
     normalize_subagent_status,
 )
+from copper_pilot_cli.hosted_text import MARKS_KEY, Mark, as_marks, plain_marks, shifted
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     chat_lease,
@@ -143,6 +145,8 @@ RESUME_WINDOW_SECONDS = 600.0
 # count only toward the server's cap on ``request.resume.attempt``.
 IMMEDIATE_RESUME_CODES = frozenset({"server_restarting", "socket_rotation"})
 IMMEDIATE_RESUME_MAX_DELAY = 2.0
+# How long a front end may go on showing what a stopped turn still gave out.
+STOP_SECONDS = 2.0
 MAX_TOTAL_RESUMES = 20
 # A resumed attempt that stays connected this long starts a new failure streak
 # (the desktop client's STREAK_RESET_CONNECTED_MS): the budget above is per run
@@ -277,8 +281,11 @@ class CopperGraphRuntime:
         graph: Any,
         checkpointer_context: Any,
         agent: CopperPilotAgent,
+        unread: deque[dict[str, Any]] | None = None,
     ) -> None:
         self.graph = graph
+        # Text the node gave out that the reader of ``astream`` does not have yet.
+        self._unread = unread if unread is not None else deque()
         self._checkpointer_context = checkpointer_context
         self.agent = agent
         self._lease = contextlib.AsyncExitStack()
@@ -331,13 +338,23 @@ class CopperGraphRuntime:
     async def astream(self, values: dict[str, Any], config: dict[str, Any]) -> Any:
         """Run one turn. Raises ``ChatBusyError`` before anything is read if it cannot."""
         async with self.holding(config):
-            async for item in self.graph.astream(
-                values,
-                config=config,
-                stream_mode=["messages", "updates", "custom"],
-                subgraphs=True,
-            ):
-                yield item
+            self._unread.clear()
+            try:
+                async for item in self.graph.astream(
+                    values,
+                    config=config,
+                    stream_mode=["messages", "updates", "custom"],
+                    subgraphs=True,
+                ):
+                    if self._unread and item[2] is self._unread[0]:
+                        self._unread.popleft()
+                    yield item
+            except asyncio.CancelledError:
+                # LangGraph drops what a node writes once it is stopped. The text is part of
+                # the saved turn, so the reader gets it before it is stopped too.
+                while self._unread:
+                    yield (), "custom", self._unread.popleft()
+                raise
             await self._prune(config)
 
     async def _prune(self, config: dict[str, Any]) -> None:
@@ -377,6 +394,45 @@ class CopperGraphRuntime:
         state = await self.aget_state(config)
         values = getattr(state, "values", None) or {}
         return load_unfinished_turn(_thread_id(config), dict(values))
+
+
+async def read_turn(
+    items: AsyncGenerator[Any], show: Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
+) -> None:
+    """Hand every event of ``runtime.astream`` to ``show``, the last ones of a stop too.
+
+    A stop that comes while an event is shown waits for it, so that ``astream`` is the one that
+    is stopped and can give out the rest. All that takes at most ``STOP_SECONDS``; a second
+    stop ends it at once.
+    """
+    reader = asyncio.current_task()
+    assert reader is not None  # noqa: S101 - in a coroutine there is one
+    clock = asyncio.get_running_loop().time
+    stop_by: float | None = None
+    async with contextlib.aclosing(items):
+        async for _namespace, mode, event in items:
+            if mode != "custom" or not isinstance(event, dict):
+                continue
+            showing = asyncio.ensure_future(show(event))
+            stopped = False
+            try:
+                while not showing.done():
+                    if stop_by is None and reader.cancelling():
+                        stop_by = clock() + STOP_SECONDS
+                    left = None if stop_by is None else stop_by - clock()
+                    if left is not None and left <= 0:
+                        raise asyncio.CancelledError  # noqa: TRY301
+                    try:
+                        await asyncio.wait({showing}, timeout=left)
+                    except asyncio.CancelledError:
+                        if stop_by is not None:
+                            raise
+                        stopped = True
+            finally:
+                showing.cancel()
+            if stopped:
+                reader.cancel()  # once more, for ``astream``
+            showing.result()
 
 
 def retry_event(
@@ -557,6 +613,10 @@ class _TurnRun:
         self.additions: list[Any] = []
         self.recorded_events: list[dict[str, Any]] = []
         self.text: list[str] = []
+        # The marks of each part of ``text`` that has some, by its index.
+        self.text_marks: dict[int, tuple[Mark, ...]] = {}
+        # How often each panel came in this attempt, in the preview and in the response.
+        self.panels: Counter[tuple[str, str]] = Counter()
         self.pending_tools: dict[str, str] = {}
         self.completed_tools: list[str] = []
         self.subagents: dict[str, SubagentStatus] = {}
@@ -648,8 +708,7 @@ class _TurnRun:
             payload["resume"] = resume
         if continuation:
             payload["continuation"] = True
-        async for event in self.agent.astream_events_raw(payload):
-            self.observed = True
+        async for event in self._new_events(payload):
             if event.kind in _PROGRESS_KINDS:
                 self._reset_busy_budget()
             if event.kind is EventKind.STATUS_EVENT and _is_capacity_wait(event.data):
@@ -665,6 +724,10 @@ class _TurnRun:
                 "sequence": event.sequence,
                 "resume_attempt": event.resume_attempt,
             }
+            if event.marks:
+                projected["marks"] = plain_marks(event.marks)
+            if event.preview:
+                projected["preview"] = True
             if event.kind is EventKind.ERROR:
                 # Hold the hosted error until we know whether this attempt is retried.
                 self._stamp(projected)
@@ -728,6 +791,7 @@ class _TurnRun:
         # final; keep it out of the partial answer carried into a resume.
         if self.text and self.text[-1].strip() == message.strip():
             self.text.pop()
+            self.text_marks.pop(len(self.text), None)
         self.journal.drop_trailing_text(message)
 
     def _resumable_end(self, data: dict[str, Any]) -> ProtocolError:
@@ -769,9 +833,11 @@ class _TurnRun:
 
     def _track(self, event: CopperEvent) -> None:
         if event.kind is EventKind.TEXT:
+            if event.marks:
+                self.text_marks[len(self.text)] = event.marks
             self.text.append(str(event.data))
             self.text_since_usage.append(str(event.data))
-            self.journal.record_text(str(event.data))
+            self.journal.record_text(str(event.data), event.marks)
             self.persist()
         elif event.kind is EventKind.FINAL and isinstance(event.data, dict):
             usage = parse_context_usage(event.data.get("context_usage"))
@@ -822,12 +888,19 @@ class _TurnRun:
             if not self.text and isinstance(previous, AIMessage) and previous.tool_calls:
                 # A parallel batch: keep its calls on one assistant message so
                 # every call is followed by its result, whatever the order.
-                self.additions[-1] = AIMessage(
-                    content=previous.content, tool_calls=[*previous.tool_calls, call]
+                self.additions[-1] = previous.model_copy(
+                    update={"tool_calls": [*previous.tool_calls, call]}
                 )
             else:
-                self.additions.append(AIMessage(content="".join(self.text), tool_calls=[call]))
+                self.additions.append(
+                    AIMessage(
+                        content="".join(self.text),
+                        tool_calls=[call],
+                        additional_kwargs=self._marks_kwargs(),
+                    )
+                )
             self.text.clear()
+            self.text_marks.clear()
             self.pending_tools[tool.tool_call_id] = tool.tool_name
             self.journal.record_tool_request(tool.tool_call_id, tool.tool_name, tool.arguments)
             self.persist(force=True)
@@ -840,6 +913,57 @@ class _TurnRun:
                 payload["tool_call_id"], payload["tool_name"], payload["result"]
             )
             self.persist(force=True)
+
+    def _marks_kwargs(self) -> dict[str, Any]:
+        """What tells a client the answer in ``text`` from the output of hosted tools."""
+        found: list[Mark] = []
+        at = 0
+        for index, part in enumerate(self.text):
+            found += shifted(self.text_marks.get(index, ()), at)
+            at += len(part)
+        return {MARKS_KEY: plain_marks(found)} if found else {}
+
+    async def _new_events(self, payload: dict[str, Any]) -> AsyncGenerator[CopperEvent]:
+        """The attempt's events, without the saved text a resumed response may begin with."""
+        self.panels.clear()
+        left = str((payload.get("resume") or {}).get("assistant_text") or "")
+        held: list[CopperEvent] = []  # the repetition so far, if it is one
+        async for raw in self.agent.astream_events_raw(payload):
+            self.observed = True
+            event = self._with_panel_ids(raw)
+            text = str(event.data) if event.kind is EventKind.TEXT else ""
+            if left and text and len(text) < len(left) and left.startswith(text):
+                held.append(event)
+                left = left[len(text) :]
+                continue
+            if left and text.startswith(left):
+                held.clear()
+                event = replace(
+                    event, data=text[len(left) :], marks=shifted(event.marks, -len(left))
+                )
+                left = ""
+                if not event.data:
+                    continue
+            if text or event.kind in {EventKind.TOOL_REQUEST, EventKind.FINAL, EventKind.ERROR}:
+                left = ""
+                for earlier in held:
+                    yield earlier
+                held.clear()
+            yield event
+
+    def _with_panel_ids(self, event: CopperEvent) -> CopperEvent:
+        """The same panel has the same id in the preview, the response and the saved chat."""
+        if not event.marks:
+            return event
+        marks = []
+        for mark in event.marks:
+            if mark.title is None:
+                marks.append(mark)
+                continue
+            self.panels[event.kind, mark.key] += 1
+            count = self.panels[event.kind, mark.key]
+            marks.append(replace(mark, key=f"{self.journal.root_turn_id}-{mark.key}-{count}"))
+        return replace(event, marks=tuple(marks))
 
     def _note_usage(self, usage: dict[str, Any], *, final: bool = False) -> None:
         self.context_usage = usage
@@ -1389,7 +1513,8 @@ class _TurnRun:
                 AIMessage(
                     content="".join(self.text),
                     additional_kwargs=(
-                        {COPPER_CONTEXT_KEY: hidden_context} if hidden_context else {}
+                        ({COPPER_CONTEXT_KEY: hidden_context} if hidden_context else {})
+                        | self._marks_kwargs()
                     ),
                 )
             )
@@ -1662,8 +1787,16 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
 
     store = JournalStore()
 
+    unread: deque[dict[str, Any]] = deque()
+
     async def hosted_node(state: CopperState, config: RunnableConfig) -> dict[str, Any]:
-        writer = get_stream_writer()
+        write = get_stream_writer()
+
+        def writer(event: dict[str, Any]) -> None:
+            if event.get("type") == "copper.text" or event.get("preview"):
+                unread.append(event)
+            write(event)
+
         thread_id = _thread_id(config)
         try:
             agent.mode = CopperMode(state.get("copper_mode", agent.mode.value))
@@ -1704,7 +1837,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
             writer(event)
             return {"copper_resume": None, "copper_events": [event]}
         reason: str | None = None
-        seed_text = ""
+        seed_text, seed_marks = "", ()
         previous: TurnJournal | None = None
         if journal is not None:
             requested_reason = (requested or {}).get("reason")
@@ -1732,6 +1865,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
                 # The app died mid-turn: the partial answer never reached the
                 # checkpoint, so carry it into this turn's transcript.
                 seed_text = journal.assistant_text
+                seed_marks = as_marks(journal.assistant_marks, len(seed_text))
             logger.info(
                 "Resuming unfinished chat turn (root_turn_id=%s, reason=%s, attempt=%s, tools=%s)",
                 journal.root_turn_id,
@@ -1759,7 +1893,12 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
         run = _TurnRun(agent, writer, original, journal=journal, store=store if thread_id else None)
         run.state_len = len(messages)
         if seed_text:
-            run.additions.append(AIMessage(content=seed_text))
+            run.additions.append(
+                AIMessage(
+                    content=seed_text,
+                    additional_kwargs={MARKS_KEY: plain_marks(seed_marks)} if seed_marks else {},
+                )
+            )
         now = _agent_view(
             Provider.COPPERPILOT,
             {"model": getattr(agent, "model", None), "effort": agent.effort.value},
@@ -1836,7 +1975,7 @@ async def create_copper_graph(agent: CopperPilotAgent) -> Any:
     graph.add_edge(START, "copper_pilot")
     graph.add_edge("copper_pilot", END)
     compiled = graph.compile(checkpointer=checkpointer)
-    runtime = CopperGraphRuntime(compiled, checkpointer_context, agent)
+    runtime = CopperGraphRuntime(compiled, checkpointer_context, agent, unread)
     sessions = getattr(agent, "agent_sessions", None)
     owns_sessions = sessions is None
     if owns_sessions:

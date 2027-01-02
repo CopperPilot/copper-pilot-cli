@@ -18,12 +18,12 @@ from urllib.parse import urlparse, urlunparse
 
 import certifi
 import httpx
-from markdownify import markdownify
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from copper_pilot_cli._version import __version__
+from copper_pilot_cli.hosted_text import HostedText, Mark, clean, to_markdown
 from copper_pilot_cli.tool_batch import (
     PARALLEL_TOOL_REQUESTS_CAPABILITY,
     parallel_tools_enabled,
@@ -61,7 +61,6 @@ TOOL_REQUEST_FIELDS = ("tool_request", "tool_requests")
 MAX_STATUS_BYTES = 16 * 1024
 # The answer itself can be long (a validate review's findings JSON easily
 # passes 16 KB) and the hosted side may send it as one frame.
-MAX_RESPONSE_TEXT_BYTES = 1024 * 1024
 IDLE_FRAME_TIMEOUT_ENV = "COPPER_PILOT_IDLE_TIMEOUT_SECONDS"
 # Longer than the hosted service's 300 s hard quiet timeout, so the server
 # always reports a stalled turn before the client gives up on it.
@@ -437,10 +436,13 @@ class CopperEvent:
     turn_id: str | None = None
     sequence: int | None = None
     resume_attempt: int | None = None
+    # Where a hosted text or status has status lines and the output of the service's tools.
+    marks: tuple[Mark, ...] = ()
+    # A status from the response as it is written: the text that follows holds it again.
+    preview: bool = False
 
 
 _DATA_URI = re.compile(r"data:([^;,]+)?(?:;[^,]*)?,([A-Za-z0-9+/=\\s]+)")
-_TERMINAL_ESCAPE = re.compile(r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 def _strip_data_uris(text: str) -> str:
@@ -585,20 +587,8 @@ def websocket_url(base_url: str, *, agentic: bool = True) -> str:
 
 def sanitize_status(value: str, limit: int = MAX_STATUS_BYTES) -> str:
     """Convert hosted status HTML to bounded terminal-safe plain markdown."""
-    safe = re.sub(
-        r"<(?:script|style)\b[^>]*>[\s\S]*?</(?:script|style)>",
-        "",
-        value,
-        flags=re.IGNORECASE,
-    )
-    text = (
-        markdownify(safe, escape_underscores=False).strip()
-        if re.search(r"</?[A-Za-z][^>]*>", safe)
-        else safe.strip()
-    )
-    text = _TERMINAL_ESCAPE.sub("", text)
-    text = "".join(character for character in text if character in "\n\t" or ord(character) >= 32)
-    return _truncate_utf8(text, limit)
+    tags = re.search(r"</?[A-Za-z][^>]*>", value)
+    return _truncate_utf8(to_markdown(value) if tags else clean(value).strip(), limit)
 
 
 def usage_reset_time(frame: dict[str, Any]) -> str | None:
@@ -847,6 +837,45 @@ class HostedChatClient:
         request: ChatRequest,
         tool_handler: ToolHandler,
     ) -> AsyncGenerator[CopperEvent, None]:
+        """One attempt. However it ends, text that was held back comes first.
+
+        The answer waits for the end of a Markdown block; a turn may end before that: with a
+        final, an error, a lost connection or a stop. A reader that is cancelled still gets
+        that text, and the cancellation when it asks for more.
+        """
+        answer, preview = HostedText(), HostedText(block_bytes=MAX_STATUS_BYTES)
+        answered = False
+
+        def held_back() -> list[CopperEvent]:
+            text, marks = answer.feed("", final=True)
+            if text:
+                return [CopperEvent(EventKind.TEXT, text, marks=marks, turn_id=request.turn_id)]
+            # As long as there is no answer, its preview is all that is shown of it.
+            text, marks = ("", ()) if answered else preview.feed("", final=True)
+            return [_preview(text, marks, turn_id=request.turn_id)] if text else []
+
+        async with aclosing(self._frames(request, tool_handler, answer, preview)) as events:
+            try:
+                async for event in events:
+                    if event.kind in {EventKind.FINAL, EventKind.ERROR}:
+                        for held in held_back():
+                            yield held
+                    answered = answered or event.kind is EventKind.TEXT
+                    yield event
+            except GeneratorExit:  # no one reads any more
+                raise
+            except BaseException:
+                for held in held_back():
+                    yield held
+                raise
+
+    async def _frames(
+        self,
+        request: ChatRequest,
+        tool_handler: ToolHandler,
+        answer: HostedText,
+        preview: HostedText,
+    ) -> AsyncGenerator[CopperEvent, None]:
         """Stream normalized events and fulfill local tool requests.
 
         A reader task drains the socket into ``inbox`` for the whole turn, so
@@ -1043,12 +1072,11 @@ class HostedChatClient:
                         "sequence": response.sequence,
                         "resume_attempt": response.resume_attempt,
                     }
-                    if response.response and not _echoes_resumable_error(frame_type, response):
-                        yield CopperEvent(
-                            EventKind.TEXT,
-                            sanitize_status(response.response, MAX_RESPONSE_TEXT_BYTES),
-                            **metadata,
-                        )
+                    echo = _echoes_resumable_error(frame_type, response)
+                    last = frame_type == "final" or response.is_final
+                    text, marks = answer.feed("" if echo else response.response or "", final=last)
+                    if text:
+                        yield CopperEvent(EventKind.TEXT, text, marks=marks, **metadata)
                     if response.reasoning_update:
                         yield CopperEvent(
                             EventKind.REASONING,
@@ -1059,9 +1087,9 @@ class HostedChatClient:
                             **metadata,
                         )
                     if response.status_update:
-                        yield CopperEvent(
-                            EventKind.STATUS, sanitize_status(response.status_update), **metadata
-                        )
+                        text, marks = preview.feed(response.status_update)
+                        if text:
+                            yield _preview(text, marks, **metadata)
                     hold = capacity_hold_seconds(response.status_event)
                     if hold != capacity_hold:
                         if hold:
@@ -1114,7 +1142,7 @@ class HostedChatClient:
                             await batch.aclose()
                         if closed is not None:
                             break
-                    if frame_type == "final" or response.is_final:
+                    if last:
                         # The server finals after every result; flush lanes first.
                         await settle_lanes()
                         while not lane_done.empty():
@@ -1198,6 +1226,12 @@ class HostedChatClient:
 
 
 _MAX_BUFFERED_FRAMES = 1_000
+
+
+def _preview(text: str, marks: tuple[Mark, ...], **metadata: Any) -> CopperEvent:
+    if not marks:
+        text = _truncate_utf8(text, MAX_STATUS_BYTES)
+    return CopperEvent(EventKind.STATUS, text, marks=marks, preview=True, **metadata)
 
 
 def _http_error(response: httpx.Response, feature: str) -> ProtocolError:

@@ -427,7 +427,7 @@ async def test_hosted_stream_correlates_tool_result(monkeypatch) -> None:
                     {
                         "type": "final",
                         "chat_response": {
-                            "response": "<b>Done</b>",
+                            "response": "<b>*Done*</b>",
                             "is_final": True,
                             "query": "must not be echoed",
                             "initial_file_tree": "x" * 100_000,
@@ -482,7 +482,7 @@ async def test_hosted_stream_correlates_tool_result(monkeypatch) -> None:
     assert socket.sent[1]["tool_call_id"] == "call-1"
     assert isinstance(connect_options["ssl"], ssl.SSLContext)
     assert connect_options["additional_headers"]["User-Agent"] == (f"CopperPilot CLI/{__version__}")
-    assert events[-2].data == "**Done**"
+    assert events[-2].data == "<b>*Done*</b>"
     assert "query" not in events[-1].data
     assert "initial_file_tree" not in events[-1].data
 

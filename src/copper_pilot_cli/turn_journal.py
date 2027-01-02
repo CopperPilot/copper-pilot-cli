@@ -28,11 +28,13 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from copper_pilot_cli.copper_config import atomic_write_text, paths
+from copper_pilot_cli.hosted_text import Mark, as_marks, plain_marks, shifted, shorten_panels
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +175,8 @@ class TurnJournal:
     attempt: int = 0
     reason: str | None = None
     assistant_text: str = ""
+    # Where tool output is in it (``hosted_text``); only for the saved chat.
+    assistant_marks: list[Any] = field(default_factory=list)
     tool_events: list[dict[str, Any]] = field(default_factory=list)
     subagents: list[dict[str, Any]] = field(default_factory=list)
     status: str = STATUS_RUNNING
@@ -198,8 +202,12 @@ class TurnJournal:
 
     # ------------------------------------------------------------ recording
 
-    def record_text(self, text: str) -> None:
-        self.assistant_text = _clip_tail(self.assistant_text + text, MAX_ASSISTANT_TEXT_BYTES)
+    def record_text(self, text: str, marks: Sequence[Mark] = ()) -> None:
+        before = self.assistant_text
+        found = as_marks(self.assistant_marks, len(before)) + shifted(marks, len(before))
+        text, found = shorten_panels(before + text, found, MAX_ASSISTANT_TEXT_BYTES)
+        self.assistant_text = _clip_tail(text, MAX_ASSISTANT_TEXT_BYTES)
+        self.assistant_marks = plain_marks(shifted(found, len(self.assistant_text) - len(text)))
         self.updated_at = time.time()
 
     def drop_trailing_text(self, text: str) -> None:

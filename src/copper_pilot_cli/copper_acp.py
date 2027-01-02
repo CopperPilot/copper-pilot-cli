@@ -15,7 +15,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -87,6 +87,7 @@ from copper_pilot_cli.acp_events import (
     EVENTS_FEATURE,
     PlanRefused,
     accepted_plan,
+    answer_preview,
     background_event,
     capacity_status,
     event_update,
@@ -182,6 +183,7 @@ from copper_pilot_cli.copper_graph import (
     create_copper_graph,
     headless_resume_policy,
     load_unfinished_turn,
+    read_turn,
 )
 from copper_pilot_cli.copper_models import (
     AUTO_MODEL,
@@ -220,6 +222,14 @@ from copper_pilot_cli.copper_workspace import (
     canonical_workspace,
     discover_workspace,
     remember_workspace,
+)
+from copper_pilot_cli.hosted_text import (
+    Mark,
+    answer_of,
+    as_marks,
+    message_marks,
+    panels,
+    status_lines,
 )
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.pinned_files import create_file
@@ -371,6 +381,8 @@ class AcpSession:
     runtime: Any = None
     cancelled: bool = False
     subagents: dict[str, SubagentStatus] = field(default_factory=dict)
+    # The panels of this turn that the client has.
+    panels: dict[str, tuple[str, str]] = field(default_factory=dict)
     tool_paths: dict[str, str] = field(default_factory=dict)
     last_usage: dict[str, Any] | None = None
     # CopperPilot tokens billed for this prompt (its hosted final usage reports, summed)
@@ -670,6 +682,22 @@ def _tool_result_payload(result: Any) -> tuple[str, bool, Any]:
     if len(text) > _MAX_TOOL_OUTPUT_CHARS:
         text = text[:_MAX_TOOL_OUTPUT_CHARS] + "\n[truncated]"
     return text, is_error, acp_raw(result)
+
+
+def panel_update(identifier: str, title: str, output: str) -> Any:
+    """The output of a tool that ran at CopperPilot: a finished tool call of its own."""
+    if len(output) > _MAX_TOOL_OUTPUT_CHARS:
+        output = output[:_MAX_TOOL_OUTPUT_CHARS]
+        # The output is often one code block: what follows must not become part of it.
+        fence = "\n```" if output.count("```") % 2 else ""
+        output = f"{output}{fence}\n[truncated]"
+    return start_tool_call(
+        f"panel-{identifier}",
+        title[:_MAX_AGENT_TITLE_CHARS],
+        kind="other",
+        status="completed",
+        content=[tool_content(text_block(output))] if output else None,
+    )
 
 
 def available_commands() -> list[AvailableCommand]:
@@ -1911,6 +1939,7 @@ class CopperAcpAgent:
             return PromptResponse(stop_reason="cancelled")
         attachments = save_attachments(images, session.workspace)
         session.subagents = {}
+        session.panels = {}
         session.tool_paths = {}
         session.failure = None
         session.unfinished = False
@@ -2088,11 +2117,12 @@ class CopperAcpAgent:
             session.skill = skill
             if skill is not None:
                 await self._use_skill(agent, session, credential, skill)
-            async for item in runtime.astream(values, config):
-                _namespace, stream_mode, data = item
-                if stream_mode != "custom" or not isinstance(data, dict):
-                    continue
-                failure = await self._emit(session, data) or failure
+
+            async def show(event: dict[str, Any]) -> None:
+                nonlocal failure
+                failure = await self._emit(session, event) or failure
+
+            await read_turn(runtime.astream(values, config), show)
             state = await runtime.aget_state(config)
         values = getattr(state, "values", None) or {}
         await self._send_stored_usage(session, values)
@@ -2430,6 +2460,19 @@ class CopperAcpAgent:
         update = event_update(event) if self._opted_in(EVENTS_FEATURE) else text
         await self.conn.session_update(session_id=session.session_id, update=update)
 
+    async def _send_panels(self, session: AcpSession, text: str, marks: Sequence[Mark]) -> None:
+        """New ones, and those that are not what the preview said."""
+        for key, title, output in panels(text, marks):
+            shown = (title, output[: _MAX_TOOL_OUTPUT_CHARS + 1])
+            known = session.panels.get(key)
+            if known == shown:
+                continue
+            session.panels[key] = shown
+            update = panel_update(key, title, output)
+            if known is not None:
+                update = update_tool_call(update.tool_call_id, title=title, content=update.content)
+            await self.conn.session_update(session_id=session.session_id, update=update)
+
     async def _send_todos(self, session: AcpSession, entries: list[PlanEntry], source: str) -> None:
         update = update_plan(entries)
         session.todos_from = source if entries else None
@@ -2467,18 +2510,32 @@ class CopperAcpAgent:
         send = self.conn.session_update
         session_id = session.session_id
         if kind == EventKind.TEXT.value:
-            if payload:
-                await send(session_id=session_id, update=update_agent_message_text(str(payload)))
+            text = str(payload or "")
+            marks = as_marks(event.get("marks"), len(text))
+            await self._send_panels(session, text, marks)
+            text = answer_of(text, marks)
+            if text:
+                await send(session_id=session_id, update=update_agent_message_text(text))
         elif kind == EventKind.REASONING.value:
             if payload:
                 await send(session_id=session_id, update=update_agent_thought_text(str(payload)))
         elif kind == EventKind.STATUS.value:
-            if payload:
-                waiting = event.get("title") == "waiting_for_heartbeat"
+            text = str(payload or "")
+            marks = as_marks(event.get("marks"), len(text))
+            await self._send_panels(session, text, marks)
+            waiting = event.get("title") == "waiting_for_heartbeat"
+            rest = answer_of(text, marks)
+            preview = bool(event.get("preview"))
+            for line in [*status_lines(text, marks), *([] if preview else [rest])]:
+                if line:
+                    await self._send_status(
+                        session,
+                        status("reconnecting" if waiting else "working", line),
+                        update_agent_thought_text(line),
+                    )
+            if preview and rest:
                 await self._send_status(
-                    session,
-                    status("reconnecting" if waiting else "working", str(payload)),
-                    update_agent_thought_text(str(payload)),
+                    session, answer_preview(rest), update_agent_thought_text(rest)
                 )
         elif kind == EventKind.STATUS_EVENT.value and isinstance(payload, dict):
             if payload.get("kind") == CONTEXT_USAGE_KIND:
@@ -2983,6 +3040,9 @@ def replay_updates(messages: list[Any], handoffs: list[dict[str, Any]] | None = 
                 if here is not None and move.get("message_id") == here
             ]
         elif kind == "ai":
+            marks = message_marks(message)
+            updates += [panel_update(*panel) for panel in panels(text, marks)]
+            text = answer_of(text, marks)
             if text:
                 updates.append(update_agent_message_text(text))
             for call in getattr(message, "tool_calls", None) or []:

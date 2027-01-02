@@ -25,6 +25,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 
 from copper_pilot_cli.agents.private_text import scrub_result_text
 from copper_pilot_cli.copper_status_events import COPPER_CONTEXT_KEY
+from copper_pilot_cli.hosted_text import answer_of, message_marks
 
 DEFAULT_HANDOFF_TOKEN_CAP = 16_000
 HANDOFF_BYTE_CAP = 64_000
@@ -116,6 +117,8 @@ def historical_messages(
                 items.append(HistoricalMessage("user", text, item_id, "user_message"))
         elif isinstance(message, AIMessage):
             text = _text(message.content).strip()
+            if prose_only:
+                text = answer_of(_text(message.content), message_marks(message)).strip()
             hidden = message.additional_kwargs.get(COPPER_CONTEXT_KEY)
             if not prose_only and isinstance(hidden, str) and hidden.strip():
                 text = f"{text}\n{hidden.strip()}".strip()
