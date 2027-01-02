@@ -157,12 +157,14 @@ def test_a_panel_ends_with_its_own_details(end: str) -> None:
 
 def test_a_small_place_shows_the_answer_rather_than_the_panels() -> None:
     source = "".join(panel(f"T{n}", "x" * 3_000) for n in range(100)) + LINE + "Use <b>U1</b>."
-    for plain in (False, True):
-        place = GrowingText(64 * 1024, plain=plain)
+    for copied in (False, True):
+        place = GrowingText(64 * 1024, copied=copied)
         place.add("Before. ")
         shown = place.add(*render(source))
         assert "Before. " in shown and "Use **U1**." in shown
-        assert len(shown) <= 66_000 and ("shortened" in shown) is not plain
+        assert len(shown) <= 66_000 and ("shortened" in shown) is not copied
+        row = place.add(*render("| a<br>b |"))
+        assert row.partition("[tool")[0].rstrip().endswith("| a<br>b |" if copied else "| a b |")
     assert GrowingText(10).add("x" * 30) == "x" * 11
 
 
