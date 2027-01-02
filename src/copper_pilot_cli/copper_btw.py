@@ -293,7 +293,7 @@ async def run_side_question(
             async for event in client.stream(request, deny):
                 if event.kind is not EventKind.TEXT or truncated:
                     continue
-                piece = as_shown(str(event.data), event.marks)
+                piece = as_shown(str(event.data), event.marks, answer_only=True)
                 room = MAX_ANSWER_CHARS - kept
                 if len(piece) > room:
                     piece = piece[:room]

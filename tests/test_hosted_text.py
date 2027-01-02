@@ -27,7 +27,6 @@ from copper_pilot_cli.copper_graph import create_copper_graph
 from copper_pilot_cli.copper_main import json_event
 from copper_pilot_cli.copper_protocol import HostedChatClient, sanitize_status
 from copper_pilot_cli.hosted_text import (
-    GrowingText,
     HostedText,
     Mark,
     answer_of,
@@ -167,19 +166,6 @@ def test_a_panel_ends_with_its_own_details(end: str) -> None:
     assert answer_of(text, marks) == "Yes."
     text, marks = render(panel("Odd", "a <details> b") + "Yes.")
     assert answer_of(text, marks) == "Yes."
-
-
-def test_a_small_place_shows_the_answer_rather_than_the_panels() -> None:
-    source = "".join(panel(f"T{n}", "x" * 3_000) for n in range(100)) + LINE + "Use <b>U1</b>."
-    for copied in (False, True):
-        place = GrowingText(64 * 1024, copied=copied)
-        place.add("Before. ")
-        shown = place.add(*render(source))
-        assert "Before. " in shown and "Use **U1**." in shown
-        assert len(shown) <= 66_000 and ("shortened" in shown) is not copied
-        row = place.add(*render("\n\n|x|\n|-|\n| a<br>b |"))
-        assert row.partition("[tool")[0].rstrip().endswith("| a<br>b |" if copied else "| a b |")
-    assert GrowingText(10).add("x" * 30) == "x" * 11
 
 
 @pytest.mark.parametrize("fence", ["```", "~~~~"])

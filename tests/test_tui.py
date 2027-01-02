@@ -203,7 +203,7 @@ async def test_real_composer_submission_streams_without_app_state_collision(tmp_
 
 
 @pytest.mark.asyncio
-async def test_the_answer_is_shown_and_copied_behind_a_huge_panel(tmp_path) -> None:
+async def test_the_answer_is_shown_and_copied_without_a_huge_panel(tmp_path) -> None:
     panel = (
         "<details class='tool-call'><summary class='tool-call' style='font-size: 0.8em; "
         f"color: grey;'>Nets</summary>\n{'x' * 200_000}</details>\n"
@@ -231,10 +231,11 @@ async def test_the_answer_is_shown_and_copied_behind_a_huge_panel(tmp_path) -> N
             await _wait_until(pilot, lambda: app._last_assistant_content)  # noqa: B023
             shown = [item.content for item in app.query(AssistantMessage) if "U1" in item.content]
             copied = app._last_assistant_content
-        assert len(shown) == 1 and shown[0].startswith("Nets\n\nxxx")
-        assert "**U1**  \n" in shown[0] and "| 7 < 8 |" in shown[0]
-        assert shown[0].endswith("[tool output shortened]")
-        assert copied.endswith("| 7 < 8 |") and len(copied) < 10_000
+            (tool,) = app.query(ToolCallMessage)
+            assert tool._label() == "Nets" and tool.output.startswith("xxx")
+        assert len(shown) == 1 and shown[0].startswith("**U1**  \n")
+        assert "| 7 < 8 |" in shown[0]
+        assert copied.startswith("**U1**  \n") and copied.endswith("| 7 < 8 |")
 
 
 @pytest.mark.asyncio

@@ -114,7 +114,15 @@ from copper_pilot_cli.copper_status_events import (
     format_subagent_transcript,
     normalize_subagent_status,
 )
-from copper_pilot_cli.hosted_text import MARKS_KEY, Mark, as_marks, plain_marks, shifted
+from copper_pilot_cli.hosted_text import (
+    MARKS_KEY,
+    PANELS_KEY,
+    Mark,
+    as_marks,
+    panels,
+    plain_marks,
+    shifted,
+)
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     chat_lease,
@@ -617,6 +625,9 @@ class _TurnRun:
         self.text_marks: dict[int, tuple[Mark, ...]] = {}
         # How often each panel came in this attempt, in the preview and in the response.
         self.panels: Counter[tuple[str, str]] = Counter()
+        # Those since the last message, by their id, in the order they came. None: it is in
+        # the response.
+        self.came: dict[str, tuple[str, str, str] | None] = {}
         self.pending_tools: dict[str, str] = {}
         self.completed_tools: list[str] = []
         self.subagents: dict[str, SubagentStatus] = {}
@@ -832,7 +843,12 @@ class _TurnRun:
         )
 
     def _track(self, event: CopperEvent) -> None:
-        if event.kind is EventKind.TEXT:
+        if event.preview:
+            for item in panels(event.data, event.marks):
+                if self.came.get(item[0], item) is not None:
+                    self.came[item[0]] = item
+        elif event.kind is EventKind.TEXT:
+            self.came |= {mark.key: None for mark in event.marks if mark.title is not None}
             if event.marks:
                 self.text_marks[len(self.text)] = event.marks
             self.text.append(str(event.data))
@@ -896,7 +912,7 @@ class _TurnRun:
                     AIMessage(
                         content="".join(self.text),
                         tool_calls=[call],
-                        additional_kwargs=self._marks_kwargs(),
+                        additional_kwargs=self._marks_kwargs() | self._panels_kwargs(),
                     )
                 )
             self.text.clear()
@@ -922,6 +938,13 @@ class _TurnRun:
             found += shifted(self.text_marks.get(index, ()), at)
             at += len(part)
         return {MARKS_KEY: plain_marks(found)} if found else {}
+
+    def _panels_kwargs(self) -> dict[str, Any]:
+        """Panels a client showed before this message, to show them again; not for the model."""
+        came, self.came = self.came, {}
+        if not any(came.values()):
+            return {}
+        return {PANELS_KEY: [list(item or (key,)) for key, item in came.items()]}
 
     async def _new_events(self, payload: dict[str, Any]) -> AsyncGenerator[CopperEvent]:
         """The attempt's events, without the saved text a resumed response may begin with."""
@@ -1508,13 +1531,15 @@ class _TurnRun:
         elif self.cancelled:
             context_parts.append(CANCELLED_CONTEXT)
         hidden_context = "\n".join(context_parts)
-        if self.text or not self.additions or hidden_context:
+        kept = self._panels_kwargs()
+        if self.text or not self.additions or hidden_context or kept:
             self.additions.append(
                 AIMessage(
                     content="".join(self.text),
                     additional_kwargs=(
                         ({COPPER_CONTEXT_KEY: hidden_context} if hidden_context else {})
                         | self._marks_kwargs()
+                        | kept
                     ),
                 )
             )

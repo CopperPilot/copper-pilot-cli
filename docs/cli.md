@@ -66,11 +66,21 @@ Each streamed `--json` line is one event:
  "resume_attempt": 0, "ts": 1793500000.123, "sequence": 12}
 ```
 
-`type`, `data` and `title` are unchanged from earlier releases. `turn_id` is the
+`type` and `title` are unchanged from earlier releases, and so is `data`, except in
+`text` lines (see below). `turn_id` is the
 hosted attempt, `root_turn_id` the logical turn (the id of its first attempt),
 `resume_attempt` the client's resume count (0 for the original attempt) and
 `ts` epoch seconds. `sequence` and `server_resume_attempt` (the hosted
 service's own retry counter) appear when the hosted frame carried them.
+The `data` of a `text` line is the answer. CopperPilot's own tools (component data,
+ERC and DRC reports) send their output in the same text; it is in `panels` of that
+line instead, a list of `{"id", "title", "output"}`, and the line has no `panels` if
+there is none. Up to 1.0.10 that output was part of `data`, and of the message in the
+`--no-stream` document: a script that looked for it there now reads `panels`, and one
+that only wants the answer no longer has to cut it out.
+Without `--json`, the titles are printed in place of the output. `--quiet` leaves them
+out, and `--no-stream` has them only when there is no answer. The terminal app shows
+each one as a tool call.
 `resume` events report each resume:
 `{"attempt", "reason", "delay_s", "will_retry", "root_turn_id", "previous_turn_id",
 "error_type", "error_message", "manual_resume"}`.

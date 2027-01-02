@@ -45,7 +45,7 @@ from copper_pilot_cli.copper_config import paths
 from copper_pilot_cli.copper_preferences import last_tip_index, save_last_tip_index, tips_enabled
 from copper_pilot_cli.copper_theme import ascii_mode, color_mode_for_app, glyph
 from copper_pilot_cli.copper_tools import ApprovalRequest, canonical_tool_name
-from copper_pilot_cli.hosted_text import GrowingText, Mark
+from copper_pilot_cli.hosted_text import Mark, as_shown
 from copper_pilot_cli.sessions import ThreadInfo, list_threads
 
 MAX_WIDGET_TEXT = 64 * 1024
@@ -722,8 +722,8 @@ class AssistantMessage(Vertical):
 
     def __init__(self, content: str = "", marks: Sequence[Mark] = ()) -> None:
         super().__init__()
-        self._source = GrowingText(MAX_WIDGET_TEXT)
-        self.content = bounded_widget_text(self._source.add(content, marks))
+        self._source = ""
+        self.content = self._add(content, marks)
         self._rendered_content = self.content
         self._flush_timer: Timer | None = None
         self._flush_lock = asyncio.Lock()
@@ -731,8 +731,14 @@ class AssistantMessage(Vertical):
     def compose(self) -> ComposeResult:
         yield Markdown(self.content)
 
+    def _add(self, text: str, marks: Sequence[Mark]) -> str:
+        """The answer alone: the output of tools has its own place."""
+        self._source += as_shown(text, marks, answer_only=True)
+        self._source = self._source[: MAX_WIDGET_TEXT + 1]
+        return bounded_widget_text(self._source)
+
     async def append_content(self, text: str, marks: Sequence[Mark] = ()) -> None:
-        self.content = bounded_widget_text(self._source.add(text, marks))
+        self.content = self._add(text, marks)
         if self._flush_timer is None:
             self._flush_timer = self.set_timer(0.05, self._flush)
 
@@ -815,6 +821,8 @@ def _tool_label(tool_name: str, args: dict[str, Any]) -> str:
         return "Ask user"
     if name == "task":
         return str(args.get("description") or args.get("task") or "Survey")
+    if name == HOSTED_TOOL:
+        return str(args.get("title") or "Tool")
     return tool_name
 
 
@@ -836,6 +844,8 @@ def _compact_command(command: str, limit: int = 120) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
+# A tool that ran at CopperPilot: all that comes of it is a title and its output.
+HOSTED_TOOL = "hosted_tool"
 _TOOL_ACTIVITY = {
     "execute": ("Running", "Ran", "shell command"),
     "read_file": ("Reading", "Read", "file"),

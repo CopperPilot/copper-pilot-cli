@@ -9,7 +9,7 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -155,6 +155,7 @@ from copper_pilot_cli.copper_update import (
     notice_message,
 )
 from copper_pilot_cli.copper_widgets import (
+    HOSTED_TOOL,
     MAX_WIDGET_TEXT,
     ApprovalDecision,
     ApprovalMenu,
@@ -178,11 +179,13 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.hosted_text import (
-    GrowingText,
     Mark,
+    as_shown,
     event_as_shown,
     event_marks,
     message_marks,
+    message_panels,
+    panels,
 )
 from copper_pilot_cli.media_utils import get_clipboard_image
 from copper_pilot_cli.sessions import generate_thread_id
@@ -324,7 +327,6 @@ class CopperPilotApp(App[None]):
         self._cancel_requested = False
         self._assistant: AssistantMessage | None = None
         self._last_assistant_content = ""
-        self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
         self._reasoning: ReasoningMessage | None = None
         self._tools: dict[str, ToolCallMessage] = {}
         self._subagent_tools: dict[str, ToolCallMessage] = {}
@@ -509,12 +511,14 @@ class CopperPilotApp(App[None]):
                     else:
                         tool.set_success(str(message.content))
             elif isinstance(message, AIMessage):
-                if message.content:
-                    self._finalize_work_run()
+                shown = message_panels(message)
+                if message.content or shown:
                     marks = message_marks(message)
-                    self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
-                    self._keep_answer(str(message.content), marks)
-                    await self._mount(AssistantMessage(str(message.content), marks))
+                    await self._show_panels(shown, timed=False)
+                    if message.content:
+                        self._finalize_work_run()
+                    if self._keep_answer(str(message.content), marks, before=""):
+                        await self._mount(AssistantMessage(str(message.content), marks))
                 for call in message.tool_calls:
                     arguments = call.get("args")
                     tool = ToolCallMessage(
@@ -935,9 +939,27 @@ class CopperPilotApp(App[None]):
         if loading.is_mounted:
             await loading.remove()
 
-    def _keep_answer(self, text: str, marks: Sequence[Mark]) -> None:
+    def _keep_answer(self, text: str, marks: Sequence[Mark], *, before: str | None = None) -> str:
         """For the clipboard and for side questions."""
-        self._last_assistant_content = self._answer.add(text, marks)[:MAX_WIDGET_TEXT]
+        before = self._last_assistant_content if before is None else before
+        answer = as_shown(text, marks, plain=True, row_breaks=True, answer_only=True)
+        self._last_assistant_content = (before + answer)[:MAX_WIDGET_TEXT]
+        return self._last_assistant_content
+
+    async def _show_panels(
+        self, found: Iterable[tuple[str, str, str]], *, timed: bool = True
+    ) -> None:
+        """The output of tools that ran at CopperPilot, each like any other tool call."""
+        for key, title, output in found:
+            identifier = f"panel-{key}"
+            tool = self._tools.get(identifier)
+            if tool is None:
+                tool = ToolCallMessage(HOSTED_TOOL, {"title": title})
+                self._tools[identifier] = tool
+                group = await self._ensure_tool_group(timed=timed)
+                self._tool_groups[identifier] = group
+                await group.add_tool(tool)
+            tool.set_success(output)  # the answer may have more of it than the preview
 
     async def _close_streams(self) -> None:
         if self._assistant is not None:
@@ -1031,7 +1053,6 @@ class CopperPilotApp(App[None]):
         self._turn_tool_start = len(self._tools)
         self._assistant = None
         self._last_assistant_content = ""
-        self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
         self._reasoning = None
         self._turn_error_rendered = False
         self._turn_task = asyncio.create_task(self._run_turn(value))
@@ -1048,7 +1069,6 @@ class CopperPilotApp(App[None]):
         self._turn_tool_start = len(self._tools)
         self._assistant = None
         self._last_assistant_content = ""
-        self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
         self._reasoning = None
         self._turn_error_rendered = False
         self._turn_task = asyncio.create_task(self._run_turn(None))
@@ -1182,12 +1202,14 @@ class CopperPilotApp(App[None]):
             # Any normal frame means the high-demand wait is over.
             self._stop_countdown()
         if kind == "copper.text":
+            marks = event_marks(event)
+            await self._show_panels(panels(str(data), marks))
             self._finalize_work_run()
             if self._reasoning is not None:
                 await self._reasoning.stop_stream()
                 self._reasoning = None
-            marks = event_marks(event)
-            self._keep_answer(str(data), marks)
+            if not self._keep_answer(str(data), marks):
+                return  # only the output of tools so far
             if self._assistant is None:
                 self._assistant = AssistantMessage()
                 await self._mount(self._assistant)
@@ -1234,6 +1256,8 @@ class CopperPilotApp(App[None]):
             self._assistant = None
             self._reasoning = None
         elif kind == "copper.status":
+            if self._turn_task is not None:  # of an older turn, they are in its message
+                await self._show_panels(panels(str(data), event_marks(event)))
             self._update_status(event_as_shown(event)[:120].replace("\n", " "))
         elif kind == CAPACITY_WAIT_EVENT and isinstance(data, dict):
             self._show_capacity_wait(data, str(event.get("title") or "High demand"))

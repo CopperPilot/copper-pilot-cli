@@ -76,7 +76,14 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.diagnostics import configure_diagnostics
-from copper_pilot_cli.hosted_text import event_as_shown, message_as_shown
+from copper_pilot_cli.hosted_text import (
+    event_as_shown,
+    event_for_json,
+    event_marks,
+    message_as_shown,
+    panels,
+    titles_of,
+)
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     NotEnoughSpaceError,
@@ -694,17 +701,22 @@ def json_event(data: dict[str, Any]) -> dict[str, Any]:
     A ``capacity_wait`` line (the hosted model is waiting for LLM provider
     capacity) also carries its fields (``phase``, ``model``, ``retry_in_s``,
     ``waited_s``, ``budget_s``, ``attempt``, ``message``) at the top level.
+    A ``text`` line has the answer; the output of tools that ran at CopperPilot and came with
+    it is in ``panels``.
     """
     kind = str(data.get("type") or "").removeprefix("copper.")
+    shown = event_for_json(data)
     line: dict[str, Any] = {
         "type": kind,
-        "data": event_as_shown(data) if data.get("marks") else data.get("data"),
+        "data": shown.get("data"),
         "title": data.get("title"),
         "turn_id": data.get("turn_id"),
         "root_turn_id": data.get("root_turn_id"),
         "resume_attempt": data.get("turn_attempt"),
         "ts": data.get("ts") if isinstance(data.get("ts"), (int, float)) else time.time(),
     }
+    if shown.get("panels"):
+        line["panels"] = shown["panels"]
     if data.get("sequence") is not None:
         line["sequence"] = data["sequence"]
     if data.get("resume_attempt") is not None:
@@ -726,6 +738,7 @@ async def _headless(
     config = runtime.config(thread_id, workspace)
     events: list[dict[str, Any]] = []
     subagents: dict[str, SubagentStatus] = {}
+    titled: set[str] = set()  # panels whose title was printed when the tool was done
     failed = False
     values: dict[str, Any]
     if message is None:
@@ -777,11 +790,15 @@ async def _headless(
         if args.json:
             print(json.dumps(json_event(data), default=str), flush=True)
         elif kind == EventKind.TEXT.value:
+            for key, title, _ in panels(str(payload), event_marks(data)):
+                if key not in titled and not args.quiet:
+                    console.print(f"\n{title}", style="dim", markup=False, highlight=False)
             print(event_as_shown(data), end="", flush=True)
         elif not args.quiet and kind in {
             EventKind.STATUS.value,
             EventKind.REASONING.value,
         }:
+            titled.update(key for key, _, _ in panels(str(payload), event_marks(data)))
             console.print(f"\n{event_as_shown(data)}", style="dim", markup=False, highlight=False)
         elif not args.quiet and data.get("type") == RETRY_EVENT:
             console.print(f"\n{data.get('title')}", style="yellow", markup=False, highlight=False)
@@ -857,18 +874,14 @@ async def _headless(
                 json.dumps(
                     {
                         "messages": [{"role": "assistant", "content": assistant_content}],
-                        "events": [
-                            {key: value for key, value in event.items() if key != "marks"}
-                            | {"data": event_as_shown(event)}
-                            if event.get("marks")
-                            else event
-                            for event in events
-                        ],
+                        "events": [event_for_json(event) for event in events],
                         "thread_id": thread_id,
                     }
                 )
             )
         else:
+            if messages and not assistant_content.strip() and not args.quiet:
+                assistant_content = titles_of(messages[-1])
             console.print(assistant_content, markup=False, highlight=False)
     elif not args.json:
         print()

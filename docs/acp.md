@@ -486,9 +486,10 @@ reject a plan, do nothing. The CLI does not edit the plan file.
   `tool_call`: the id starts with `panel-`, the title says what was looked up, and the content is the
   output as Markdown, at most 4,000 characters. Their output is never in a message or a thought. They
   come as soon as the tool is done; the complete answer may change one with a `tool_call_update` of the
-  same id, or bring one that is new. `session/load` sends them with the same ids, before the message of
-  their turn. Those of a turn that ended before its message are not saved. In turns saved by CLI 1.0.10
-  or older the output is still part of the message.
+  same id, or bring one that is new. `session/load` sends them with the same ids, in the order they
+  came, before the message of their turn. That includes those that only came while the turn was
+  running, for example because it failed. Those of a turn that was stopped are not saved, nor is its
+  message. In turns saved by CLI 1.0.10 or older the output is still part of the message.
 - **Billing** of a prompt is in its result under `_meta.copperpilot.usage`.
 - **Commands**: `/effort`, `/usage`, `/compact`, `/context`, `/resume`.
 

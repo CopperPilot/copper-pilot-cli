@@ -22,6 +22,7 @@ from copper_pilot_cli.copper_tools import (
     ToolRejected,
     dangerous_shell_command,
 )
+from copper_pilot_cli.hosted_text import answer_of, message_marks
 from copper_pilot_cli.validate.config import SEVERITY_RANK, CheckSpec, Finding, ValidateConfig
 from copper_pilot_cli.validate.design import SCRATCH_DIR, DesignContext, DesignIndex
 
@@ -218,7 +219,9 @@ class HostedTurnRunner:
                 raise
             state = await runtime.aget_state(config)
         messages = (getattr(state, "values", {}) or {}).get("messages", [])
-        result.text = str(messages[-1].content) if messages else ""
+        result.text = (
+            answer_of(str(messages[-1].content), message_marks(messages[-1])) if messages else ""
+        )
         return result
 
 
