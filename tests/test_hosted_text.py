@@ -332,6 +332,38 @@ def test_code_in_a_list_or_a_quote(first: str, fence: str) -> None:
     assert as_shown(text, marks, plain=True) == f"{code}\n**after** it"
 
 
+OPEN_LINE = LINE.replace("</p>", "")
+OPEN_PANEL = panel("Nets &amp; pins", "47 nets").replace("</details>", "")
+# What is not as the service writes it today: the source, its panels and the answer.
+IN_DOUBT = [
+    (panel("T", "x")[:-1] + "  \nUse **U1**.", ["T"], "Use **U1**."),
+    (panel("T", "x")[:-1] + " \t \n" + panel("B", "y") + "Yes.", ["T", "B"], "Yes."),
+    (panel("T", "x")[:-1] + " ", ["T"], ""),
+    (panel("T", "x")[:-1] + "Use U1.\nYes.", ["T"], "Use U1.\nYes."),
+    (LINE[:-1] + "  \nUse U1.", [], "Use U1."),
+    (OPEN_LINE + "Use <b>U1</b>.\n", [], "Checking *_N & /A\nUse **U1**."),
+    ("So:" + OPEN_LINE + LINE + "Yes.", [], "So:\nChecking *_N & /A\n\nYes."),
+    (OPEN_LINE + panel("T", "<p>x</p>") + "Yes.", ["T"], "Checking *_N & /A\n\nYes."),
+    (OPEN_PANEL + "Yes.", [], "Nets & pins\n\n47 nets\nYes."),
+    (OPEN_PANEL + "No.\n" + panel("T", "x") + "Yes.", ["T"], "Nets & pins\n\n47 nets\nNo.\n\nYes."),
+    (OPEN_PANEL + LINE + "Yes.", [], "Nets & pins\n\n47 nets\n\nYes."),
+    (panel("T", "x") + OPEN_PANEL.partition("</summary>")[0], ["T"], "Nets & pins"),
+    (panel("T", "a <details>x</details> b").replace("b</details>", "b\nYes."), [], None),
+]
+
+
+@pytest.mark.parametrize(("source", "titles", "answer"), IN_DOUBT)
+def test_in_doubt_it_is_the_answer(source: str, titles: list[str], answer: str | None) -> None:
+    whole = text, marks = render(source)
+    assert [title for _, title, _ in panels(text, marks)] == titles
+    shown = as_shown(text, marks, plain=True, answer_only=True)
+    assert shown.endswith("Yes.") if answer is None else shown.strip("\n") == answer
+    assert "tool-call" not in shown
+    for at in range(1, len(source)):
+        assert fed([source[:at], source[at:]]) == whole, at
+    assert fed([*source]) == whole
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_any_pieces_give_the_same_text(seed: int) -> None:
     rng = random.Random(seed)  # noqa: S311
@@ -608,3 +640,50 @@ async def test_live_is_stored_is_replayed(
     assert [title for message in stored for _, title, _ in panels(*message)] == names
     for raw in RAW:
         assert raw in answer or raw not in live.answer + live.thoughts, raw
+
+
+@pytest.mark.parametrize(
+    "source", [IN_DOUBT[0][0], IN_DOUBT[5][0], IN_DOUBT[9][0]], ids=["blanks", "line", "panel"]
+)
+async def test_an_acp_client_gets_what_was_never_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted: Any,  # noqa: F811
+    source: str,
+) -> None:
+    del hosted
+    frames: list[dict[str, Any]] = []
+
+    class Script(Socket):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            super().__init__()
+            self.frames = iter(frames)
+
+    monkeypatch.setattr("copper_pilot_cli.langchain.HostedChatClient", HostedChatClient)
+    monkeypatch.setattr("copper_pilot_cli.copper_protocol.connect", Script)
+    text, marks = render(source)
+    answer = answer_of(text, marks)
+    expected = [(title, output) for _, title, output in panels(text, marks)]
+    # Every position. Those where the parser gives out the same are one case for the agent.
+    cases = {}
+    for at in range(1, len(source)):
+        pieces = (source[:at], source[at:])
+        answers, preview = HostedText(), HostedText()
+        given = [answers.feed(pieces[0]), answers.feed(pieces[1], final=True)]
+        cases[repr([*given, *map(preview.feed, pieces)])] = pieces
+    agent = await connect(opt_in=False)
+    conn: Any = agent.conn
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    live: dict[str, tuple[Any, Any]] = {}
+    for pieces in cases.values():
+        frames[:] = [*map(status, pieces), response(pieces[0]), response(pieces[1], final=True)]
+        conn.updates.clear()
+        await agent.prompt(session, [text_block("Which pin?")])
+        turn = View().add(conn.updates)
+        assert turn.answer == answer and [*turn.panels.values()] == expected, pieces
+        live |= turn.panels
+    conn.updates.clear()
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    replayed = View().add(conn.updates)
+    assert texts(conn.updates, "agent_message_chunk") == [answer] * len(cases)
+    assert replayed.panels == live and len(live) == len(expected) * len(cases)

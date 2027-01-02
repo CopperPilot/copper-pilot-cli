@@ -3,7 +3,8 @@
 The service writes its own HTML into the same string as the answer: status lines, the
 output of its tools in panels, and pictures. Each has one exact form (``_BLOCKS``). Only
 these, outside code, are taken out and converted. All the rest is the answer and is kept as
-the agent wrote it: net names, tables, code and the HTML it may contain.
+the agent wrote it: net names, tables, code and the HTML it may contain. When in doubt, text
+is the answer: of a block that is never closed only the tags are left out.
 
 Where the answer is shown, its simple HTML (bold, italics, line breaks, links, tables) reads
 as Markdown: a ``Mark`` says which Markdown takes the place of which HTML, so that the live
@@ -108,6 +109,10 @@ _OPENING = re.compile(
     "|".join(("^" if block.begins_line else "") + re.escape(block.opening) for block in _BLOCKS),
     re.MULTILINE,
 )
+# Right after another block, or where the text begins.
+_OPENING_HERE = re.compile("|".join(re.escape(block.opening) for block in _BLOCKS))
+_LINE_ENDS = re.compile(r"[ \t]*\n")
+_TEXT_ENDS = re.compile(r"[ \t]*(?:\n|\Z)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -457,11 +462,14 @@ class HostedText:
     def _take(self, text: str, final: bool) -> int:  # noqa: FBT001
         at = 0
         while at < len(text):
-            if found := _OPENING.match(text, at):
+            if found := _OPENING_HERE.match(text, at):
                 block = next(item for item in _BLOCKS if item.opening == found[0])
                 close = self._block_end(text, at, block, final)
                 if close is None:
                     return at
+                if close == at:
+                    at = self._without_tags(text, at, block)
+                    continue
                 self._write_block(text[at:close], block)
                 at = close
                 continue
@@ -494,13 +502,22 @@ class HostedText:
         return len(text), final
 
     def _block_end(self, text: str, start: int, block: _Block, final: bool) -> int | None:  # noqa: FBT001
+        """None: not known yet. ``start``: it is never closed."""
         begin = start + len(block.opening)
         if not block.title:
-            close = text.find(block.closing, begin)
-            return close + len(block.closing) if close >= 0 else len(text) if final else None
+            found = _OPENING.search(text, begin)
+            limit = found.start() if found else len(text)
+            close = text.find(block.closing, begin, limit)
+            if close >= 0:
+                return close + len(block.closing)
+            if not found and not final:
+                return None
+            # What can be read of a picture is part of the answer anyway.
+            return start if block.begins_line else limit
         # Panels never hold another one, but may hold details of their own.
         following = text.find("\n" + block.opening, begin)
         limit = following + 1 if following >= 0 else len(text)
+        line_ends = _TEXT_ENDS if final else _LINE_ENDS
         depth, first = 1, None
         for tag in _DETAILS_TAG.finditer(text, begin, limit):
             at = tag.end()
@@ -508,16 +525,29 @@ class HostedText:
                 depth += 1
                 continue
             # A panel is closed at the end of a line: its text may have such a tag too.
-            ends_line = text.startswith("\n", at) or (final and at == len(text))
-            if ends_line and first is None:
-                first = at
-            if depth > 1:
-                depth -= 1
-            elif ends_line:
+            ends_line = line_ends.match(text, at) is not None
+            if depth == 1 and ends_line:
                 return at
+            if first is None and (depth == 1 or ends_line):
+                first = at
+            depth = max(1, depth - 1)
         if following < 0 and not final:
             return None
-        return first or limit  # the text has an opening tag too many
+        # With ``first`` the text has an opening tag too many, or something follows in the line.
+        return start if first is None else first
+
+    def _without_tags(self, text: str, start: int, block: _Block) -> int:
+        """Of a block that is never closed: where its text begins, which is the answer's."""
+        begin = start + len(block.opening)
+        self._apart = True
+        if not block.title:
+            return begin
+        found = _OPENING.search(text, begin)
+        name, tag, _ = text[begin : found.start() if found else len(text)].partition("</summary>")
+        if not tag:
+            return begin
+        self._answer(f"{' '.join(html.unescape(name).split())}\n")
+        return begin + len(name) + len(tag)
 
     # --------------------------------------------------------------- writing
 
