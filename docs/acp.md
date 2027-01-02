@@ -465,9 +465,9 @@ reject a plan, do nothing. The CLI does not edit the plan file.
   `config_option_update`, `available_commands_update`. Tool output is shortened to 4,000 characters
   and long strings in raw input and output to 2,000.
 - **The answer** is Markdown, as the agent wrote it, except for simple HTML outside code: `<b>`,
-  `<strong>`, `<i>`, `<em>`, `<br>`, `<a href>` and `<table>` come as their Markdown. A `<br>` in a row
-  of a Markdown table comes as a space. Anything else stays as it is, such as `&lt;`, other tags and
-  tags that are not closed, so the answer may still contain HTML: do not run it. It comes as
+  `<strong>`, `<i>`, `<em>`, `<br>`, `<a href>` and `<table>` come as their Markdown. Anything else
+  stays as it is: `&lt;`, a `<br>` in a row of a Markdown table, other tags and tags that are not
+  closed. So the answer may still contain HTML: do not run it. It comes as
   `agent_message_chunk` when it is complete. Before that, pieces of it come as `answer_preview`
   events, or as thoughts without the `events` opt-in, converted the same way; a piece waits until it is
   known what it is, so a table comes in one. They are only a preview: the message counts, and only the
