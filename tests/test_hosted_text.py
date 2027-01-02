@@ -69,6 +69,7 @@ MARKDOWN = [
     "Pins:\n<table><tr><th>Pin</th><th>Net</th></tr><tr><td>7</td><td>VBUS</td></tr></table>\nEnd",
     "- a\n- `<b>` and ``a ` <br>`` and <b>`<b>`\nnext</b> line",
     "1. one\n\n    <i>two</i>\n\nText\n\n    <i>code</i>\n    <br>\n",
+    "[a]: https://x?a=1\n    <b>*code*</b>\n\n- [b]: x 'Title'\n\n      <br>",
 ]
 # What is shown differs from what was written only for simple HTML outside code.
 SHOWN = {
@@ -104,6 +105,8 @@ def test_the_answer_is_kept_and_shown_as_markdown(text: str, before: str) -> Non
         ],
         ("<b>&amp;lt;</b> and &amp;lt;", "**&amp;lt;** and &amp;lt;", "**&lt;** and &lt;"),
         ('<a href="https://x?a=1&amp;b=2">hi</a>', *["[hi](https://x?a=1&b=2)"] * 2),
+        ("[^1]: Note\n    <b>x</b>", *["[^1]: Note\n    **x**"] * 2),
+        ("R1\n[a]: https://x\n    <b>x</b>", *["R1\n[a]: https://x\n    **x**"] * 2),
         ("<strong>a</strong> <em>b</em> <i>c</i>", "**a** *b* *c*", "**a** *b* *c*"),
         ("one<br>\ntwo<br/><br />three<br>", "one  \ntwo  \n  \nthree", "one  \ntwo  \n  \nthree"),
         (
@@ -128,6 +131,8 @@ def test_simple_html_outside_code(source: str, rendered: str, printed: str) -> N
         "<table>\n```html\n<table><tr><td>1</td></tr></table>\n```\n</table>",
         "<pre><b>x</b>\n\n<br></pre> <code><b>y</b></code>",
         "<table><tr>" + "<td colspan=1000></td>" * 50 + "</tr></table>",
+        "[a]: https://x?a=1&b=2\n    <b>x</b>",
+        "- [a]: https://x 'Title'\n\n      <b>x</b>\n  [b]: x\n      <br>",
         "<table>" * 5_000 + "<tr><td>x" + "</table>" * 5_000,
     ],
 )
