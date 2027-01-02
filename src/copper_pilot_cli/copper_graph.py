@@ -654,10 +654,7 @@ class _TurnRun:
             payload["resume"] = resume
         if continuation:
             payload["continuation"] = True
-        self.panels.clear()
-        async for raw in self.agent.astream_events_raw(payload):
-            event = self._with_panel_ids(raw)
-            self.observed = True
+        async for event in self._new_events(payload):
             if event.kind in _PROGRESS_KINDS:
                 self._reset_busy_budget()
             if event.kind is EventKind.STATUS_EVENT and _is_capacity_wait(event.data):
@@ -871,6 +868,34 @@ class _TurnRun:
             found += shifted(self.text_marks.get(index, ()), at)
             at += len(part)
         return {MARKS_KEY: plain_marks(found)} if found else {}
+
+    async def _new_events(self, payload: dict[str, Any]) -> AsyncGenerator[CopperEvent]:
+        """The attempt's events, without the saved text a resumed response may begin with."""
+        self.panels.clear()
+        left = str((payload.get("resume") or {}).get("assistant_text") or "")
+        held: list[CopperEvent] = []  # the repetition so far, if it is one
+        async for raw in self.agent.astream_events_raw(payload):
+            self.observed = True
+            event = self._with_panel_ids(raw)
+            text = str(event.data) if event.kind is EventKind.TEXT else ""
+            if left and text and len(text) < len(left) and left.startswith(text):
+                held.append(event)
+                left = left[len(text) :]
+                continue
+            if left and text.startswith(left):
+                held.clear()
+                event = replace(
+                    event, data=text[len(left) :], marks=shifted(event.marks, -len(left))
+                )
+                left = ""
+                if not event.data:
+                    continue
+            if text or event.kind in {EventKind.TOOL_REQUEST, EventKind.FINAL, EventKind.ERROR}:
+                left = ""
+                for earlier in held:
+                    yield earlier
+                held.clear()
+            yield event
 
     def _with_panel_ids(self, event: CopperEvent) -> CopperEvent:
         """The same panel has the same id in the preview, the response and the saved chat."""
