@@ -409,7 +409,8 @@ Antigravity or a custom ACP agent, with that agent's model and effort. It can al
 installed and how far each one's actions can be held back ([providers](acp.md#providers)).
 
 It can list CopperPilot's skills and the project's own, and use one for a turn
-([skills](acp.md#skills)).
+([skills](acp.md#skills)). Progress, background commands, proposed plans and agent switches can come as
+structured events instead of text ([events](acp.md#events)).
 
 | ACP feature | CopperPilot behavior |
 |-------------|----------------------|

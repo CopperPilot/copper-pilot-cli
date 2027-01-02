@@ -25,7 +25,8 @@ The agent advertises what it supports in `initialize`:
     "privacy": {"version": 1, "agentUsageReports": true},
     "sessions": {"version": 1},
     "providers": {"version": 1},
-    "skills": {"version": 1}
+    "skills": {"version": 1},
+    "events": {"version": 1}
   }}
 }}
 ```
@@ -34,7 +35,7 @@ Features that change what an existing client sees wait until the client asks for
 
 ```json
 {"clientCapabilities": {"_meta": {"copperpilot": {
-  "sessions": 1, "providers": 1, "commands": 1, "skills": 1}}}}
+  "sessions": 1, "providers": 1, "commands": 1, "skills": 1, "events": 1}}}}
 ```
 
 - A missing key means the feature is not there. Ignore keys you do not know.
@@ -156,8 +157,8 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   `privacy.agentUsageReports` tells you the result. Opening a CopperPilot tool session still names
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
-  Where a tool result would carry them, updates, the saved chat and handoffs say `[CopperPilot
-  instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
+  Where a tool result would carry them, updates, the saved chat and handoffs say
+  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
   `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A command or
   path that contains them cannot be shown whole, so it is refused. They are recognised by their
   letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
@@ -269,11 +270,12 @@ Deleting a chat that does not exist succeeds, with `_meta.copperpilot.deleted: f
 **`session/close`** `{sessionId}` cancels a running turn, stops the agent's background commands and
 its provider process, and forgets the session in this process. The saved chat stays.
 
-**`session/cancel`** stops the running turn and the background commands of the CopperPilot agent. When
-commands end with the chat (next paragraph), it also ends the background commands of a local agent, and
-it does all of that when no turn runs too: cancelling an idle chat stops its background commands. In
-every other chat an idle cancel does nothing. Programs that a finished command left running
-(`server &`) are not ended by a cancel, only by the end of the chat.
+**`session/cancel`** stops the running turn and the background commands of the CopperPilot agent.
+When commands end with the chat (next paragraph) or with the `events` opt-in, it also ends the
+background commands of a local agent, and it does all of that when no turn runs too: cancelling an
+idle chat stops its background commands. In every other chat an idle cancel does nothing. Programs
+that a finished command left running (`server &`) are not ended by a cancel, only by the end of the
+chat.
 
 <a id="commands-of-a-chat"></a>
 **Commands end with the chat** with `--approval manual`, or in Auto when the client opts in with
@@ -404,13 +406,56 @@ mode, local agents do). A slash command that is neither a command nor a skill is
 `/resume` keeps the skill of the turn it resumes, unless the process was restarted in between. A prompt
 with a skill is always a new request: "continue" or "/resume" as its text resumes nothing.
 
+## Events
+
+Opt in with `"events": 1`. ACP has no update for "the service is busy" or "a plan is ready", so the CLI
+writes such lines into the chat as text. With the opt-in they come as events instead, and the chat holds
+only what the agent wrote. An event rides on a `session_info_update` that changes nothing else:
+
+```json
+{"sessionUpdate": "session_info_update",
+ "_meta": {"copperpilot": {"event": {"type": "status", "state": "high_demand", "title": "…"}}}}
+```
+
+Ignore types and states you do not know.
+
+| `type` | Fields |
+|---|---|
+| `status` | `state`, `title` (text for people), and where known `attempt`, `maxAttempts`, `retryInSeconds`, `model`, `reason` |
+| `background` | `processes`: every command that goes on in the background now, `[{id, command, description, pid, status, exitCode, durationSeconds}]`. `status` is `running`, `completed` or `killed`. An empty list means none are left. With this opt-in, commands of a local agent's CopperPilot tools are in the list too, and `session/load` of an open chat keeps the list. `session/cancel` ends every command in it, also when no turn runs. `session/close` ends only those of the CopperPilot agent, as without the opt-in: the others go on and no event tells of them. Add `commands` when they must end with the chat |
+| `plan` | A proposed plan: `planId`, `name`, `overview`, `status`, `sha256`, `todos` (`[{id, content, status}]`), `body` |
+| `handoff` | The chat went to another agent: `from`, `to` (`{provider, model, effort}`), `reason` (`provider_changed`, `options_changed`, `restarted`), and `items`, `omitted` (how much of the chat it was given; `null` for CopperPilot, which reads the saved chat). `session/load` replays it after the user message it belongs to |
+
+| `state` | Meaning |
+|---|---|
+| `working` | What the agent or the CLI is doing now |
+| `high_demand`, `recovered` | The model is at capacity and the turn waits; it goes on |
+| `reconnecting`, `resuming` | The connection is being made again; the turn goes on where it was |
+| `paused` | The CLI stopped trying. `/resume` picks the turn up |
+| `compacting`, `compacted`, `compaction_failed` | Older messages are being summarized |
+| `model_changed` | Another model answers: `model` |
+| `mode_changed` | The agent switched the chat's mode; a `current_mode_update` follows when the turn ends |
+
+Commands the user typed, such as `/compact`, are still answered in the chat.
+
+**Todos** use the standard `plan` update. With the opt-in it is also sent with empty `entries` when
+the list is cleared or a new plan has none left, and `_meta.copperpilot.source` is `todos` or
+`plan_file`. A plan file bigger than 256 KiB sends its todos but no `plan` event.
+
+**Accept a plan** with `session/prompt`
+`_meta: {"copperpilot": {"acceptPlan": {"planId": "…", "sha256": "…"}}}`. The chat goes to Agent mode
+(`current_mode_update`), and that one turn has the plan attached; the text may be empty. If the file changed since the event, the prompt fails with
+`plan_changed`, and with `unknown_plan` if it is gone or bigger than 256 KiB. It cannot be combined
+with `skill`. It is always a new request: "continue" or "/resume" as its text resumes nothing. To
+reject a plan, do nothing. The CLI does not edit the plan file.
+
 ## Updates, questions and commands
 
 - **Questions** use `elicitation/create` when the client advertises `elicitation.form`, else a
   permission request whose `toolCallId` starts with `question-`. These carry no `permission`
   metadata: never auto-answer them. They are skipped after 100 seconds.
 - **Updates**: `user_message_chunk` (replay), `agent_message_chunk`, `agent_thought_chunk`,
-  `tool_call`, `tool_call_update`, `plan`, `usage_update`, `current_mode_update`,
+  `tool_call`, `tool_call_update`, `plan`, `usage_update`, `current_mode_update`, `session_info_update`,
   `config_option_update`, `available_commands_update`. Tool output is shortened to 4,000 characters
   and long strings in raw input and output to 2,000.
 - **Billing** of a prompt is in its result under `_meta.copperpilot.usage`.
@@ -429,4 +474,5 @@ with a skill is always a new request: "continue" or "/resume" as its text resume
 
 `data.details` is text for people. `data.code`, when present, is one of `session_busy`, `not_owner`,
 `account_unknown`, `wrong_cwd`, `invalid_project_path`, `unknown_provider`, `provider_unavailable`,
-`unknown_model`, `unknown_effort`, `unknown_skill`, `skill_unavailable` or `skill_in_plan_mode`.
+`unknown_model`, `unknown_effort`, `unknown_skill`, `skill_unavailable`, `skill_in_plan_mode`,
+`unknown_plan` or `plan_changed`.
