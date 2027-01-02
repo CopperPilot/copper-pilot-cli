@@ -228,6 +228,7 @@ from copper_pilot_cli.hosted_text import (
     answer_of,
     as_marks,
     message_marks,
+    message_panels,
     panels,
     status_lines,
 )
@@ -3026,6 +3027,7 @@ def replay_updates(messages: list[Any], handoffs: list[dict[str, Any]] | None = 
     ``handoffs`` are shown after the user message that started the turn they belong to.
     """
     updates: list[Any] = []
+    shown: set[str] = set()  # a failed turn and the resumed one may have the same panel
     for message in messages:
         kind = getattr(message, "type", None)
         content = getattr(message, "content", "")
@@ -3041,7 +3043,9 @@ def replay_updates(messages: list[Any], handoffs: list[dict[str, Any]] | None = 
             ]
         elif kind == "ai":
             marks = message_marks(message)
-            updates += [panel_update(*panel) for panel in panels(text, marks)]
+            new = [panel for panel in message_panels(message) if panel[0] not in shown]
+            shown.update(panel[0] for panel in new)
+            updates += [panel_update(*panel) for panel in new]
             text = answer_of(text, marks)
             if text:
                 updates.append(update_agent_message_text(text))

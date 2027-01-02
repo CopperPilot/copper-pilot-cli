@@ -33,7 +33,8 @@ from markdownify import MarkdownConverter
 
 # ``AIMessage.additional_kwargs``: the marks of the message's content.
 MARKS_KEY = "copper_marks"
-# And panels of its turn that never came with the response itself, as ``panels`` gives them.
+# And the panels of its turn in the order they came, if some never came with the response:
+# those as ``panels`` gives them, of the others the key.
 PANELS_KEY = "copper_panels"
 # The answer and everything else have a budget of their own, in bytes.
 MAX_TEXT_BYTES = 1024 * 1024
@@ -779,13 +780,15 @@ def message_marks(message: Any) -> tuple[Mark, ...]:
 
 def message_panels(message: Any) -> list[tuple[str, str, str]]:
     """Every panel of the turn a saved message is from."""
+    own = list(panels(str(message.content), message_marks(message)))
     kept = (getattr(message, "additional_kwargs", None) or {}).get(PANELS_KEY)
-    found = [
-        (str(item[0]), str(item[1]), str(item[2]))
-        for item in (kept if isinstance(kept, (list, tuple)) else ())
-        if isinstance(item, (list, tuple)) and len(item) == 3
-    ]
-    return [*found, *panels(str(message.content), message_marks(message))]
+    found = []
+    for item in kept if isinstance(kept, (list, tuple)) else ():
+        if isinstance(item, (list, tuple)) and len(item) == 3:
+            found.append((str(item[0]), str(item[1]), str(item[2])))
+        elif isinstance(item, (list, tuple)) and len(item) == 1:
+            found += [panel for panel in own if panel[0] == item[0]]
+    return [*found, *(panel for panel in own if panel not in found)]
 
 
 def titles_of(message: Any) -> str:

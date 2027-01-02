@@ -13,18 +13,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from acp.helpers import text_block
 from acp_fakes import CREDENTIAL
-from test_acp_sessions import hosted, until  # noqa: F401 - a fixture
-from test_hosted_text import LINE, panel
+from test_acp_sessions import connect, hosted, until  # noqa: F401 - a fixture
+from test_hosted_text import LINE, View, panel
 from test_resume_protocol import Socket, frame, install
+from websockets.exceptions import ConnectionClosedError
 
 from copper_pilot_cli import copper_mcp
 from copper_pilot_cli.copper_app import CopperPilotApp
-from copper_pilot_cli.copper_graph import create_copper_graph
+from copper_pilot_cli.copper_graph import HeadlessResumePolicy, create_copper_graph
 from copper_pilot_cli.copper_main import _headless
 from copper_pilot_cli.copper_protocol import CopperEffort, HostedChatClient
 from copper_pilot_cli.copper_widgets import MAX_WIDGET_TEXT, AssistantMessage, ToolCallMessage
-from copper_pilot_cli.hosted_text import event_as_shown, render
+from copper_pilot_cli.hosted_text import answer_of, event_as_shown, render
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.validate.reviewer import HostedTurnRunner, ReviewTurn, make_broker
 
@@ -181,7 +183,7 @@ async def test_a_reviewer_reply_is_the_answer(tmp_path: Path, service: Any) -> N
 
 
 # The service ends a turn with an error, without what its tools had sent; or it has text of its own.
-@pytest.mark.parametrize("response", [ERROR, ANSWER, ERC + ANSWER, ""])
+@pytest.mark.parametrize("response", [ERROR, ANSWER, ERC + ANSWER, READ + ANSWER, ""])
 async def test_what_came_only_while_it_was_working(
     tmp_path: Path, service: Any, response: str
 ) -> None:
@@ -233,3 +235,37 @@ def test_a_status_is_its_line_and_the_titles() -> None:
         "marks": [[mark.start, mark.end, mark.title, mark.key] for mark in marks],
     }
     assert event_as_shown(event) == "Checking *_N & /A\nERC Report\nNow R4."
+
+
+@pytest.mark.parametrize("ending", ["whole", "failed", "resumed"])
+async def test_an_acp_client_gets_them_again_in_the_same_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: Any, ending: str
+) -> None:
+    service()
+    previews = [frame(status_update=text) for text in (READ, ERC, LINE)]
+    whole = frame("final", response=READ + DRC + ANSWER, success=True)
+    lost = ConnectionClosedError(None, None)
+    install(monkeypatch, Socket([*previews, whole if ending == "whole" else lost]))
+    monkeypatch.setattr(
+        "copper_pilot_cli.copper_acp.headless_resume_policy",
+        lambda: HeadlessResumePolicy(max_total_resumes=0),
+    )
+    agent = await connect(opt_in=False)
+    conn: Any = agent.conn
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await asyncio.wait_for(agent.prompt(session, [text_block("change R4 to 1K")]), 15)
+    if ending == "resumed":
+        install(monkeypatch, Socket([previews[0], whole]))
+        await asyncio.wait_for(agent.prompt(session, [text_block("/resume")]), 15)
+    live = View().add(conn.updates)
+    conn.updates.clear()
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    replayed = View().add(conn.updates)
+    # The CLI's own note about the failure is only shown live.
+    assert replayed.answer == ("" if ending == "failed" else answer_of(*render(ANSWER)))
+    assert live.answer.endswith(replayed.answer)
+    assert [*live.panels.items()] == [*replayed.panels.items()]
+    expected = OUTPUT[:2] if ending == "failed" else OUTPUT[:3]
+    assert [*replayed.panels.values()] == expected
+    calls = [item for item in conn.updates if item.session_update == "tool_call"]
+    assert len(calls) == len(expected), "each once"
