@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import sys
 import tempfile
@@ -12,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_API_URL = "https://copperpilot.ai"
 APP_HOME_ENV = "COPPER_PILOT_CLI_HOME"
@@ -266,17 +269,20 @@ def remove_unused_locks(folder: Path) -> None:
                 _release(handle, path, remove=True)
 
 
+# These writes take milliseconds; whoever holds the lock longer hangs.
+_STATE_LOCK_SECONDS = 5.0
+
+
 @contextlib.contextmanager
 def state_lock(destination: Path) -> Generator[None]:
-    """Serialize read-modify-write of a state file across processes (POSIX only)."""
-    if sys.platform == "win32":
-        yield
-        return
-    import fcntl
+    """Serialize read-modify-write of a state file across processes, where that is possible.
 
-    with open(destination.with_name(f".{destination.name}.lock"), "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    Without a lock the write still happens: signing in or out must not depend on it.
+    """
+    with contextlib.ExitStack() as stack:
         try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            lock = destination.with_name(f".{destination.name}.lock")
+            stack.enter_context(file_lock(lock, seconds=_STATE_LOCK_SECONDS))
+        except (LockBusyError, OSError) as exc:
+            logger.debug("Writing %s without a lock (%s)", destination.name, type(exc).__name__)
+        yield

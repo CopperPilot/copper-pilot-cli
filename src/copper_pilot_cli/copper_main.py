@@ -28,6 +28,7 @@ from copper_pilot_cli.chat_context import (
     CONTEXT_COMPACTED_KIND,
     compaction_notice,
 )
+from copper_pilot_cli.copper_account import forget_account
 from copper_pilot_cli.copper_app import CopperPilotApp
 from copper_pilot_cli.copper_auth import (
     AuthenticationError,
@@ -45,6 +46,7 @@ from copper_pilot_cli.copper_graph import (
     create_copper_graph,
     headless_resume_policy,
 )
+from copper_pilot_cli.copper_json import login_json, logout_json, status_json, usage_command
 from copper_pilot_cli.copper_models import (
     BUNDLED_MODELS,
     is_model_fallback_event,
@@ -217,6 +219,7 @@ def parser() -> argparse.ArgumentParser:
 def command_parser(command: str) -> argparse.ArgumentParser:
     descriptions = {
         "auth": "Device login for the hosted CopperPilot agent.",
+        "usage": "Show your CopperPilot plan, usage limits and when they reset.",
         "threads": "List, delete or compact CopperPilot chat threads.",
         "mcp": (
             "Run a stdio MCP server with CopperPilot's design tools for Claude Code, "
@@ -351,7 +354,25 @@ def command_parser(command: str) -> argparse.ArgumentParser:
             action="store_true",
             help="login: start a new login even when already logged in",
         )
+        result.add_argument(
+            "--json",
+            action="store_true",
+            help="Print JSON lines for other programs; closing stdin cancels a login",
+        )
+        result.add_argument(
+            "--no-browser",
+            action="store_true",
+            help="login --json: only print the login page, do not open it",
+        )
+        result.add_argument(
+            "--validate",
+            action="store_true",
+            help="status --json: also ask CopperPilot whether the login still works",
+        )
         result.add_argument("--wait-flow", action="store_true", help=argparse.SUPPRESS)
+        return result
+    if command == "usage":
+        result.add_argument("--json", action="store_true", help="Print one JSON object")
         return result
     thread_sub = result.add_subparsers(dest="thread_action", required=True)
     listing = thread_sub.add_parser("list", help="List threads for this workspace")
@@ -398,6 +419,7 @@ async def _auth_command(action: str, *, force: bool = False) -> int:
             "Logged out." if clear_credential() else "Already logged out.",
             markup=False,
         )
+        forget_account()
         return 0
     if action == "status":
         credential = load_credential()
@@ -853,6 +875,14 @@ async def _headless(
 async def async_main(args: argparse.Namespace) -> int:
     if args.command == "update":
         return await _update_command(args)
+    if args.command == "usage":
+        return await usage_command(as_json=args.json)
+    if args.command == "auth" and not args.json and (args.validate or args.no_browser):
+        raise ValueError("--validate and --no-browser need --json.")
+    if args.command == "auth" and args.json:
+        if args.action == "login":
+            return await login_json(force=args.force, open_browser=not args.no_browser)
+        return logout_json() if args.action == "logout" else await status_json(args.validate)
     workspace = canonical_workspace(args.workspace)
     if args.command == "auth":
         return await _auth_command(args.action, force=getattr(args, "force", False))
@@ -956,7 +986,7 @@ def cli_main() -> None:
             raise SystemExit(130) from None
     args = (
         command_parser(argv[0]).parse_args(argv[1:])
-        if argv and argv[0] in {"auth", "threads", "mcp", "acp", "update"}
+        if argv and argv[0] in {"auth", "usage", "threads", "mcp", "acp", "update"}
         else parser().parse_args(argv)
     )
     if args.command == "acp":

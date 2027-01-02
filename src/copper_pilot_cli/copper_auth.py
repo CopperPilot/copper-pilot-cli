@@ -22,7 +22,7 @@ from urllib.parse import quote
 import httpx
 
 from copper_pilot_cli._version import __version__
-from copper_pilot_cli.copper_config import api_base_url, paths
+from copper_pilot_cli.copper_config import api_base_url, paths, state_lock
 
 _STORE_VERSION = 1
 _KEY_PREFIX = "cf_live_"
@@ -31,6 +31,10 @@ _FLOW_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~-]{8,512}$")
 
 class AuthenticationError(RuntimeError):
     """Authentication could not be completed."""
+
+
+class LoginExpired(AuthenticationError):
+    """Nobody approved the device login in time."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +105,8 @@ def save_credential(credential: DeviceCredential, target: Path | None = None) ->
             handle.write(payload)
         if os.name != "nt":
             temporary.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        temporary.replace(destination)
+        with state_lock(destination):
+            temporary.replace(destination)
         if os.name != "nt":
             destination.chmod(stat.S_IRUSR | stat.S_IWUSR)
     except Exception:
@@ -144,10 +149,13 @@ def load_credential(target: Path | None = None) -> DeviceCredential | None:
 def clear_credential(target: Path | None = None) -> bool:
     """Delete the stored credential."""
     destination = target or paths().auth
-    try:
-        destination.unlink()
-    except FileNotFoundError:
+    if not destination.parent.is_dir():
         return False
+    with state_lock(destination):
+        try:
+            destination.unlink()
+        except FileNotFoundError:
+            return False
     return True
 
 
@@ -227,6 +235,14 @@ def open_url_quietly(url: str) -> bool:
     return False
 
 
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 class DeviceLogin:
     """Run CopperPilot's browser-based device login flow."""
 
@@ -276,8 +292,10 @@ class DeviceLogin:
                 elapsed = time.monotonic() - flow.started
                 delay = 0.3 if elapsed < 10 else 1.0
                 poll = await client.get(self.endpoint, params={"flow_token": flow.token})
+                if flow.expired:
+                    break  # the answer came too late; a login nobody waits for is not saved
                 if poll.status_code == 200:
-                    result: dict[str, Any] = poll.json()
+                    result = _json_object(poll)
                     key = str(result.get("api_key") or "")
                     if result.get("status") == "ready" and key.startswith(_KEY_PREFIX):
                         credential = DeviceCredential(
@@ -290,12 +308,19 @@ class DeviceLogin:
                         save_credential(credential)
                         return credential
                 elif poll.status_code in {401, 410}:
-                    raise AuthenticationError("Device login expired or was rejected.")
+                    kind = LoginExpired if poll.status_code == 410 else AuthenticationError
+                    raise kind("Device login expired or was rejected.")
                 elif poll.status_code == 409:
-                    pending = poll.json()
-                    if pending.get("error_code") not in {None, "FLOW_PENDING"}:
+                    pending = _json_object(poll)
+                    code = pending.get("error_code")
+                    if code == "FLOW_EXPIRED":
+                        raise LoginExpired("Device login expired.")
+                    if code not in {None, "FLOW_PENDING"}:
+                        # Never the server's own words: they could hold anything.
                         raise AuthenticationError(
-                            str(pending.get("message") or "Device login failed.")
+                            "This device login was already used. Start a new one."
+                            if code == "FLOW_ALREADY_CONSUMED"
+                            else "Device login failed."
                         )
                     with contextlib.suppress(ValueError, TypeError, json.JSONDecodeError):
                         retry = pending.get("retry_after_ms")
@@ -306,7 +331,7 @@ class DeviceLogin:
                 if time.monotonic() + delay > deadline:
                     return None
                 await asyncio.sleep(delay)
-        raise AuthenticationError("Device login timed out.")
+        raise LoginExpired("Device login timed out.")
 
     async def login(self, *, open_browser: bool = True, on_url: Any = None) -> DeviceCredential:
         """Start a flow, open the browser, and poll until ready.

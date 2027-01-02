@@ -499,7 +499,7 @@ instead of guessing or auto-skipping.
 ## Auth
 
 ```console
-copper-pilot auth [login|logout|status]
+copper-pilot auth [login|logout|status] [--json]
 ```
 
 | Action | Meaning |
@@ -511,6 +511,12 @@ copper-pilot auth [login|logout|status]
 Credentials are written to `~/.copper-pilot/.state/auth.json`. On POSIX the
 parent directory is mode `0700` and the file is mode `0600`. Override the home
 directory with `COPPER_PILOT_CLI_HOME`.
+
+With `--json` each action prints JSON lines for other programs: `login --json [--force]
+[--no-browser]` reports `starting`, `waiting` (with the page to open and when it expires) and the
+outcome, and stops when stdin closes or on SIGTERM; `status --json [--validate]` says whether the
+login is stored and still works; `logout --json` says whether there was one. The API key is never
+printed. The fields are in [acp.md](acp.md#login-account-and-usage).
 
 Non-interactive runs fail with a login error if no valid credential is stored.
 Run `copper-pilot auth login` from a TTY first.
@@ -675,6 +681,11 @@ turn when its socket closes, so the resume state lives only on this device.
 
 The hosted service owns weekly and window usage. The CLI does not show raw
 token balances, sell credits, or complete checkout.
+
+`copper-pilot usage` prints your plan, the current window, the weekly reset and any block;
+`copper-pilot usage --json` prints them as one JSON object
+([fields](acp.md#login-account-and-usage)). `copper-pilot usage` used to open a folder of that
+name; that is `copper-pilot ./usage` now.
 
 Inside the interactive app, `/tokens` prints the current window as a
 percentage, the next refresh time, and any additional-usage state.

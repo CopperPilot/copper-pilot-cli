@@ -130,15 +130,68 @@ the CLI's own files (pasted images in `.copperpilot/attachments/`, a provider's 
   `privacy.agentUsageReports` tells you the result. Opening a CopperPilot tool session still names
   the provider and model, and CopperPilot's own tool calls are metered as usual.
 - **Instructions.** CopperPilot's guide, playbook and skill instructions go to the local agent only.
-  Where a tool result would carry them, updates, the saved chat and handoffs say
-  `[CopperPilot instructions not shown]` instead. So does `rawInput` of a tool call or a permission
-  request (then `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A
-  command or path that contains them cannot be shown whole, so it is refused. They are recognised by their
+  Where a tool result would carry them, updates, the saved chat and handoffs say `[CopperPilot
+  instructions not shown]` instead. So does `rawInput` of a tool call or a permission request (then
+  `rawInputClipped` is `true` and `argumentsSha256` still covers the real content). A command or
+  path that contains them cannot be shown whole, so it is refused. They are recognised by their
   letters and digits alone: a short instruction (up to 80 letters) when all of it is there, a longer
   one by any 320 letters in a row. An instruction of fewer than 12 letters or 3 words ("Ground
   first") is recognised only on its own, not inside a longer text, because ordinary commands contain
-  such words. This is no barrier against an agent that rewords or splits them up. What the agent writes in its
-  own words, and what it keeps in its own files, is not filtered.
+  such words. This is no barrier against an agent that rewords or splits them up. What the agent
+  writes in its own words, and what it keeps in its own files, is not filtered.
+
+## Login, account and usage
+
+These are separate short-lived commands. Each prints JSON objects, one per line, on stdout. No
+output contains the API key.
+
+**`copper-pilot auth login --json [--force] [--no-browser]`**
+
+```json
+{"event": "starting"}
+{"event": "waiting", "url": "https://…", "expiresAt": "2027-01-01T10:05:00Z", "browserOpened": true}
+{"event": "approved", "alreadyLoggedIn": false, "baseUrl": "https://copperpilot.ai", "accountId": "acct_…"}
+```
+
+The last line is always one of `approved`, `expired`, `cancelled` or
+`{"event": "error", "code": "network" | "rejected" | "internal", "message": "…"}`. Exit status is
+`0` for `approved`, `130` for `cancelled`, otherwise `1`. **Keep stdin open**: closing it cancels, as
+does SIGTERM. `message` is one of the CLI's own fixed texts, never the server's. `url` lets its holder approve this device: show it, do not log or store it.
+
+**`copper-pilot auth status --json [--validate]`**
+
+```json
+{"authenticated": true, "baseUrl": "https://copperpilot.ai", "issuedAt": "…", "expiresAt": "…",
+ "accountId": "acct_…", "valid": true, "error": null}
+```
+
+`valid` is `null` when it was not checked, or when CopperPilot could not be asked or its answer
+makes no sense (`error` is then `network`). `error` is `unreadable` when the stored login is damaged.
+Exit status is `0` when logged in and not known to be invalid, else `1`.
+
+**`copper-pilot auth logout --json`** prints `{"loggedOut": true}` (`false`: was not logged in). If the
+login cannot be deleted it adds `error` with `code` and `message`, exit status `1`.
+
+**`copper-pilot usage [--json]`**
+
+```json
+{"accountId": "acct_…", "account": {"email": "…", "name": "…"}, "plan": "pro",
+ "window": {"open": true, "usedPercent": 41.5, "endsAt": "…"},
+ "week": {"state": "resets", "endsAt": "…"},
+ "overage": {"active": false, "usedPercent": null, "canPurchase": true},
+ "blocked": null}
+```
+
+`blocked` is `{"reason", "resetsAt", "message"}` when a limit stops new turns. On failure:
+`{"error": {"code": "login_required" | "network" | "internal", "message": "…"}}`, exit status `1`.
+
+`accountId` is a stable id of the account on that server. It is `null` until the CLI has asked
+CopperPilot about this login once (`login`, `status --validate` and `usage` do). It is a hash of the
+account's email address: no secret, but personal data.
+
+Cancelling stops the CLI only. A page the user already opened stays valid until it expires, and
+approving it then has no effect here. An approval that arrives after `expiresAt` is not saved. When
+two logins run at once, the last one approved is the stored one, and `accountId` belongs to it.
 
 ## Updates, questions and commands
 
