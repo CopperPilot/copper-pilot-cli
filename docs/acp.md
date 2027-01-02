@@ -466,8 +466,10 @@ reject a plan, do nothing. The CLI does not edit the plan file.
   as `agent_message_chunk` when it is complete. Before that, pieces of it come as `answer_preview`
   events, or as thoughts without the `events` opt-in, converted the same way. From its first tag or `&`
   on, a paragraph, list or table waits until it is complete. They are only a preview: the message
-  counts, and only the message is saved. `session/load` sends the same text. If a turn is resumed and
-  the service repeats what it said before, you do not get that again.
+  counts, and only the message is saved. `session/load` sends the same text. However a turn ends (also
+  stopped, failed or cut off), what came of the answer is sent first, and an unfinished end of it as it
+  was written, tags included. If a turn is resumed and the service repeats what it said before, you do
+  not get that again.
 - **Tools that run at CopperPilot** (net lists, component data, rule checks) each come as one finished
   `tool_call`: the id starts with `panel-`, the title says what was looked up, and the content is the
   output as Markdown, at most 4,000 characters. Their output is never in a message or a thought. They

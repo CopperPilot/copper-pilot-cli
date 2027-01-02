@@ -837,6 +837,45 @@ class HostedChatClient:
         request: ChatRequest,
         tool_handler: ToolHandler,
     ) -> AsyncGenerator[CopperEvent, None]:
+        """One attempt. However it ends, text that was held back comes first.
+
+        The answer waits for the end of a Markdown block; a turn may end before that: with a
+        final, an error, a lost connection or a stop. A reader that is cancelled still gets
+        that text, and the cancellation when it asks for more.
+        """
+        answer, preview = HostedText(), HostedText(block_bytes=MAX_STATUS_BYTES)
+        answered = False
+
+        def held_back() -> list[CopperEvent]:
+            text, marks = answer.feed("", final=True)
+            if text:
+                return [CopperEvent(EventKind.TEXT, text, marks=marks, turn_id=request.turn_id)]
+            # As long as there is no answer, its preview is all that is shown of it.
+            text, marks = ("", ()) if answered else preview.feed("", final=True)
+            return [_preview(text, marks, turn_id=request.turn_id)] if text else []
+
+        async with aclosing(self._frames(request, tool_handler, answer, preview)) as events:
+            try:
+                async for event in events:
+                    if event.kind in {EventKind.FINAL, EventKind.ERROR}:
+                        for held in held_back():
+                            yield held
+                    answered = answered or event.kind is EventKind.TEXT
+                    yield event
+            except GeneratorExit:  # no one reads any more
+                raise
+            except BaseException:
+                for held in held_back():
+                    yield held
+                raise
+
+    async def _frames(
+        self,
+        request: ChatRequest,
+        tool_handler: ToolHandler,
+        answer: HostedText,
+        preview: HostedText,
+    ) -> AsyncGenerator[CopperEvent, None]:
         """Stream normalized events and fulfill local tool requests.
 
         A reader task drains the socket into ``inbox`` for the whole turn, so
@@ -963,7 +1002,6 @@ class HostedChatClient:
             try:
                 frame_count = 0
                 stream_bytes = 0
-                answer, preview = HostedText(), HostedText(block_bytes=MAX_STATUS_BYTES)
                 # Extra quiet time while the server waits for provider capacity.
                 capacity_hold = 0.0
                 while not saw_final:
@@ -1035,9 +1073,8 @@ class HostedChatClient:
                         "resume_attempt": response.resume_attempt,
                     }
                     echo = _echoes_resumable_error(frame_type, response)
-                    text, marks = answer.feed(
-                        "" if echo else response.response or "", final=frame_type == "final"
-                    )
+                    last = frame_type == "final" or response.is_final
+                    text, marks = answer.feed("" if echo else response.response or "", final=last)
                     if text:
                         yield CopperEvent(EventKind.TEXT, text, marks=marks, **metadata)
                     if response.reasoning_update:
@@ -1051,12 +1088,8 @@ class HostedChatClient:
                         )
                     if response.status_update:
                         text, marks = preview.feed(response.status_update)
-                        if not marks:
-                            text = _truncate_utf8(text, MAX_STATUS_BYTES)
                         if text:
-                            yield CopperEvent(
-                                EventKind.STATUS, text, marks=marks, preview=True, **metadata
-                            )
+                            yield _preview(text, marks, **metadata)
                     hold = capacity_hold_seconds(response.status_event)
                     if hold != capacity_hold:
                         if hold:
@@ -1109,7 +1142,7 @@ class HostedChatClient:
                             await batch.aclose()
                         if closed is not None:
                             break
-                    if frame_type == "final" or response.is_final:
+                    if last:
                         # The server finals after every result; flush lanes first.
                         await settle_lanes()
                         while not lane_done.empty():
@@ -1193,6 +1226,12 @@ class HostedChatClient:
 
 
 _MAX_BUFFERED_FRAMES = 1_000
+
+
+def _preview(text: str, marks: tuple[Mark, ...], **metadata: Any) -> CopperEvent:
+    if not marks:
+        text = _truncate_utf8(text, MAX_STATUS_BYTES)
+    return CopperEvent(EventKind.STATUS, text, marks=marks, preview=True, **metadata)
 
 
 def _http_error(response: httpx.Response, feature: str) -> ProtocolError:
