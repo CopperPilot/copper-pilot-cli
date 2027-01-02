@@ -29,6 +29,7 @@ from copper_pilot_cli.copper_auth import (
     DeviceLogin,
     LoginExpired,
     clear_credential,
+    cli_login_source,
     load_credential,
     open_url_quietly,
 )
@@ -124,7 +125,7 @@ async def _login(emit: Emit, *, force: bool, open_browser: bool) -> dict[str, An
             valid, account = await _check(existing)
             if valid is not False:  # offline: keep the stored login rather than replace it
                 return approved(existing, account, True)
-    login = DeviceLogin(client_version=__version__)
+    login = DeviceLogin(client_version=__version__, source=cli_login_source())
     flow = await login.start()
     expires = datetime.now(UTC) + timedelta(seconds=flow.expires_in)
     opened = open_browser and open_url_quietly(flow.url)

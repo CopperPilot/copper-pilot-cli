@@ -13,6 +13,7 @@ from copper_pilot_cli.copper_auth import (
     DeviceCredential,
     DeviceLogin,
     build_fingerprint,
+    cli_login_source,
     load_credential,
     normalize_flow_token,
     save_credential,
@@ -46,6 +47,41 @@ def test_fingerprint_does_not_expose_platform_details() -> None:
     assert hostname
     assert len(digest) == 64
     int(digest, 16)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "sent"),
+    [
+        (None, "cli"),
+        ("kicad_plugin", "kicad_plugin"),
+        ("KICAD_PLUGIN", "cli"),
+        ("kicad_plugin ", "cli"),
+        ("<b>x</b>", "cli"),
+        ("", "cli"),
+    ],
+)
+async def test_the_cli_says_where_its_login_started(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, sent: str
+) -> None:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"flow_token": "valid-token"})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: original(*args, **kwargs, transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.delenv("COPPER_PILOT_LOGIN_SOURCE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("COPPER_PILOT_LOGIN_SOURCE", value)
+    await DeviceLogin("https://example.test", source=cli_login_source()).start()
+    await DeviceLogin("https://example.test").start()  # as the MCP server does
+    assert bodies[0]["login_source"] == sent and "login_source" not in bodies[1]
 
 
 @pytest.mark.asyncio

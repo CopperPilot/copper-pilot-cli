@@ -34,6 +34,7 @@ from copper_pilot_cli.copper_auth import (
     AuthenticationError,
     DeviceLogin,
     clear_credential,
+    cli_login_source,
     load_credential,
     validate_credential,
 )
@@ -460,7 +461,9 @@ async def _auth_command(action: str, *, force: bool = False) -> int:
             soft_wrap=True,
         )
 
-    credential = await DeviceLogin(client_version=__version__).login(on_url=show_url)
+    credential = await DeviceLogin(client_version=__version__, source=cli_login_source()).login(
+        on_url=show_url
+    )
     console.print(f"Authenticated to {credential.base_url}.", markup=False)
     return 0
 
@@ -629,7 +632,7 @@ async def _credential() -> Any:
     if not sys.stdin.isatty():
         raise AuthenticationError("Login required; run `copper-pilot auth login` interactively.")
     console.print("Opening CopperPilot login in your browser…", markup=False)
-    return await DeviceLogin(client_version=__version__).login()
+    return await DeviceLogin(client_version=__version__, source=cli_login_source()).login()
 
 
 async def _resolve_thread(resume: str | None, workspace: Path) -> str:
