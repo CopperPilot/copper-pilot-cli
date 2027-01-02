@@ -7,16 +7,20 @@ on an open ESP32-S3 board, with two of its eleven tool panels.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from acp import RequestError
 from acp.helpers import text_block
 from test_acp_providers import connect as opted_in
 from test_acp_sessions import connect, hosted, until  # noqa: F401 - a fixture
+from websockets.exceptions import ConnectionClosedError
 
 from copper_pilot_cli.agents.handoff import historical_messages
 from copper_pilot_cli.copper_graph import create_copper_graph
@@ -332,6 +336,54 @@ def test_code_in_a_list_or_a_quote(first: str, fence: str) -> None:
     assert as_shown(text, marks, plain=True) == f"{code}\n**after** it"
 
 
+OPEN_LINE = LINE.replace("</p>", "")
+OPEN_PANEL = panel("Nets &amp; pins", "47 nets").replace("</details>", "")
+# What is not as the service writes it today: the source, its panels and the answer.
+IN_DOUBT = [
+    (panel("T", "x")[:-1] + "  \nUse **U1**.", ["T"], "Use **U1**."),
+    (panel("T", "x")[:-1] + " \t \n" + panel("B", "y") + "Yes.", ["T", "B"], "Yes."),
+    (panel("T", "x")[:-1] + " ", ["T"], ""),
+    (panel("T", "x")[:-1] + "Use U1.\nYes.", ["T"], "Use U1.\nYes."),
+    (LINE[:-1] + "  \nUse U1.", [], "Use U1."),
+    (OPEN_LINE + "Use <b>U1</b>.\n", [], "Checking *_N & /A\nUse **U1**."),
+    (OPEN_LINE + "<p>Use U1.</p>\nYes.", [], "Checking *_N & /A\n<p>Use U1.</p>\nYes."),
+    ("So:" + OPEN_LINE + LINE + "Yes.", [], "So:\nChecking *_N & /A\n\nYes."),
+    (OPEN_LINE + panel("T", "<p>x</p>") + "Yes.", ["T"], "Checking *_N & /A\n\nYes."),
+    (OPEN_PANEL + "Yes.", [], "Nets & pins\n\n47 nets\nYes."),
+    (OPEN_PANEL + "No.\n" + panel("T", "x") + "Yes.", ["T"], "Nets & pins\n\n47 nets\nNo.\n\nYes."),
+    (OPEN_PANEL + LINE + "Yes.", [], "Nets & pins\n\n47 nets\n\nYes."),
+    (panel("T", "x") + OPEN_PANEL.partition("</summary>")[0], ["T"], "Nets & pins"),
+    (panel("T", "a <details>x</details> b").replace("b</details>", "b\nYes."), [], None),
+]
+
+
+@pytest.mark.parametrize(("source", "titles", "answer"), IN_DOUBT)
+def test_in_doubt_it_is_the_answer(source: str, titles: list[str], answer: str | None) -> None:
+    whole = text, marks = render(source)
+    assert [title for _, title, _ in panels(text, marks)] == titles
+    shown = as_shown(text, marks, plain=True, answer_only=True)
+    assert shown.endswith("Yes.") if answer is None else shown.strip("\n") == answer
+    assert "tool-call" not in shown
+    for at in range(1, len(source)):
+        assert fed([source[:at], source[at:]]) == whole, at
+    assert fed([*source]) == whole
+
+
+@pytest.mark.parametrize("block", [panel("T", "<details>x</details>\ny"), LINE])
+def test_a_block_that_was_cut_off_is_left_out(block: str) -> None:
+    source = "Before." + block
+    begins = source.index("color: grey;") + len("color: grey;") + 2
+    for at in range(begins, source.rindex("</") + 1):
+        for pieces in ([source[:at]], [*source[:at]]):
+            parser = HostedText()
+            text = "".join(parser.feed(piece)[0] for piece in pieces)
+            text += parser.feed("", final=True, cut_off=True)[0]
+            assert text == "Before." and parser.feed("", final=True) == ("", ()), at
+    # Another panel says that the one before it was never closed, whatever is still to come.
+    source = OPEN_PANEL + panel("T", "x") + "No."
+    assert HostedText().feed(source, final=True, cut_off=True) == render(source)
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_any_pieces_give_the_same_text(seed: int) -> None:
     rng = random.Random(seed)  # noqa: S311
@@ -608,3 +660,132 @@ async def test_live_is_stored_is_replayed(
     assert [title for message in stored for _, title, _ in panels(*message)] == names
     for raw in RAW:
         assert raw in answer or raw not in live.answer + live.thoughts, raw
+
+
+@pytest.mark.parametrize(
+    "source", [IN_DOUBT[0][0], IN_DOUBT[5][0], IN_DOUBT[10][0]], ids=["blanks", "line", "panel"]
+)
+async def test_an_acp_client_gets_what_was_never_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted: Any,  # noqa: F811
+    source: str,
+) -> None:
+    del hosted
+    frames: list[dict[str, Any]] = []
+
+    class Script(Socket):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            super().__init__()
+            self.frames = iter(frames)
+
+    monkeypatch.setattr("copper_pilot_cli.langchain.HostedChatClient", HostedChatClient)
+    monkeypatch.setattr("copper_pilot_cli.copper_protocol.connect", Script)
+    text, marks = render(source)
+    answer = answer_of(text, marks)
+    expected = [(title, output) for _, title, output in panels(text, marks)]
+    # Every position. Those where the parser gives out the same are one case for the agent.
+    cases = {}
+    for at in range(1, len(source)):
+        pieces = (source[:at], source[at:])
+        answers, preview = HostedText(), HostedText()
+        given = [answers.feed(pieces[0]), answers.feed(pieces[1], final=True)]
+        cases[repr([*given, *map(preview.feed, pieces)])] = pieces
+    agent = await connect(opt_in=False)
+    conn: Any = agent.conn
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+    live: dict[str, tuple[Any, Any]] = {}
+    for pieces in cases.values():
+        frames[:] = [*map(status, pieces), response(pieces[0]), response(pieces[1], final=True)]
+        conn.updates.clear()
+        await agent.prompt(session, [text_block("Which pin?")])
+        turn = View().add(conn.updates)
+        assert turn.answer == answer and [*turn.panels.values()] == expected, pieces
+        live |= turn.panels
+    conn.updates.clear()
+    await agent.load_session(cwd=str(tmp_path), session_id=session)
+    replayed = View().add(conn.updates)
+    assert texts(conn.updates, "agent_message_chunk") == [answer] * len(cases)
+    assert replayed.panels == live and len(live) == len(expected) * len(cases)
+
+
+ENDINGS: dict[str, Any] = {
+    "cancelled": None,
+    "dropped": ConnectionClosedError(None, None),
+    "ended by the service": {
+        "type": "final",
+        "chat_response": {"success": False, "error": "Restarting.", "resumable": True},
+    },
+    "failed": {"type": "final", "chat_response": {"success": False, "error": "It failed."}},
+    "refused": {"type": "error", "code": "chat_request_invalid", "status": 400, "message": "No."},
+}
+
+
+@pytest.mark.parametrize("ending", ENDINGS)
+@pytest.mark.parametrize("block", [panel("DRC", "Result"), LINE], ids=["panel", "line"])
+async def test_a_block_that_was_cut_off_does_not_come_twice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hosted: Any,  # noqa: F811
+    block: str,
+    ending: str,
+) -> None:
+    del hosted
+    whole = "Before." + block + "Done."
+    attempts = [
+        [response(whole.partition("</details>" if "details" in block else "</p>")[0])],
+        [response(whole, final=True)],
+    ]
+    if ENDINGS[ending] is not None:
+        attempts[0].append(ENDINGS[ending])
+    waiting = asyncio.Event()
+
+    class Script(Socket):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            super().__init__()
+            self.frames = iter(attempts.pop(0))
+
+        async def recv(self) -> str:
+            frame = next(self.frames, None)
+            if frame is None:
+                waiting.set()
+                await asyncio.Event().wait()
+            if isinstance(frame, BaseException):
+                raise frame
+            return json.dumps(frame)
+
+    monkeypatch.setattr("copper_pilot_cli.copper_graph._jitter", lambda _delay: 0.05)
+    monkeypatch.setattr(
+        "copper_pilot_cli.copper_graph._TurnRun._wait_until_reachable", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr("copper_pilot_cli.langchain.HostedChatClient", HostedChatClient)
+    monkeypatch.setattr("copper_pilot_cli.copper_protocol.connect", Script)
+    agent = await connect(opt_in=False)
+    conn: Any = agent.conn
+    session = (await agent.new_session(cwd=str(tmp_path))).session_id
+
+    async def reloaded() -> View:
+        shown = len(conn.updates)
+        await agent.load_session(cwd=str(tmp_path), session_id=session)
+        return View().add(conn.updates[shown:])
+
+    turn = asyncio.create_task(agent.prompt(session, [text_block("Check it")]))
+    if ending == "cancelled":
+        await asyncio.wait_for(waiting.wait(), 10)
+        await agent.cancel(session)
+        await turn
+        assert View().add(conn.updates).answer == "Before."
+        await agent.prompt(session, [text_block("/resume")])
+    elif ending == "refused":  # not run again
+        with contextlib.suppress(RequestError):
+            await turn
+    else:
+        await asyncio.wait_for(turn, 15)
+    live = View().add(conn.updates)
+    replayed = await reloaded()
+    assert len(attempts) == (ending == "refused")
+    text, marks = render("Before." if ending == "refused" else whole)
+    assert live.answer == replayed.answer == answer_of(text, marks)
+    assert live.panels == replayed.panels
+    expected = [(title, output) for _, title, output in panels(text, marks)]
+    assert [*live.panels.values()] == expected
