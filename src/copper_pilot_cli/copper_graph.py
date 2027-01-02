@@ -114,7 +114,15 @@ from copper_pilot_cli.copper_status_events import (
     format_subagent_transcript,
     normalize_subagent_status,
 )
-from copper_pilot_cli.hosted_text import MARKS_KEY, Mark, as_marks, plain_marks, shifted
+from copper_pilot_cli.hosted_text import (
+    MARKS_KEY,
+    PANELS_KEY,
+    Mark,
+    as_marks,
+    panels,
+    plain_marks,
+    shifted,
+)
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     chat_lease,
@@ -617,6 +625,8 @@ class _TurnRun:
         self.text_marks: dict[int, tuple[Mark, ...]] = {}
         # How often each panel came in this attempt, in the preview and in the response.
         self.panels: Counter[tuple[str, str]] = Counter()
+        # Those that so far came only in the preview, by their id.
+        self.preview_panels: dict[str, tuple[str, str, str]] = {}
         self.pending_tools: dict[str, str] = {}
         self.completed_tools: list[str] = []
         self.subagents: dict[str, SubagentStatus] = {}
@@ -832,7 +842,11 @@ class _TurnRun:
         )
 
     def _track(self, event: CopperEvent) -> None:
-        if event.kind is EventKind.TEXT:
+        if event.preview:
+            self.preview_panels |= {item[0]: item for item in panels(event.data, event.marks)}
+        elif event.kind is EventKind.TEXT:
+            for mark in event.marks:
+                self.preview_panels.pop(mark.key, None)
             if event.marks:
                 self.text_marks[len(self.text)] = event.marks
             self.text.append(str(event.data))
@@ -1508,13 +1522,16 @@ class _TurnRun:
         elif self.cancelled:
             context_parts.append(CANCELLED_CONTEXT)
         hidden_context = "\n".join(context_parts)
-        if self.text or not self.additions or hidden_context:
+        # A client showed them, and shows them again; the model is not told.
+        kept = {PANELS_KEY: [list(item) for item in self.preview_panels.values()]}
+        if self.text or not self.additions or hidden_context or self.preview_panels:
             self.additions.append(
                 AIMessage(
                     content="".join(self.text),
                     additional_kwargs=(
                         ({COPPER_CONTEXT_KEY: hidden_context} if hidden_context else {})
                         | self._marks_kwargs()
+                        | (kept if self.preview_panels else {})
                     ),
                 )
             )

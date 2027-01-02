@@ -76,7 +76,14 @@ from copper_pilot_cli.copper_workspace import (
     remember_workspace,
 )
 from copper_pilot_cli.diagnostics import configure_diagnostics
-from copper_pilot_cli.hosted_text import event_as_shown, event_for_json, message_as_shown
+from copper_pilot_cli.hosted_text import (
+    event_as_shown,
+    event_for_json,
+    event_marks,
+    message_as_shown,
+    panels,
+    titles_of,
+)
 from copper_pilot_cli.langchain import CopperPilotAgent
 from copper_pilot_cli.sessions import (
     NotEnoughSpaceError,
@@ -731,6 +738,7 @@ async def _headless(
     config = runtime.config(thread_id, workspace)
     events: list[dict[str, Any]] = []
     subagents: dict[str, SubagentStatus] = {}
+    titled: set[str] = set()  # panels whose title was printed when the tool was done
     failed = False
     values: dict[str, Any]
     if message is None:
@@ -782,11 +790,15 @@ async def _headless(
         if args.json:
             print(json.dumps(json_event(data), default=str), flush=True)
         elif kind == EventKind.TEXT.value:
+            for key, title, _ in panels(str(payload), event_marks(data)):
+                if key not in titled and not args.quiet:
+                    console.print(f"\n{title}", style="dim", markup=False, highlight=False)
             print(event_as_shown(data), end="", flush=True)
         elif not args.quiet and kind in {
             EventKind.STATUS.value,
             EventKind.REASONING.value,
         }:
+            titled.update(key for key, _, _ in panels(str(payload), event_marks(data)))
             console.print(f"\n{event_as_shown(data)}", style="dim", markup=False, highlight=False)
         elif not args.quiet and data.get("type") == RETRY_EVENT:
             console.print(f"\n{data.get('title')}", style="yellow", markup=False, highlight=False)
@@ -868,6 +880,8 @@ async def _headless(
                 )
             )
         else:
+            if messages and not assistant_content.strip() and not args.quiet:
+                assistant_content = titles_of(messages[-1])
             console.print(assistant_content, markup=False, highlight=False)
     elif not args.json:
         print()

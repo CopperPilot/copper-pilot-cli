@@ -9,7 +9,7 @@ import json
 import logging
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -184,6 +184,7 @@ from copper_pilot_cli.hosted_text import (
     event_as_shown,
     event_marks,
     message_marks,
+    message_panels,
     panels,
 )
 from copper_pilot_cli.media_utils import get_clipboard_image
@@ -510,9 +511,10 @@ class CopperPilotApp(App[None]):
                     else:
                         tool.set_success(str(message.content))
             elif isinstance(message, AIMessage):
-                if message.content:
+                shown = message_panels(message)
+                if message.content or shown:
                     marks = message_marks(message)
-                    await self._show_panels(str(message.content), marks, timed=False)
+                    await self._show_panels(shown, timed=False)
                     self._finalize_work_run()
                     if self._keep_answer(str(message.content), marks, before=""):
                         await self._mount(AssistantMessage(str(message.content), marks))
@@ -943,9 +945,11 @@ class CopperPilotApp(App[None]):
         self._last_assistant_content = (before + answer)[:MAX_WIDGET_TEXT]
         return self._last_assistant_content
 
-    async def _show_panels(self, text: str, marks: Sequence[Mark], *, timed: bool = True) -> None:
+    async def _show_panels(
+        self, found: Iterable[tuple[str, str, str]], *, timed: bool = True
+    ) -> None:
         """The output of tools that ran at CopperPilot, each like any other tool call."""
-        for key, title, output in panels(text, marks):
+        for key, title, output in found:
             identifier = f"panel-{key}"
             tool = self._tools.get(identifier)
             if tool is None:
@@ -1198,7 +1202,7 @@ class CopperPilotApp(App[None]):
             self._stop_countdown()
         if kind == "copper.text":
             marks = event_marks(event)
-            await self._show_panels(str(data), marks)
+            await self._show_panels(panels(str(data), marks))
             self._finalize_work_run()
             if self._reasoning is not None:
                 await self._reasoning.stop_stream()
@@ -1252,7 +1256,7 @@ class CopperPilotApp(App[None]):
             self._reasoning = None
         elif kind == "copper.status":
             if self._turn_task is not None:  # of an older turn, they are in its message
-                await self._show_panels(str(data), event_marks(event))
+                await self._show_panels(panels(str(data), event_marks(event)))
             self._update_status(event_as_shown(event)[:120].replace("\n", " "))
         elif kind == CAPACITY_WAIT_EVENT and isinstance(data, dict):
             self._show_capacity_wait(data, str(event.get("title") or "High demand"))

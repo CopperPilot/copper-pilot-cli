@@ -33,6 +33,8 @@ from markdownify import MarkdownConverter
 
 # ``AIMessage.additional_kwargs``: the marks of the message's content.
 MARKS_KEY = "copper_marks"
+# And panels of its turn that never came with the response itself, as ``panels`` gives them.
+PANELS_KEY = "copper_panels"
 # The answer and everything else have a budget of their own, in bytes.
 MAX_TEXT_BYTES = 1024 * 1024
 # The service reports its own failures in a panel of this title. That is for the user to
@@ -775,8 +777,25 @@ def message_marks(message: Any) -> tuple[Mark, ...]:
     )
 
 
+def message_panels(message: Any) -> list[tuple[str, str, str]]:
+    """Every panel of the turn a saved message is from."""
+    kept = (getattr(message, "additional_kwargs", None) or {}).get(PANELS_KEY)
+    found = [
+        (str(item[0]), str(item[1]), str(item[2]))
+        for item in (kept if isinstance(kept, (list, tuple)) else ())
+        if isinstance(item, (list, tuple)) and len(item) == 3
+    ]
+    return [*found, *panels(str(message.content), message_marks(message))]
+
+
+def titles_of(message: Any) -> str:
+    """What was done, for a place that prints a message without an answer."""
+    return "\n".join(title for _, title, _ in message_panels(message))
+
+
 __all__ = [
     "MARKS_KEY",
+    "PANELS_KEY",
     "HostedText",
     "Mark",
     "answer_of",
@@ -788,11 +807,13 @@ __all__ = [
     "event_marks",
     "message_as_shown",
     "message_marks",
+    "message_panels",
     "panels",
     "plain_marks",
     "render",
     "shifted",
     "shorten_panels",
     "status_lines",
+    "titles_of",
     "to_markdown",
 ]

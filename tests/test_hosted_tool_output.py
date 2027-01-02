@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from acp_fakes import CREDENTIAL
 from test_acp_sessions import hosted, until  # noqa: F401 - a fixture
 from test_hosted_text import LINE, panel
 from test_resume_protocol import Socket, frame, install
@@ -21,10 +22,11 @@ from copper_pilot_cli import copper_mcp
 from copper_pilot_cli.copper_app import CopperPilotApp
 from copper_pilot_cli.copper_graph import create_copper_graph
 from copper_pilot_cli.copper_main import _headless
-from copper_pilot_cli.copper_protocol import HostedChatClient
+from copper_pilot_cli.copper_protocol import CopperEffort, HostedChatClient
 from copper_pilot_cli.copper_widgets import MAX_WIDGET_TEXT, AssistantMessage, ToolCallMessage
 from copper_pilot_cli.hosted_text import event_as_shown, render
 from copper_pilot_cli.langchain import CopperPilotAgent
+from copper_pilot_cli.validate.reviewer import HostedTurnRunner, ReviewTurn, make_broker
 
 READ = panel("Read R4 — 1K", "<pre>{&quot;reference&quot;: &quot;R4&quot;}</pre>")
 ERC = panel("ERC Report", "<p>No ERC data available</p>")
@@ -122,8 +124,11 @@ async def test_headless(
     shown = SHOWN.format("<")
     if not args.json:
         if form == "text":  # the titles say what was done
-            printed = printed.replace("\nRead R4 — 1K\n", "", 1).replace("\nERC Report\n", "", 1)
-            printed = printed.replace("\nChecking *_N & /A\n", "", 1)
+            # Two came only with the response; each is printed once.
+            lines = ["Read R4 — 1K", "ERC Report", "Checking *_N & /A", "DRC Report", "ERC Report"]
+            titles = "".join(f"\n{line}\n" for line in lines)
+            assert printed.startswith(titles)
+            printed = printed.removeprefix(titles)
         assert " ".join(printed.split()) == " ".join(shown.split())
         return
     if args.no_stream:
@@ -139,6 +144,64 @@ async def test_headless(
     assert all("marks" not in item for item in lines)
     status = [item["data"].strip() for item in lines if item["type"] == "status"]
     assert "ERC Report\n\nNo ERC data available" in status, "as before"
+
+
+@pytest.mark.parametrize("form", ["text", "whole text", "quiet", "quiet whole text", "json"])
+async def test_headless_without_an_answer(
+    tmp_path: Path, service: Any, capsys: pytest.CaptureFixture[str], form: str
+) -> None:
+    service(ERC + DRC, ())
+    args = argparse.Namespace(
+        json=form == "json", quiet="quiet" in form, no_stream="whole" in form, mode="agent"
+    )
+    args.__dict__ |= dict.fromkeys(("effort", "model", "agent", "agent_model"))
+    agent = CopperPilotAgent(tmp_path, conversation_id="chat")
+    async with create_copper_graph(agent) as runtime:
+        assert await _headless(runtime, tmp_path, "chat", "check it", args) == 0
+    printed = capsys.readouterr().out
+    if form == "json":
+        (line,) = [item for item in map(json.loads, printed.splitlines()) if item["type"] == "text"]
+        assert line["data"] == "" and len(line["panels"]) == 2
+    else:
+        expected = [] if args.quiet else ["ERC Report", "DRC Report"]
+        assert [line for line in printed.splitlines() if line] == expected
+
+
+async def test_another_agent_without_an_answer(tmp_path: Path, service: Any) -> None:
+    service(ERC + DRC, ())
+    result = await copper_mcp.handle_ask(message="check it", workspace=str(tmp_path))
+    assert result["text"] == "ERC Report\nDRC Report"
+
+
+async def test_a_reviewer_reply_is_the_answer(tmp_path: Path, service: Any) -> None:
+    verdict = '```json\n{"findings": [], "summary": "R4 &lt; 2K"}\n```'
+    service(panel("Read R4 — 1K", '<pre>{"findings": [1]}</pre>') + verdict)
+    turn = ReviewTurn(tmp_path, "check", "chat", CopperEffort.BALANCED, make_broker(tmp_path), "r4")
+    assert (await HostedTurnRunner(CREDENTIAL)(turn)).text == verdict
+
+
+# The service ends a turn with an error, without what its tools had sent; or it has text of its own.
+@pytest.mark.parametrize("response", [ERROR, ANSWER, ERC + ANSWER, ""])
+async def test_what_came_only_while_it_was_working(
+    tmp_path: Path, service: Any, response: str
+) -> None:
+    service(response, (READ, ERC, LINE))
+    agent = CopperPilotAgent(tmp_path, conversation_id="chat")
+    async with create_copper_graph(agent) as runtime:
+        seen = []
+        for again in (False, True):
+            app = CopperPilotApp(runtime, agent.tool_broker, tmp_path, "chat")
+            async with asyncio.timeout(20), app.run_test(size=(100, 40)):
+                if not again:
+                    await app._submit("change R4 to 1K")
+                    await until(lambda app=app: app._turn_task is None)
+                await until(lambda app=app: len(app.query(ToolCallMessage)) == 2)
+                answers = [item.content for item in app.query(AssistantMessage)]
+                seen.append((cards(app), answers, app._last_assistant_content))
+        assert seen[0] == seen[1]
+        assert seen[0][0] == OUTPUT[:2] and len(seen[0][1]) == bool(response)
+        saved = (await runtime.aget_state(runtime.config("chat", tmp_path))).values["messages"]
+    assert saved[-1].content == render(response)[0], "the model is not told"
 
 
 async def test_another_agent_gets_the_answer(tmp_path: Path, service: Any) -> None:
