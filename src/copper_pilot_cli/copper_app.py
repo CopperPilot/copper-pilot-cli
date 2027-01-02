@@ -323,7 +323,7 @@ class CopperPilotApp(App[None]):
         self._cancel_requested = False
         self._assistant: AssistantMessage | None = None
         self._last_assistant_content = ""
-        self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
+        self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
         self._reasoning: ReasoningMessage | None = None
         self._tools: dict[str, ToolCallMessage] = {}
         self._subagent_tools: dict[str, ToolCallMessage] = {}
@@ -511,7 +511,7 @@ class CopperPilotApp(App[None]):
                 if message.content:
                     self._finalize_work_run()
                     marks = message_marks(message)
-                    self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
+                    self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
                     self._keep_answer(str(message.content), marks)
                     await self._mount(AssistantMessage(str(message.content), marks))
                 for call in message.tool_calls:
@@ -1030,7 +1030,7 @@ class CopperPilotApp(App[None]):
         self._turn_tool_start = len(self._tools)
         self._assistant = None
         self._last_assistant_content = ""
-        self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
+        self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
         self._reasoning = None
         self._turn_error_rendered = False
         self._turn_task = asyncio.create_task(self._run_turn(value))
@@ -1047,7 +1047,7 @@ class CopperPilotApp(App[None]):
         self._turn_tool_start = len(self._tools)
         self._assistant = None
         self._last_assistant_content = ""
-        self._answer = GrowingText(MAX_WIDGET_TEXT, plain=True)
+        self._answer = GrowingText(MAX_WIDGET_TEXT, copied=True)
         self._reasoning = None
         self._turn_error_rendered = False
         self._turn_task = asyncio.create_task(self._run_turn(None))

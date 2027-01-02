@@ -70,7 +70,7 @@ _MAX_CONVERTED = 2_000
 # ``Mark.key`` of a character reference.
 _REFERENCE = "reference"
 # And of a line break in a row of a Markdown table. Markdown has no other way to write it, so
-# editors get the tag; the terminal shows a space.
+# the tag stays where the Markdown goes on to another program; the terminal shows a space.
 _ROW_BREAK = "row"
 # The beginning of a line that may still become one.
 _MAYBE_FENCE = re.compile(r"[ \t]*(`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)?")
@@ -687,11 +687,17 @@ def as_marks(value: Any, length: int) -> tuple[Mark, ...]:
 
 
 def as_shown(
-    text: str, marks: Sequence[Mark], *, plain: bool = False, answer_only: bool = False
+    text: str,
+    marks: Sequence[Mark],
+    *,
+    plain: bool = False,
+    row_breaks: bool = False,
+    answer_only: bool = False,
 ) -> str:
     """``text`` for people: Markdown in place of the HTML in the answer.
 
-    ``plain`` is for a place that prints the Markdown instead of rendering it.
+    ``plain`` is for a place that prints the Markdown instead of rendering it. With
+    ``row_breaks`` the rows of Markdown tables keep their ``<br>``.
     """
     parts, at = [], 0
     for mark in marks:
@@ -699,7 +705,7 @@ def as_shown(
         at = mark.end
         if mark.shown is None:
             shown = "" if answer_only else text[mark.start : mark.end]
-        elif answer_only and mark.key == _ROW_BREAK:
+        elif row_breaks and mark.key == _ROW_BREAK:
             shown = text[mark.start : mark.end]
         elif plain:
             shown = mark.shown if mark.key == _REFERENCE else _without_references(mark.shown)
@@ -711,18 +717,19 @@ def as_shown(
 
 def answer_of(text: str, marks: Sequence[Mark]) -> str:
     """Only the answer, as Markdown for an editor: without status lines and panels."""
-    return as_shown(text, marks, answer_only=True)
+    return as_shown(text, marks, row_breaks=True, answer_only=True)
 
 
 class GrowingText:
     """A text as it arrives, as it is shown where only ``limit`` bytes are.
 
-    The output of tools is shortened first, then left out; the answer comes last.
+    The output of tools is shortened first, then left out; the answer comes last. ``copied``
+    is for a text that goes to the clipboard, not to the screen.
     """
 
-    def __init__(self, limit: int, *, plain: bool = False) -> None:
+    def __init__(self, limit: int, *, copied: bool = False) -> None:
         self._limit = limit
-        self._plain = plain
+        self._copied = copied
         self._text = ""
         self._marks: tuple[Mark, ...] = ()
 
@@ -735,8 +742,8 @@ class GrowingText:
         short, left = self._text, self._marks
         for chars in (_SHORT_PANEL_CHARS, 1_000, 0):
             short, left = shorten_panels(short, left, self._limit, chars)
-        shown = as_shown(short, left, plain=self._plain)
-        return shown if short is self._text or self._plain else f"{shown}\n\n{_SHORTENED}"
+        shown = as_shown(short, left, plain=self._copied, row_breaks=self._copied)
+        return shown if short is self._text or self._copied else f"{shown}\n\n{_SHORTENED}"
 
 
 def status_lines(text: str, marks: Sequence[Mark]) -> Iterator[str]:
@@ -766,9 +773,9 @@ def event_as_shown(event: dict[str, Any]) -> str:
     return as_shown(str(event.get("data") or ""), event_marks(event), plain=True)
 
 
-def message_as_shown(message: Any) -> str:
+def message_as_shown(message: Any, *, row_breaks: bool = False) -> str:
     """The content of a saved message, for a place that prints it."""
-    return as_shown(str(message.content), message_marks(message), plain=True)
+    return as_shown(str(message.content), message_marks(message), plain=True, row_breaks=row_breaks)
 
 
 def message_marks(message: Any) -> tuple[Mark, ...]:
