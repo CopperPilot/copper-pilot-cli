@@ -17,6 +17,7 @@ from copper_pilot_cli.copper_main import (
     parser,
 )
 from copper_pilot_cli.copper_protocol import CopperEffort
+from copper_pilot_cli.copper_tools import ApprovalMode
 
 
 def test_chat_cli_defaults_to_current_directory_and_fresh_thread() -> None:
@@ -150,15 +151,13 @@ def test_load_acp_runner_reraises_unrelated_import_errors(monkeypatch) -> None:
         load_acp_runner()
 
 
-def test_cli_main_acp_runs_server(monkeypatch) -> None:
-    calls: list[str] = []
+def test_cli_main_acp_runs_server_in_auto_by_default(monkeypatch) -> None:
+    calls: list[ApprovalMode] = []
     monkeypatch.setattr(sys, "argv", ["copper-pilot", "acp"])
-    monkeypatch.setattr(
-        "copper_pilot_cli.copper_main.load_acp_runner", lambda: lambda: calls.append("run")
-    )
+    monkeypatch.setattr("copper_pilot_cli.copper_main.load_acp_runner", lambda: calls.append)
     monkeypatch.setattr("copper_pilot_cli.copper_main.configure_diagnostics", lambda: None)
     cli_main()
-    assert calls == ["run"]
+    assert calls == [ApprovalMode.AUTO]
 
 
 def test_cli_main_acp_exits_2_when_sdk_missing(monkeypatch, capsys) -> None:
@@ -175,7 +174,7 @@ def test_cli_main_acp_exits_2_when_sdk_missing(monkeypatch, capsys) -> None:
 
 
 def test_cli_main_acp_keyboard_interrupt_exits_130(monkeypatch) -> None:
-    def interrupted():
+    def interrupted(_approval):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(sys, "argv", ["copper-pilot", "acp"])
@@ -264,6 +263,12 @@ def test_normalize_argv_maps_acp_auth_onto_auth() -> None:
     # T3 Code appends the login method's args to the agent command.
     assert normalize_argv(["acp", "auth", "login"]) == ["auth", "login"]
     assert normalize_argv(["acp", "auth"]) == ["auth"]
+    # A client appends the sign-in arguments to the command it starts.
+    strict = ["acp", "--approval", "manual", "auth", "login", "--json"]
+    assert normalize_argv(strict) == ["auth", "login", "--json"]
+    assert normalize_argv(["acp", "--approval=manual", "auth", "login"]) == ["auth", "login"]
+    assert normalize_argv(["acp", "--approval", "manual"]) == ["acp", "--approval", "manual"]
+    assert normalize_argv(["acp", "--approval"]) == ["acp", "--approval"]
 
 
 def test_normalize_argv_leaves_other_commands_alone() -> None:

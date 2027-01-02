@@ -6,9 +6,11 @@ import contextlib
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 from urllib.parse import urlparse
 
 DEFAULT_API_URL = "https://copperpilot.ai"
@@ -161,6 +163,97 @@ def atomic_write_text(destination: Path, text: str, *, mode: int | None = None) 
         with contextlib.suppress(OSError):
             temporary.unlink()
         raise
+
+
+class LockBusyError(RuntimeError):
+    """Another process holds the lock."""
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(path: Path) -> IO[str] | None:
+        handle = open(path, "a")  # noqa: SIM115 - open for as long as the lock is held
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            handle.close()
+            return None
+        except BaseException:
+            handle.close()
+            raise
+        return handle
+
+    def _release(handle: IO[str], path: Path, *, remove: bool) -> None:
+        with contextlib.suppress(OSError):
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        with contextlib.suppress(OSError):
+            handle.close()
+        if remove:
+            with contextlib.suppress(OSError):  # somebody else has it open by now
+                path.unlink()
+
+else:
+    import fcntl
+
+    def _try_lock(path: Path) -> IO[str] | None:
+        while True:
+            handle = open(path, "a")  # noqa: SIM115 - open for as long as the lock is held
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.path.samestat(os.fstat(handle.fileno()), path.stat()):
+                    return handle
+            except BlockingIOError:
+                handle.close()
+                return None
+            except FileNotFoundError:
+                pass
+            except BaseException:
+                handle.close()
+                raise
+            handle.close()  # the last holder removed this file; lock the new one
+
+    def _release(handle: IO[str], path: Path, *, remove: bool) -> None:
+        if remove:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        with contextlib.suppress(OSError):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            handle.close()
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, *, seconds: float = 0.0, remove: bool = False) -> Generator[None]:
+    """Hold an exclusive lock on ``path``; the system releases it if the process dies.
+
+    Not reentrant. ``remove`` deletes the file afterwards, for locks that come in large
+    numbers. What goes wrong while releasing is ignored: the work is done by then.
+
+    Raises:
+        LockBusyError: It is still taken after ``seconds``.
+        OSError: There can be no lock here (a read-only or some network folders).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + seconds
+    while (handle := _try_lock(path)) is None:
+        if time.monotonic() >= deadline:
+            raise LockBusyError(str(path))
+        time.sleep(0.02)
+    try:
+        yield
+    finally:
+        _release(handle, path, remove=remove)
+
+
+def remove_unused_locks(folder: Path) -> None:
+    """Delete the ``*.lock`` files nobody holds: a process that was killed leaves its own."""
+    for path in folder.glob("*.lock"):
+        with contextlib.suppress(OSError):
+            if (handle := _try_lock(path)) is not None:
+                _release(handle, path, remove=True)
 
 
 @contextlib.contextmanager

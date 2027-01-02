@@ -94,7 +94,7 @@ ACP_INSTALL_HINT = (
 )
 
 
-def load_acp_runner() -> Callable[[], None]:
+def load_acp_runner() -> Callable[..., None]:
     """Import the ACP entrypoint lazily so the base install stays SDK-free."""
     try:
         from copper_pilot_cli.copper_acp import run_acp
@@ -305,6 +305,16 @@ def command_parser(command: str) -> argparse.ArgumentParser:
         result.add_argument("--relay", default=None, help=argparse.SUPPRESS)
         return result
     if command == "acp":
+        result.add_argument(
+            "--approval",
+            choices=[ApprovalMode.AUTO.value, ApprovalMode.MANUAL.value],
+            default=ApprovalMode.AUTO.value,
+            help=(
+                "auto (default): routine writes and ordinary commands run without asking. "
+                "manual: the client approves every write, command and read outside the "
+                "workspace, one at a time (docs/acp.md)"
+            ),
+        )
         return result
     if command == "update":
         result.add_argument(
@@ -912,11 +922,15 @@ def normalize_argv(argv: list[str]) -> list[str]:
 
     ACP clients such as T3 Code run a terminal login method by appending its
     arguments to the agent command, so the advertised ``auth login`` arrives as
-    ``copper-pilot acp auth login``. Treat that spelling as the auth command.
+    ``copper-pilot acp auth login``, or ``copper-pilot acp --approval manual auth
+    login``. Treat that spelling as the auth command.
     """
-    if argv[:2] == ["acp", "auth"]:
-        return argv[1:]
-    return argv
+    if argv[:1] != ["acp"]:
+        return argv
+    index = 1
+    while index < len(argv) and argv[index].startswith("--approval"):
+        index += 1 if "=" in argv[index] else 2
+    return argv[index:] if argv[index : index + 1] == ["auth"] else argv
 
 
 def cli_main() -> None:
@@ -943,7 +957,7 @@ def cli_main() -> None:
             print(f"copper-pilot: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
         try:
-            run_acp()
+            run_acp(ApprovalMode(args.approval))
         except KeyboardInterrupt:
             raise SystemExit(130) from None
         return

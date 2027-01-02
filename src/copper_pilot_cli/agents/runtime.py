@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import re
 from collections.abc import AsyncIterator, Callable
@@ -23,6 +24,7 @@ from typing import Any
 import yaml
 from langchain_core.messages import BaseMessage, HumanMessage
 
+from copper_pilot_cli import pinned_files
 from copper_pilot_cli.agents import PROVIDER_LABELS, AgentSelection, Provider
 from copper_pilot_cli.agents import errors as agent_errors
 from copper_pilot_cli.agents.handoff import build_handoff, seeded_prompt
@@ -83,6 +85,7 @@ class BridgeBroker:
             parent.always_allow_shell_commands,
             parent.always_allow_dangerous_shell_commands,
             parent.has_approver,
+            parent.strict,
         )
         if self._broker is None or key != self._key:
             self._broker = LocalToolBroker(
@@ -96,9 +99,15 @@ class BridgeBroker:
                 # Design files written by the agent's CopperPilot edit tools
                 # (inside the workspace) are routine under Auto, like a subagent's.
                 routine_kicad_writes=True,
+                strict=parent.strict,
             )
             self._key = key
         return self._broker
+
+    def begin_turn(self) -> None:
+        """A call id of an earlier turn names a new call now."""
+        if self._broker is not None:
+            self._broker.forget_results()
 
     async def execute(self, request: ToolRequest) -> Any:
         return await self.current().execute(request)
@@ -121,6 +130,7 @@ class AgentSessions:
         self._tool_session_factory = tool_session_factory
         self._sessions: dict[str, AgentSession] = {}
         self._tools: dict[str, tuple[ToolSessionClient, ToolProxy]] = {}
+        self._bridges: dict[str, BridgeBroker] = {}
         self._active: AgentSession | None = None
 
     def factories(self) -> dict[Provider, SessionFactory]:
@@ -186,11 +196,13 @@ class AgentSessions:
                 await original_close()
             finally:
                 self._tools.pop(thread_id, None)
+                self._bridges.pop(thread_id, None)
                 await tools.aclose()
 
         session.aclose = close
         self._sessions[thread_id] = session
         self._tools[thread_id] = (tools, proxy)
+        self._bridges[thread_id] = bridge
         return session, True
 
     async def compact(self, thread_id: str) -> str:
@@ -274,6 +286,7 @@ class AgentSessions:
         self._active = session
         tools, proxy = self._tools[thread_id]
         proxy.mode = mode
+        self._bridges[thread_id].begin_turn()
         final: list[CopperEvent] = []
         try:
             async for event in session.run_turn(seeded_prompt(handoff, prompt), context):
@@ -317,12 +330,12 @@ def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str
     title = (lines[0] if lines else "Agent plan")[:80]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:48] or "agent-plan"
     directory = workspace / ".copperpilot" / "plans"
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{slug}.plan.md"
-    counter = 2
-    while path.exists():
-        path = directory / f"{slug}-{counter}.plan.md"
-        counter += 1
+    # Resolved once: what is checked here is what is written to below.
+    folder = directory.resolve()
+    if not folder.is_relative_to(workspace.resolve()):
+        raise agent_errors.AgentError(
+            agent_errors.UNKNOWN, ".copperpilot/plans links to a folder outside the workspace."
+        )
     overview = next((line for line in lines[1:] if line), "")[:300]
     frontmatter = yaml.safe_dump(
         {
@@ -335,22 +348,39 @@ def save_agent_plan(workspace: Path, plan: str, provider: Provider) -> tuple[str
         sort_keys=False,
         allow_unicode=True,
     )
-    path.write_text(f"---\n{frontmatter}---\n\n{plan.strip()}\n", encoding="utf-8")
-    return path.relative_to(workspace).as_posix(), title
+    data = f"---\n{frontmatter}---\n\n{plan.strip()}\n".encode("utf-8", "replace")
+    for counter in range(1, 1000):
+        name = f"{slug}.plan.md" if counter == 1 else f"{slug}-{counter}.plan.md"
+        try:
+            # Never through a link, even one that leads nowhere yet.
+            pinned_files.create_file(folder / name, data)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise agent_errors.AgentError(
+                agent_errors.UNKNOWN, f"Could not save the plan: {exc}"
+            ) from exc
+        return (directory / name).relative_to(workspace).as_posix(), title
+    raise agent_errors.AgentError(
+        agent_errors.UNKNOWN, f"There are too many plans named {slug} in .copperpilot/plans."
+    )
 
 
 def set_plan_status(workspace: Path, relative: str, status: str) -> None:
     """``overall_status`` of a saved plan (open → running → done)."""
-    path = workspace / relative
+    pattern = re.compile(rb"^overall_status: [^\r\n]*", re.MULTILINE)
     try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return
-    updated = re.sub(
-        r"^overall_status: .*$", f"overall_status: {status}", text, count=1, flags=re.MULTILINE
-    )
-    if updated != text:
-        path.write_text(updated, encoding="utf-8")
+        path = (workspace / relative).resolve()
+        if not path.is_relative_to(workspace.resolve() / ".copperpilot" / "plans"):
+            return
+        text = pinned_files.read_bytes(path)
+        updated = pattern.sub(f"overall_status: {status}".encode(), text, count=1)
+        if updated != text:
+            expected = pinned_files.Expected(hashlib.sha256(text).hexdigest())
+            with pinned_files.writing(path):
+                pinned_files.replace_file(path, expected, updated)
+    except (OSError, RuntimeError):
+        logger.debug("The plan's status was not saved", exc_info=True)
 
 
 def build_prompt(plan: PlanContext, prompt: str) -> str:

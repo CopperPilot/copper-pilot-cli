@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import copy
 import hashlib
 import json
 import mimetypes
 import re
 import shlex
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -17,6 +20,15 @@ from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import ToolMessage
 
+from copper_pilot_cli.approval_detail import (
+    APPROVAL_TIMEOUT_SECONDS,
+    ActionDetail,
+    NotShowable,
+    PathState,
+    changed_since,
+    describe_action,
+    is_still,
+)
 from copper_pilot_cli.copper_background import (
     DEFAULT_FOREGROUND_SECONDS,
     BackgroundProcessManager,
@@ -25,6 +37,15 @@ from copper_pilot_cli.copper_background import (
 )
 from copper_pilot_cli.copper_config import app_home
 from copper_pilot_cli.copper_protocol import MAX_TOOL_RESULT_BYTES, ToolRequest
+from copper_pilot_cli.pinned_files import (
+    Expected,
+    TargetChanged,
+    TargetMoved,
+    WriteGuard,
+    guarding,
+    read_bytes,
+    sha256_of,
+)
 from copper_pilot_cli.shell_scope import classify_outside_workspace
 
 if TYPE_CHECKING:
@@ -69,6 +90,10 @@ class ToolRejected(RuntimeError):
     """The user or local policy rejected a tool."""
 
 
+class _Stale(Exception):
+    """A write whose ``if_match`` is not the file's content any more."""
+
+
 @dataclass(frozen=True, slots=True)
 class ApprovalRequest:
     """One hosted tool call awaiting local review."""
@@ -81,6 +106,10 @@ class ApprovalRequest:
     # Set when a shell command reaches outside the workspace. Front ends show
     # it and must not offer an "always allow" for the request.
     outside_workspace: str | None = None
+    # Strict approval only: exactly what will run (see ``approval_detail``).
+    detail: ActionDetail | None = None
+    # Strict approval only: refuse when nobody answered by then (``time.monotonic``).
+    deadline: float | None = None
 
 
 ApprovalHandler = Callable[[ApprovalRequest], Awaitable[bool]]
@@ -490,8 +519,12 @@ class LocalToolBroker:
         routine_kicad_writes: bool = False,
         routine_skill_writes: bool = False,
         cas_writes: bool = True,
+        strict: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
+        # Every write, command and read outside the workspace asks, whatever ``mode``
+        # says, with an exact description that is checked again before it runs.
+        self.strict = strict
         # See ``routine_action``: KiCad design writes from a delegated subagent turn.
         self.routine_kicad_writes = routine_kicad_writes
         # See ``routine_action``: skill installs (standalone MCP server only).
@@ -503,12 +536,16 @@ class LocalToolBroker:
         self.ask_user = ask_user or self._no_question_handler
         self.always_allow_shell_commands = always_allow_shell_commands
         self.always_allow_dangerous_shell_commands = always_allow_dangerous_shell_commands
-        self._results: dict[str, Any] = {}
-        self._inflight: dict[str, asyncio.Task[Any]] = {}
+        # Answers of this turn by ``_call_key``: a call sent again gets its first answer.
+        self._results: dict[Any, Any] = {}
+        self._inflight: dict[Any, asyncio.Task[Any]] = {}
         # Actions refused because nobody could answer the approval (headless, MCP).
         self.unanswered = 0
         # Batched tool calls run concurrently; prompts to the user must not.
         self._prompt_lock = asyncio.Lock()
+        # Strict approval: a write runs before the next one is described, so a
+        # batch of edits to one file does not invalidate its own approvals.
+        self._strict_write_lock = asyncio.Lock()
         self.background = BackgroundProcessManager()
         self.foreground_seconds = DEFAULT_FOREGROUND_SECONDS
         self._middleware: FilesystemMiddleware[Any, Any] | None = None
@@ -532,10 +569,11 @@ class LocalToolBroker:
         return self._native_backend
 
     def _configure_native_tools(self) -> None:
-        from deepagents.backends import LocalShellBackend
         from deepagents.middleware.filesystem import FilesystemMiddleware
 
-        self._native_backend = LocalShellBackend(
+        from copper_pilot_cli.guarded_backend import GuardedBackend
+
+        self._native_backend = GuardedBackend(
             root_dir=self.workspace,
             virtual_mode=True,
             timeout=120,
@@ -543,6 +581,7 @@ class LocalToolBroker:
             inherit_env=True,
             env=shell_environment(),
         )
+        self._native_backend.pin_reads = self.strict
         self._middleware = FilesystemMiddleware(
             backend=self._native_backend,
             tools="all",
@@ -583,6 +622,10 @@ class LocalToolBroker:
 
         if self._inflight:
             raise RuntimeError("Cannot begin a turn while a local tool is running.")
+        self.forget_results()
+
+    def forget_results(self) -> None:
+        """Run every later call, also one that looks like an earlier turn's."""
         self._results.clear()
 
     async def cancel_all(self) -> None:
@@ -598,19 +641,33 @@ class LocalToolBroker:
             await asyncio.gather(*tasks, return_exceptions=True)
         await self.background.kill_all()
 
-    async def execute(self, request: ToolRequest) -> Any:
-        if request.tool_call_id in self._results:
-            return self._results[request.tool_call_id]
-        if request.tool_call_id in self._inflight:
-            return await self._inflight[request.tool_call_id]
+    async def execute(self, request: ToolRequest, *, replay: bool = True) -> Any:
+        """Run one call, or return its answer when the same call is sent again.
+
+        Another action under a used id is a call of its own, never the old answer.
+        ``replay=False`` is for callers that send every call once.
+        """
+        if not replay:
+            key: Any = object()
+            task = asyncio.create_task(self._execute_once(request))
+            self._inflight[key] = task
+            try:
+                return await task
+            finally:
+                self._inflight.pop(key, None)
+        key = _call_key(request)
+        if key in self._results:
+            return self._results[key]
+        if key in self._inflight:
+            return await self._inflight[key]
         task = asyncio.create_task(self._execute_once(request))
-        self._inflight[request.tool_call_id] = task
+        self._inflight[key] = task
         try:
             result = await task
-            self._results[request.tool_call_id] = result
+            self._results[key] = result
             return result
         finally:
-            self._inflight.pop(request.tool_call_id, None)
+            self._inflight.pop(key, None)
 
     async def _authorized(
         self,
@@ -618,9 +675,10 @@ class LocalToolBroker:
         canonical_name: str,
         *,
         external: bool = False,
+        target: str = "",
     ) -> None:
         if external:
-            if self._is_external_kicad_library_read(request, canonical_name):
+            if self._is_external_kicad_library_read(request, canonical_name, target):
                 return
             raise ToolRejected("Paths outside the workspace are not available.")
         if canonical_name == "execute":
@@ -701,6 +759,125 @@ class LocalToolBroker:
             )
         if not approved:
             raise ToolRejected(f"blocked: outside the workspace ({scope}); the user declined")
+
+    def _strictly_gated(
+        self, request: ToolRequest, canonical_name: str, external: bool, target: str
+    ) -> bool:
+        if external:
+            # Other paths outside the workspace are refused by ``_authorized``.
+            return self._is_external_kicad_library_read(request, canonical_name, target)
+        return canonical_name in _MUTATION_TOOLS or canonical_name == "execute"
+
+    async def _execute_strict(
+        self, request: ToolRequest, canonical_name: str, external: bool, guard: WriteGuard
+    ) -> Any:
+        """Ask with the exact action, check that nothing moved, then run that action."""
+        # What is shown is what runs: nobody else holds these arguments.
+        request = request.model_copy(update={"arguments": copy.deepcopy(request.arguments)})
+        # Counted from the arrival: time spent waiting for earlier writes is gone too.
+        deadline = time.monotonic() + APPROVAL_TIMEOUT_SECONDS
+        if canonical_name not in _MUTATION_TOOLS:
+            return await self._ask_and_run(request, canonical_name, external, guard, deadline)
+        async with self._strict_write_lock:
+            return await self._ask_and_run(request, canonical_name, external, guard, deadline)
+
+    async def _ask_and_run(
+        self,
+        request: ToolRequest,
+        canonical_name: str,
+        external: bool,
+        guard: WriteGuard,
+        deadline: float,
+    ) -> Any:
+        try:
+            detail = await asyncio.to_thread(
+                describe_action, self.workspace, canonical_name, request.arguments
+            )
+        except NotShowable as exc:
+            raise ToolRejected(f"{request.tool_name} was refused: {exc}.") from exc
+        # Its folders stay open from here until the action is done.
+        with contextlib.closing(detail):
+            await self._authorize_strict(request, canonical_name, detail, deadline)
+            return await self._dispatch_strict(request, canonical_name, external, detail, guard)
+
+    async def _authorize_strict(
+        self, request: ToolRequest, canonical_name: str, detail: ActionDetail, deadline: float
+    ) -> None:
+        # A link may have moved since the call was sorted into inside and outside.
+        for item in detail.paths:
+            library = canonical_name in _READ_TOOLS and self._is_external_kicad_library_read(
+                request, canonical_name, item.path
+            )
+            if not item.inside and not library:
+                raise ToolRejected("Paths outside the workspace are not available.")
+        expected = self._if_match(request) if canonical_name in _CAS_WRITE_TOOLS else None
+        if expected is not None and detail.paths[0].sha256 != expected:
+            raise _Stale
+        scope = (
+            outside_workspace_reason(detail.command, self.workspace)
+            if canonical_name == "execute"
+            else next((f"reads {item.path}" for item in detail.paths if not item.inside), None)
+        )
+        approved = await self.approve(
+            ApprovalRequest(
+                tool_call_id=request.tool_call_id,
+                tool_name=request.tool_name,
+                arguments=copy.deepcopy(request.arguments),
+                reason=f"Outside the workspace: {scope}" if scope else "Local side effect",
+                canonical_name=canonical_name,
+                outside_workspace=scope,
+                detail=detail,
+                deadline=deadline,
+            )
+        )
+        if not approved:
+            raise ToolRejected(f"{request.tool_name} was rejected.")
+        changed = await asyncio.to_thread(changed_since, self.workspace, detail)
+        if changed is not None:
+            raise ToolRejected(_changed_while_asking(changed))
+
+    async def _dispatch_strict(
+        self,
+        request: ToolRequest,
+        canonical_name: str,
+        external: bool,
+        detail: ActionDetail,
+        guard: WriteGuard,
+    ) -> Any:
+        """Run the approved action on the approved target, whatever the path leads to now."""
+        arguments, _now_external = self._normalize_arguments(request, canonical_name)
+        arguments.pop("if_match", None)
+        if canonical_name == "execute":
+            return await self._dispatch(request, canonical_name, arguments, external, guard)
+        target = detail.paths[0]
+        guard.path = Path(target.path)
+        arguments["file_path"] = (
+            target.path if external else "/" + guard.path.relative_to(self.workspace).as_posix()
+        )
+        if canonical_name in _READ_TOOLS:
+            return await self._read_approved(request, canonical_name, target, guard)
+        if target.state not in {"file", "missing"} and canonical_name != "delete":
+            return {"error": f"{target.path} is not a file."}
+        guard.expected = Expected(target.sha256, target.folders)
+        guard.check = lambda parent: is_still(target, parent)
+        result = await self._dispatch(request, canonical_name, arguments, external, guard)
+        if isinstance(guard.failure, (TargetMoved, TargetChanged)):
+            raise ToolRejected(_changed_while_asking(target.path)) from guard.failure
+        return result
+
+    async def _read_approved(
+        self, request: ToolRequest, canonical_name: str, target: PathState, guard: WriteGuard
+    ) -> Any:
+        """Read a file outside the project that the user allowed, and only that content."""
+        if target.state == "missing":
+            return {"error": f"Error: File '{target.path}' not found"}
+        try:
+            data = await asyncio.to_thread(read_bytes, Path(target.path))
+        except OSError as exc:
+            raise ToolRejected(_changed_while_asking(target.path)) from exc
+        if hashlib.sha256(data).hexdigest() != target.sha256:
+            raise ToolRejected(_changed_while_asking(target.path))
+        return self._read_result(request, canonical_name, target.path, data, guard)
 
     def _virtual_path(self, raw: object) -> tuple[str, bool]:
         resolved = _resolve_path(self.workspace, raw)
@@ -799,40 +976,57 @@ class LocalToolBroker:
 
         canonical_name = canonical_tool_name(request.tool_name)
         arguments, external = self._normalize_arguments(request, canonical_name)
-        if self.cas_writes and canonical_name in _CAS_WRITE_TOOLS:
-            refused = self._cas_refusal(request, arguments, external)
-            if refused is not None:
-                return refused
-        await self._authorized(request, canonical_name, external=external)
-        result = await self._dispatch(request, canonical_name, arguments, external)
+        try:
+            return await self._run_local(request, canonical_name, arguments, external)
+        except _Stale:
+            shown = str(request.arguments.get("file_path") or arguments["file_path"])
+            return {
+                "error": f"{shown} changed since it was read; re-read and retry",
+                "code": FILE_CHANGED_CODE,
+            }
+
+    async def _run_local(
+        self,
+        request: ToolRequest,
+        canonical_name: str,
+        arguments: dict[str, Any],
+        external: bool,
+    ) -> Any:
+        guard = WriteGuard()
+        arguments.pop("if_match", None)
+        target = str(arguments.get("file_path") or "")
+        if self.strict and self._strictly_gated(request, canonical_name, external, target):
+            result = await self._execute_strict(request, canonical_name, external, guard)
+        else:
+            expected = self._if_match(request) if canonical_name in _CAS_WRITE_TOOLS else None
+            # Nobody is asked about a write that is stale already. Files outside the
+            # project are never looked at: the write is refused below.
+            if expected is not None and not external:
+                current = file_sha256(self._disk_path(arguments["file_path"], external))
+                if current != expected:
+                    raise _Stale
+                guard.expected = Expected(expected)
+            await self._authorized(request, canonical_name, external=external, target=target)
+            result = await self._dispatch(request, canonical_name, arguments, external, guard)
+            if isinstance(guard.failure, (TargetMoved, TargetChanged)):
+                raise _Stale from guard.failure
         if (
             self.cas_writes
             and canonical_name in _CAS_READ_TOOLS | _CAS_WRITE_TOOLS
             and isinstance(result, dict)
             and not result.get("error")
-        ):
             # Reads: the bytes read; writes: the bytes written (the next if_match).
-            digest = file_sha256(self._disk_path(arguments["file_path"], external))
-            if digest is not None:
-                result = {**result, "content_sha256": digest}
+            and guard.digest is not None
+        ):
+            result = {**result, "content_sha256": guard.digest}
         return result
 
-    def _cas_refusal(
-        self, request: ToolRequest, arguments: dict[str, Any], external: bool
-    ) -> dict[str, Any] | None:
-        """Refuse a write whose ``if_match`` no longer matches the file on disk."""
-        expected = request.if_match or arguments.pop("if_match", None)
-        arguments.pop("if_match", None)
-        if not isinstance(expected, str) or not expected:
+    def _if_match(self, request: ToolRequest) -> str | None:
+        """The content the caller last read, when it asks for compare-and-swap."""
+        expected = request.if_match or request.arguments.get("if_match")
+        if not self.cas_writes or not isinstance(expected, str) or not expected:
             return None
-        current = file_sha256(self._disk_path(arguments["file_path"], external))
-        if current == expected.strip().lower():
-            return None
-        shown = str(request.arguments.get("file_path") or arguments["file_path"])
-        return {
-            "error": f"{shown} changed since it was read; re-read and retry",
-            "code": FILE_CHANGED_CODE,
-        }
+        return expected.strip().lower()
 
     async def _dispatch(
         self,
@@ -840,22 +1034,58 @@ class LocalToolBroker:
         canonical_name: str,
         arguments: dict[str, Any],
         external: bool,
+        guard: WriteGuard,
     ) -> Any:
-        if canonical_name == "read_binary_file":
-            return await self._read_binary(arguments["file_path"], external=external)
-        if canonical_name == "read_file" and (
-            external or request.arguments.get("purpose") in RAW_KICAD_READ_PURPOSES
-        ):
-            return self._read_text_window(
-                self._disk_path(arguments["file_path"], external),
-                offset=request.arguments.get("offset"),
-                limit=request.arguments.get("limit"),
-            )
-        if canonical_name == "write_binary_file":
-            return await self._write_binary(arguments)
         if canonical_name == "execute":
             return await self._execute_shell(arguments)
-        return await self._execute_native(request, canonical_name, arguments)
+        if canonical_name == "read_binary_file" or (
+            canonical_name == "read_file"
+            and (external or request.arguments.get("purpose") in RAW_KICAD_READ_PURPOSES)
+        ):
+            path = self._disk_path(arguments["file_path"], external)
+            shown = str(path) if canonical_name == "read_file" else arguments["file_path"]
+            try:
+                # Strict: never through a link that was put there after the check.
+                data = await asyncio.to_thread(
+                    lambda: read_bytes(path) if self.strict else path.read_bytes()
+                )
+            except FileNotFoundError:
+                return {"error": f"Error: File '{shown}' not found"}
+            except OSError as exc:
+                return {"error": f"Error reading {shown}: {exc}"}
+            return self._read_result(request, canonical_name, shown, data, guard)
+        if canonical_name == "read_file":
+            return await self._read_native(request, arguments, guard)
+        with guarding(guard):
+            if canonical_name == "write_binary_file":
+                return await self._write_binary(arguments)
+            return await self._execute_native(request, canonical_name, arguments)
+
+    async def _read_native(
+        self, request: ToolRequest, arguments: dict[str, Any], guard: WriteGuard
+    ) -> dict[str, Any]:
+        """Deep Agents' read, with a hash only when the file held still meanwhile."""
+        path = self._disk_path(arguments["file_path"], False)
+        before = file_sha256(path) if self.cas_writes else None
+        result = await self._execute_native(request, "read_file", arguments)
+        if before is not None and file_sha256(path) == before:
+            guard.digest = before
+        return result
+
+    def _read_result(
+        self,
+        request: ToolRequest,
+        canonical_name: str,
+        shown: str,
+        data: bytes,
+        guard: WriteGuard,
+    ) -> dict[str, Any]:
+        guard.digest = hashlib.sha256(data).hexdigest()
+        if canonical_name == "read_binary_file":
+            return self._binary_result(shown, data)
+        return self._text_window(
+            data, offset=request.arguments.get("offset"), limit=request.arguments.get("limit")
+        )
 
     async def _execute_shell(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Run a shell command with the desktop foreground-to-background contract.
@@ -884,14 +1114,21 @@ class LocalToolBroker:
         )
 
     @staticmethod
-    def _is_external_kicad_library_read(request: ToolRequest, canonical_name: str) -> bool:
-        """Only flagged, read-only requests for KiCad library files leave the workspace."""
+    def _is_external_kicad_library_read(
+        request: ToolRequest, canonical_name: str, target: str
+    ) -> bool:
+        """Only flagged, read-only requests for KiCad library files leave the workspace.
+
+        ``target`` is the canonical path that will be read. Its name decides:
+        ``part.kicad_sym`` may be a link to anything.
+        """
         if canonical_name not in {"read_file", "read_binary_file"}:
             return False
         if request.arguments.get("external") is not True:
             return False
-        suffix = PurePosixPath(str(request.arguments.get("file_path") or "")).suffix.lower()
-        return suffix in EXTERNAL_KICAD_LIBRARY_SUFFIXES
+        raw = str(request.arguments.get("file_path"))
+        suffixes = {PurePosixPath(raw).suffix.lower(), Path(target).suffix.lower()}
+        return suffixes <= EXTERNAL_KICAD_LIBRARY_SUFFIXES
 
     def _disk_path(self, file_path: str, external: bool) -> Path:
         """Map a normalized path (absolute when external, else "/rel") to disk."""
@@ -900,7 +1137,7 @@ class LocalToolBroker:
         return self.workspace / file_path.lstrip("/")
 
     @staticmethod
-    def _read_text_window(path: Path, *, offset: Any = None, limit: Any = None) -> dict[str, Any]:
+    def _text_window(data: bytes, *, offset: Any = None, limit: Any = None) -> dict[str, Any]:
         """Raw text for internal KiCad reads, whole or one frame-sized page.
 
         A first read that fits one frame returns the whole file with no
@@ -911,12 +1148,7 @@ class LocalToolBroker:
         (Connector_Generic.kicad_sym is 6.7 MB) take this path too, which the
         Deep Agents read cannot (it only sees the workspace).
         """
-        try:
-            text = path.read_bytes().decode("utf-8", errors="replace")
-        except FileNotFoundError:
-            return {"error": f"Error: File '{path}' not found"}
-        except OSError as exc:
-            return {"error": f"Error reading {path}: {exc}"}
+        text = data.decode("utf-8", errors="replace")
         paged = offset is not None or limit is not None
         if not paged and len(json.dumps(text)) <= _DIRECT_READ_MAX_BYTES:
             return {"result": text}
@@ -940,16 +1172,10 @@ class LocalToolBroker:
             span += f" | next offset {end}"
         return {"result": f"@@ {span} @@\n" + "\n".join(shown)}
 
-    async def _read_binary(self, file_path: str, *, external: bool = False) -> dict[str, Any]:
-        # Read bytes from disk: the native read is a text window (2000 lines by
+    @staticmethod
+    def _binary_result(file_path: str, data: bytes) -> dict[str, Any]:
+        # The file's bytes: the native read is a text window (2000 lines by
         # default), which silently cut text files and mangled unknown binaries.
-        path = self._disk_path(file_path, external)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError:
-            return {"error": f"Error: File '{file_path}' not found"}
-        except OSError as exc:
-            return {"error": f"Error reading {file_path}: {exc}"}
         if (len(data) + 2) // 3 * 4 > _DIRECT_READ_MAX_BYTES:
             return {
                 "error": f"{file_path} is too large to send ({len(data)} bytes; "
@@ -995,13 +1221,26 @@ class LocalToolBroker:
 def file_sha256(path: Path) -> str | None:
     """Hex sha256 of a file's bytes, or None when it cannot be read."""
     try:
-        digest = hashlib.sha256()
         with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
+            return sha256_of(handle.fileno())
     except OSError:
         return None
-    return digest.hexdigest()
+
+
+def _call_key(request: ToolRequest) -> tuple[str, str]:
+    """A call's id with a digest of all it asks for."""
+    body = json.dumps(
+        [request.tool_name, request.arguments, request.if_match, request.timeout_ms],
+        sort_keys=True,
+        default=str,
+    )
+    return request.tool_call_id, hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()
+
+
+def _changed_while_asking(path: str) -> str:
+    return (
+        f"{path} changed while the approval was open, so nothing was done. Read it again and retry."
+    )
 
 
 def normalized_tool_names(names: Sequence[str]) -> list[str]:

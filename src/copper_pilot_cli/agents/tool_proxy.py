@@ -241,7 +241,7 @@ class ToolProxy:
     def _subagent_broker(self) -> LocalToolBroker:
         parent = self.broker
         mode = parent.mode
-        if mode is ApprovalMode.MANUAL and not parent.has_approver:
+        if mode is ApprovalMode.MANUAL and not parent.has_approver and not parent.strict:
             # Nobody can answer a prompt (headless MCP host): Auto, like `run`.
             mode = ApprovalMode.AUTO
         return LocalToolBroker(
@@ -252,6 +252,7 @@ class ToolProxy:
             always_allow_shell_commands=parent.always_allow_shell_commands,
             always_allow_dangerous_shell_commands=parent.always_allow_dangerous_shell_commands,
             routine_kicad_writes=True,
+            strict=parent.strict,
         )
 
     def _emit(self, event: CopperEvent) -> None:
