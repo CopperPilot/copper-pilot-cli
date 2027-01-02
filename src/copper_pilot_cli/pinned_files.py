@@ -390,6 +390,11 @@ def read_bytes(path: Path) -> bytes:
         raise
 
 
+def as_text(data: bytes) -> str:
+    """UTF-8 text with every line ending as ``\\n``, like ``Path.read_text``."""
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def create_file(path: Path, data: bytes, within: Chain | None = None) -> None:
     """Write a new file; ``FileExistsError`` when anything is there, a link included."""
     with WRITE_LOCK, pinned_parent(path, create=True, within=within) as parent:

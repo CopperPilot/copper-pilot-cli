@@ -24,7 +24,8 @@ The agent advertises what it supports in `initialize`:
                  "timeoutSeconds": 540},
     "privacy": {"version": 1, "agentUsageReports": true},
     "sessions": {"version": 1},
-    "providers": {"version": 1}
+    "providers": {"version": 1},
+    "skills": {"version": 1}
   }}
 }}
 ```
@@ -32,7 +33,8 @@ The agent advertises what it supports in `initialize`:
 Features that change what an existing client sees wait until the client asks for them:
 
 ```json
-{"clientCapabilities": {"_meta": {"copperpilot": {"sessions": 1, "providers": 1, "commands": 1}}}}
+{"clientCapabilities": {"_meta": {"copperpilot": {
+  "sessions": 1, "providers": 1, "commands": 1, "skills": 1}}}}
 ```
 
 - A missing key means the feature is not there. Ignore keys you do not know.
@@ -370,6 +372,38 @@ one that needs a login can, and its turns fail until the user runs `loginCommand
 `userSettings` says whether the user's own rules, hooks and MCP servers for that agent are
 `ignored` or `applied`. Show `agent_decides` and `partly` to the user.
 
+## Skills
+
+Opt in with `"skills": 1`. A skill is a set of instructions for one kind of work (review, BOM, power
+budget). Some come with CopperPilot, others from the project's `.copperpilot/skills/`.
+
+**`_copperpilot/skills/list`** `{sessionId, refresh?: bool}`:
+
+```json
+{"skills": [{"id": "review", "slash": "/review", "title": "Review", "description": "…",
+             "source": "builtin"}],
+ "complete": true, "diagnostics": ["Incomplete local skill: foo"]}
+```
+
+- `source` is `builtin` or `workspace`. Instructions are never included: the
+  description of a project skill is its `## Objective`, else the `description` of its frontmatter, else a
+  fixed text.
+- `slash` is `null` when the CLI has a command of that name: choose such a skill by `id`.
+- `complete` is `false` when CopperPilot could not be reached and only the project's skills are listed.
+- The list is kept for ten minutes, and read again when the project's skills change or on `refresh`.
+
+`available_commands_update` lists them too, with the id in `_meta.copperpilot.skill`. It is sent before
+the first turn and again when the commands changed.
+
+**Use a skill for one turn** with `session/prompt` `_meta: {"copperpilot": {"skill": "review"}}`, or by
+starting the first text block with its slash command. With the `_meta` form the text may be empty and is
+sent as it is, even if it looks like a command. Errors: `unknown_skill`; `skill_unavailable` (a project
+skill needs CopperPilot to be reachable); `skill_in_plan_mode` (CopperPilot does not use skills in Plan
+mode, local agents do). A slash command that is neither a command nor a skill is an ordinary message.
+
+`/resume` keeps the skill of the turn it resumes, unless the process was restarted in between. A prompt
+with a skill is always a new request: "continue" or "/resume" as its text resumes nothing.
+
 ## Updates, questions and commands
 
 - **Questions** use `elicitation/create` when the client advertises `elicitation.form`, else a
@@ -395,4 +429,4 @@ one that needs a login can, and its turns fail until the user runs `loginCommand
 
 `data.details` is text for people. `data.code`, when present, is one of `session_busy`, `not_owner`,
 `account_unknown`, `wrong_cwd`, `invalid_project_path`, `unknown_provider`, `provider_unavailable`,
-`unknown_model` or `unknown_effort`.
+`unknown_model`, `unknown_effort`, `unknown_skill`, `skill_unavailable` or `skill_in_plan_mode`.

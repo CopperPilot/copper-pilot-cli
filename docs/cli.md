@@ -408,6 +408,9 @@ An editor can let the user pick who runs a chat: CopperPilot, Claude Agent, Code
 Antigravity or a custom ACP agent, with that agent's model and effort. It can also ask what is
 installed and how far each one's actions can be held back ([providers](acp.md#providers)).
 
+It can list CopperPilot's skills and the project's own, and use one for a turn
+([skills](acp.md#skills)).
+
 | ACP feature | CopperPilot behavior |
 |-------------|----------------------|
 | Session modes | `ask`, `plan`, `agent` (default `agent`) |

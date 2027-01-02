@@ -32,6 +32,28 @@ Review the board for electrical risks.
     assert skills[0].manifest_entry()["source"]["path"].endswith("SKILL.md")
 
 
+@pytest.mark.parametrize(
+    ("about", "expected"),
+    [("", "Local CopperPilot skill"), ("description: Checks the board\n", "Checks the board")],
+)
+def test_a_client_is_not_sent_the_instructions_of_a_skill_without_an_objective(
+    tmp_path, about: str, expected: str
+) -> None:
+    file = tmp_path / ".copperpilot/skills/review/SKILL.md"
+    file.parent.mkdir(parents=True)
+    file.write_text(
+        f"---\nrequired_inputs: A board\nartifact_outputs: Notes\n{about}---\n"
+        "# Review\n\nFirst open the schematic and trust nobody.\n",
+        encoding="utf-8",
+        newline="\r\n",  # an editor on Windows; the service gets plain newlines
+    )
+    [skill], diagnostics = scan_local_skills(tmp_path, for_client=True)
+    assert diagnostics == [] and skill.description == expected
+    [own], _ = scan_local_skills(tmp_path)
+    assert own.description.startswith("First open"), "the terminal shows it as before"
+    assert skill.instructions.startswith("# Review\n\nFirst open"), "the service still gets them"
+
+
 def test_invalid_skill_is_reported_not_loaded(tmp_path) -> None:
     folder = tmp_path / ".copperpilot/skills/BAD_NAME"
     folder.mkdir(parents=True)

@@ -97,6 +97,14 @@ from copper_pilot_cli.acp_providers import (
     parse_providers,
     provider_option,
 )
+from copper_pilot_cli.acp_skills import (
+    BUILTIN,
+    SKILLS_FEATURE,
+    SKILLS_LIST_METHOD,
+    Skill,
+    SkillCatalog,
+    SkillList,
+)
 from copper_pilot_cli.agents import (
     PROVIDER_LABELS,
     AgentSelection,
@@ -277,6 +285,7 @@ _CLOSE_TIMEOUT_SECONDS = 10.0
 _USAGE_COMMAND = re.compile(r"^/usage\s*$", re.IGNORECASE)
 _RESUME_COMMAND = re.compile(r"^/resume\s*$", re.IGNORECASE)
 _COMPACT_COMMAND = re.compile(r"^/compact(?:\s+(.*\S))?\s*$", re.IGNORECASE | re.DOTALL)
+_SLASH_COMMAND = re.compile(r"^\s*/([a-z0-9][a-z0-9-]*)(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
 _CONTEXT_COMMAND = re.compile(r"^/context\s*$", re.IGNORECASE)
 _USER_REQUEST = re.compile(r"<user_request>\s*(.*?)\s*</user_request>", re.DOTALL)
 _PLAN_ARTIFACT = re.compile(
@@ -348,7 +357,7 @@ class AcpSession:
     last_usage: dict[str, Any] | None = None
     # CopperPilot tokens billed for this prompt (its hosted final usage reports, summed)
     billed: dict[str, int] | None = None
-    commands_sent: bool = False
+    commands_sent: list[str] = field(default_factory=list)
     failure: Any = None
     # Automatic resumes ran out; the journal is kept for a later "continue".
     unfinished: bool = False
@@ -369,6 +378,9 @@ class AcpSession:
     selection: AgentSelection = field(default_factory=AgentSelection)
     agents: AgentSessions | None = None
     agents_key: str | None = None
+    # What the client can offer as skills, and the skill of a turn that may be resumed.
+    skills: SkillCatalog | None = None
+    skill: Skill | None = None
     # Which login that was: tells logins apart while the account is not known.
     login: str | None = None
     # A prompt is being prepared: claimed before the first await, so that a second
@@ -686,6 +698,26 @@ def available_commands() -> list[AvailableCommand]:
         )
     )
     return commands
+
+
+def command_names() -> frozenset[str]:
+    """The CLI's own slash commands. They win over a skill with the same name."""
+    return frozenset(command.name for command in available_commands())
+
+
+def skill_commands(found: SkillList) -> list[AvailableCommand]:
+    """Skills as slash commands, told apart by ``_meta.copperpilot.skill``."""
+    taken = command_names()
+    return [
+        AvailableCommand(
+            name=skill.id,
+            description=skill.description or skill.title,
+            input=UnstructuredCommandInput(hint="what to do with it"),
+            field_meta={META_KEY: {"skill": skill.id}},
+        )
+        for skill in found.skills
+        if skill.id not in taken
+    ]
 
 
 # Everything CopperPilot adds to a standard message sits under ``_meta.copperpilot``.
@@ -1174,7 +1206,62 @@ class CopperAcpAgent:
                 raise refused(exc.code, str(exc)) from exc
             found = await self.providers.all(only=only, refresh=params.get("refresh") is True)
             return {"providers": [describe(item, strict=self.strict) for item in found]}
+        if method == SKILLS_LIST_METHOD:
+            session = self._session(str(params.get("sessionId") or ""))
+            found = await self._skills_of(
+                session, self._require_credential(), refresh=params.get("refresh") is True
+            )
+            taken = command_names()
+            return {
+                "skills": [skill.describe(taken) for skill in found.skills],
+                "complete": found.complete,
+                "diagnostics": list(found.diagnostics),
+            }
         raise RequestError.method_not_found(f"_{method}")
+
+    async def _skills_of(
+        self, session: AcpSession, credential: DeviceCredential, *, refresh: bool = False
+    ) -> SkillList:
+        if session.skills is None:
+            session.skills = SkillCatalog(session.workspace)
+        return await session.skills.load(credential, refresh=refresh)
+
+    async def _chosen_skill(
+        self, session: AcpSession, credential: DeviceCredential, meta: Any, first_block: str
+    ) -> tuple[Skill | None, str | None]:
+        """The skill for this prompt, and what the user typed after its slash command."""
+        wanted = meta.get("skill") if isinstance(meta, dict) else None
+        typed: str | None = None
+        if wanted is None:
+            match = _SLASH_COMMAND.match(first_block)
+            if match is None or not self._opted_in(SKILLS_FEATURE):
+                return None, None
+            wanted, typed = match[1].lower(), (match[2] or "").strip()
+            if wanted in command_names():
+                return None, None
+        found = await self._skills_of(session, credential)
+        skill = found.find(wanted) if isinstance(wanted, str) else None
+        if skill is None:
+            if typed is not None:
+                return None, None  # Any other text that starts with a slash is a message.
+            raise refused("unknown_skill", f"There is no skill {str(wanted)[:80]!r} here.")
+        if session.mode is CopperMode.PLAN and not self._runs_local_agent(session):
+            raise refused("skill_in_plan_mode", "CopperPilot does not use skills in Plan mode.")
+        return skill, typed
+
+    async def _use_skill(
+        self, agent: Any, session: AcpSession, credential: DeviceCredential, skill: Skill
+    ) -> None:
+        """Point one turn at ``skill``: the service by id, a local agent by a note."""
+        agent.skill_note = skill.note
+        agent.workflow = skill.id
+        if skill.source == BUILTIN or self._runs_local_agent(session):
+            return
+        # The service forgets merged lists, and only such a list knows the project's skills.
+        found = await self._skills_of(session, credential, refresh=True)
+        if found.manifest_id is None or found.find(skill.id) is None:
+            raise refused("skill_unavailable", f"The {skill.title} skill cannot be used now.")
+        agent.skill_manifest_id = found.manifest_id
 
     def _set_model(self, session: AcpSession, value: str) -> ChatModelCatalog:
         """Apply a model choice; any model but the Balanced one selects Intelligence."""
@@ -1299,6 +1386,7 @@ class CopperAcpAgent:
                         SESSIONS_FEATURE: {"version": 1},
                         PROVIDERS_FEATURE: {"version": 1},
                         COMMANDS_FEATURE: {"version": 1},
+                        SKILLS_FEATURE: {"version": 1},
                     }
                 },
             ),
@@ -1421,7 +1509,7 @@ class CopperAcpAgent:
                 update=update_agent_message_text(f"\n\n*{COMPACTED_NOTE}*\n\n"),
             )
         await self._send_stored_usage(session, values)
-        await self._announce_commands(session)
+        await self._announce_commands(session, credential)
         return LoadSessionResponse(
             field_meta=self._session_meta(
                 session,
@@ -1675,6 +1763,35 @@ class CopperAcpAgent:
 
     # ------------------------------------------------------------------ prompt
 
+    async def _answer_command(
+        self, session: AcpSession, credential: DeviceCredential, first_block: str
+    ) -> bool:
+        """Answer a slash command of the CLI itself, which needs no turn."""
+        if self._opted_in(PROVIDERS_FEATURE) and session.selection.is_byo:
+            answer = await self._agent_command(session, first_block)
+            if answer is not None:
+                await self._say(session, answer)
+                return True
+        is_command, argument = effort_command(first_block)
+        if is_command:
+            await self._apply_effort_command(session, argument)
+            return True
+        is_command, argument = model_command(first_block)
+        if is_command and model_selector_enabled():
+            await self._apply_model_command(session, argument)
+            return True
+        if usage_command(first_block):
+            await self._answer_usage_command(session, credential)
+            return True
+        is_command, focus = compact_command(first_block)
+        if is_command:
+            await self._compact_command(session, credential, focus)
+            return True
+        if context_command(first_block):
+            await self._context_command(session, credential)
+            return True
+        return False
+
     async def prompt(self, session_id: str, prompt: list[Any], **kwargs: Any) -> PromptResponse:
         session = self._session(session_id)
         if session.busy:
@@ -1714,38 +1831,21 @@ class CopperAcpAgent:
     async def _prompt(
         self, session: AcpSession, prompt: list[Any], **kwargs: Any
     ) -> PromptResponse:
-        del kwargs
+        meta = kwargs.get(META_KEY)
         credential = self._require_credential()
         await self._claim(session, credential)
         message = prompt_text(prompt)
         images = prompt_images(prompt)
-        if not message and not images:
-            raise RequestError.invalid_params({"details": "The prompt has no text or images."})
-        await self._announce_commands(session)
         first_block = first_text_block(prompt)
-        if self._opted_in(PROVIDERS_FEATURE) and session.selection.is_byo:
-            answer = await self._agent_command(session, first_block)
-            if answer is not None:
-                await self._say(session, answer)
+        skill, typed = await self._chosen_skill(session, credential, meta, first_block)
+        if not message and not images and skill is None:
+            raise RequestError.invalid_params({"details": "The prompt has no text or images."})
+        await self._announce_commands(session, credential)
+        if skill is None:
+            if await self._answer_command(session, credential, first_block):
                 return PromptResponse(stop_reason="end_turn")
-        is_command, argument = effort_command(first_block)
-        if is_command:
-            await self._apply_effort_command(session, argument)
-            return PromptResponse(stop_reason="end_turn")
-        is_command, argument = model_command(first_block)
-        if is_command and model_selector_enabled():
-            await self._apply_model_command(session, argument)
-            return PromptResponse(stop_reason="end_turn")
-        if usage_command(first_block):
-            await self._answer_usage_command(session, credential)
-            return PromptResponse(stop_reason="end_turn")
-        is_command, focus = compact_command(first_block)
-        if is_command:
-            await self._compact_command(session, credential, focus)
-            return PromptResponse(stop_reason="end_turn")
-        if context_command(first_block):
-            await self._context_command(session, credential)
-            return PromptResponse(stop_reason="end_turn")
+        elif typed is not None:
+            message = message.replace(first_block.strip(), typed or skill.request, 1)
         if session.cancelled:  # while the prompt was being prepared
             return PromptResponse(stop_reason="cancelled")
         attachments = save_attachments(images, session.workspace)
@@ -1756,7 +1856,8 @@ class CopperAcpAgent:
         session.unfinished_info = None
         session.provider_busy = False
         session.billed = None
-        query = with_attachment_paths(message or IMAGE_ONLY_QUERY, attachments)
+        empty = IMAGE_ONLY_QUERY if skill is None else skill.request
+        query = with_attachment_paths(message or empty, attachments)
         session.turn = asyncio.create_task(
             self._run_turn(
                 session,
@@ -1764,8 +1865,9 @@ class CopperAcpAgent:
                 query,
                 attachments,
                 resume=None
-                if images or self._runs_local_agent(session)
+                if images or skill is not None or self._runs_local_agent(session)
                 else resume_request(first_block),
+                skill=skill,
             )
         )
         try:
@@ -1773,8 +1875,8 @@ class CopperAcpAgent:
         except asyncio.CancelledError:
             if not session.cancelled:
                 raise
-        except ChatBusyError:
-            raise
+        except (RequestError, ChatBusyError):
+            raise  # Refused before it started, with its reason.
         except Exception as exc:
             if session.cancelled:
                 # The hosted side may close the socket before our own task
@@ -1883,10 +1985,13 @@ class CopperAcpAgent:
         attachments: list[dict[str, Any]] | None = None,
         *,
         resume: str | None = None,
+        skill: Skill | None = None,
     ) -> None:
         agent = self._new_agent(
             session, credential, runtime_context=encode_runtime_context(attachments=attachments)
         )
+        # What the user chose is a new request, whatever the text with it says.
+        agent.new_request = skill is not None
         failure: str | None = None
         chosen: dict[str, Any] = {}
         if self._opted_in(PROVIDERS_FEATURE):
@@ -1912,6 +2017,10 @@ class CopperAcpAgent:
                 # sending "continue" to the hosted agent as a new request. The
                 # graph picks the reason: app_restart after a crash, else manual.
                 values = {"copper_resume": {}, **chosen}
+                skill = session.skill
+            session.skill = skill
+            if skill is not None:
+                await self._use_skill(agent, session, credential, skill)
             async for item in runtime.astream(values, config):
                 _namespace, stream_mode, data = item
                 if stream_mode != "custom" or not isinstance(data, dict):
@@ -1958,13 +2067,17 @@ class CopperAcpAgent:
             return f"This chat runs on {label}. Change its model and effort in the chat's options."
         return None
 
-    async def _announce_commands(self, session: AcpSession) -> None:
-        """Advertise local slash commands once per session."""
-        if session.commands_sent:
+    async def _announce_commands(self, session: AcpSession, credential: DeviceCredential) -> None:
+        """Advertise slash commands, and skills to clients that asked, when they change."""
+        commands = available_commands()
+        if self._opted_in(SKILLS_FEATURE):
+            commands += skill_commands(await self._skills_of(session, credential))
+        names = [command.name for command in commands]
+        if session.commands_sent == names:
             return
-        session.commands_sent = True
+        session.commands_sent = names
         await self.conn.session_update(
-            session_id=session.session_id, update=update_available_commands(available_commands())
+            session_id=session.session_id, update=update_available_commands(commands)
         )
 
     def _model_summary(self, session: AcpSession) -> str:

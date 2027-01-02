@@ -121,6 +121,11 @@ class CopperPilotAgent(Runnable[AgentInput, Any]):
         self.model = model
         self.workflow = workflow
         self.skill_manifest_id = skill_manifest_id
+        # The client made this turn a request of its own, so that the text "continue" in it
+        # does not pick up an unfinished turn.
+        self.new_request = False
+        # Tells the user's own agent which skill to load (``workflow`` is for the service).
+        self.skill_note: str | None = None
         self.plan_context = plan_context
         self.runtime_context = runtime_context
         self.tool_broker = tool_broker or LocalToolBroker(self.workspace)
