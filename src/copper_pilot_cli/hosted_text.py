@@ -21,9 +21,12 @@ from __future__ import annotations
 import hashlib
 import html
 import re
+from bisect import bisect_left
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 from html.entities import html5
+from itertools import islice
 from typing import Any, NamedTuple
 
 from markdownify import MarkdownConverter
@@ -40,31 +43,20 @@ _SHORTENED = "[tool output shortened]"
 _SHORT_PANEL_CHARS = 8_000
 
 _TERMINAL_ESCAPE = re.compile(r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_OPEN_ESCAPE = re.compile(r"\x1b(?:\][^\x07]{0,4000}|\[[0-?]*[ -/]*)?\Z")
 _SCRIPT = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
-_FENCE = re.compile(r"[ \t]*(`{3,}(?=[^`]*$)|~{3,})")
-_LIST_ITEM = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]")
-# What may be shown as something else, and the code that stays as it is.
+_DETAILS_TAG = re.compile(r"<(/?)details\b[^<>]*>", re.IGNORECASE)
+# Code within a line, and a character that is not markup because of the backslash.
+_CODE = re.compile(r"\\[\\`<&]|`+|<(code|pre)(?:\s[^<>]*)?>", re.IGNORECASE)
+# What may be shown as something else.
 _SPECIAL = re.compile(
-    r"(?P<ticks>`+)"
-    r"|(?P<reference>&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)"
-    r"|<(?:(?P<br>br)\s*/?|(?P<tag>strong|table|code|pre|em|b|i|a)(?P<attributes>\s[^<>]*)?)>",
+    r"(?P<reference>&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});)"
+    r"|<(?:(?P<br>br)\s*/?|(?P<tag>strong|table|em|b|i|a)(?P<attributes>\s[^<>]*)?)>",
     re.IGNORECASE,
 )
-# The end of a piece that may still become one.
-_MAYBE_SPECIAL = re.compile(
-    r"<(?:[A-Za-z]{0,6}|[A-Za-z]{1,6}\s[^<>]{0,2000})/?|&#?[A-Za-z0-9]{0,31}"
-)
-# Where a paragraph ends: nothing but a table and ``pre`` reaches further.
-_PARAGRAPH_END = re.compile(
-    r"\n(?=[ \t]*(?:\n|`{3}|~{3})|<details class='tool-call'|<p class=\"tool-call\")"
-)
-_TICKS = re.compile("`+")
-# Takes the place of code while the HTML around it is converted.
-_HELD = "\ue000"
 _TABLE_TAG = re.compile(r"<(/?)table\b[^<>]*>", re.IGNORECASE)
-_TABLE_CELL = re.compile(r"<t[dh]\b", re.IGNORECASE)
-_NOT_IN_A_TABLE = re.compile(r"^[ \t]*(?:`{3}|~{3}|<details class='tool-call')", re.MULTILINE)
-_DETAILS_TAG = re.compile(r"<(/?)details\b[^<>]*>", re.IGNORECASE)
+# What a line in a list or a quote begins with.
+_CONTAINERS = re.compile(r"(?:[ \t]|>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t]))*")
 # How many pieces of HTML one answer may have converted; any more stay as they are.
 _MAX_CONVERTED = 2_000
 # ``Mark.key`` of a character reference.
@@ -72,11 +64,14 @@ _REFERENCE = "reference"
 # And of a line break in a row of a Markdown table. Markdown has no other way to write it, so
 # the tag stays where the Markdown goes on to another program; the terminal shows a space.
 _ROW_BREAK = "row"
-# The beginning of a line that may still become one.
-_MAYBE_FENCE = re.compile(r"[ \t]*(`{1,2}|`{3,}[^`]*|~{1,2}|~{3,}.*)?")
-# The same for a list item, and for the line below the head of a Markdown table.
-_MAYBE_ITEM = re.compile(r"[ \t]*([*+]|\d{1,9}[.)]?|[-:|][-:| \t]*)")
-_TABLE_LINE = re.compile(r"[ \t]*(?=[^|]*\|)[-:|][-:| \t]*")
+# Takes the place of code while the HTML around it is looked at.
+_HELD = "\ue000"
+# In ``Mark.shown``: characters that would be markup. Rendered Markdown needs the reference.
+_LT, _AMP = "\ue001", "\ue002"
+# No markup of any kind begins before this.
+_MAYBE_MARKUP = re.compile(r"<(?=[A-Za-z]|\Z)|&(?=[#A-Za-z]|\Z)")
+# From here on, blocks are only looked for again when a good part of the text is new.
+_LONG_BLOCK = 16 * 1024
 
 
 class _Block(NamedTuple):
@@ -105,7 +100,10 @@ _BLOCKS = (
         begins_line=False,
     ),
 )
-_MAYBE_BLOCK = re.compile(r"<(?=[dp]|\Z)")
+_OPENING = re.compile(
+    "|".join(("^" if block.begins_line else "") + re.escape(block.opening) for block in _BLOCKS),
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,11 +122,9 @@ class Mark:
 
 
 class _Piece(NamedTuple):
-    """A part of a line that is code, or is shown as something else."""
+    """A part of the answer, and what is shown instead if that is something else."""
 
-    start: int
-    # None: more has to arrive.
-    end: int | None
+    source: str
     shown: str | None = None
     key: str = ""
 
@@ -146,59 +142,11 @@ def to_markdown(source: str) -> str:
 
 
 class _AnswerConverter(MarkdownConverter):
-    """For HTML in an answer: text that looks like a tag must not become one."""
+    """For HTML in an answer: text that looks like markup must not become markup."""
 
     def escape(self, text: str, parent_tags: Any) -> str:
         text = super().escape(text, parent_tags)  # ty: ignore[missing-attribute]
-        return re.sub(r"<(?=[A-Za-z/!?])", "&lt;", text)
-
-
-def _code_spans(text: str) -> Iterator[tuple[int, int]]:
-    runs = [found.span() for found in _TICKS.finditer(text)]
-    closing: list[int | None] = []
-    later: dict[int, int] = {}
-    for index in reversed(range(len(runs))):
-        length = runs[index][1] - runs[index][0]
-        closing.append(later.get(length))
-        later[length] = index
-    closing.reverse()
-    index = 0
-    while index < len(runs):
-        end = closing[index]
-        if end is not None:
-            yield runs[index][0], runs[end][1]
-            index = end
-        index += 1
-
-
-def _without_references(text: str) -> str:
-    """With characters in place of the references to them, outside code."""
-    parts, at = [], 0
-    for start, end in _code_spans(text):
-        parts += [html.unescape(text[at:start]), text[start:end]]
-        at = end
-    return "".join([*parts, html.unescape(text[at:])])
-
-
-def _converted(source: str) -> str | None:
-    """A piece of an answer as Markdown; None if it has to stay HTML."""
-    # Markdown code in it is not HTML.
-    code, parts, at = [], [], 0
-    for start, end in _code_spans(source):
-        parts += [source[at:start], _HELD]
-        code.append(source[start:end])
-        at = end
-    if _HELD in source:
-        return None
-    source = "".join([*parts, source[at:]])
-    try:
-        converter = _AnswerConverter(escape_asterisks=False, escape_underscores=False)
-        first, *rest = clean(converter.convert(_SCRIPT.sub("", source))).split(_HELD)
-    except RecursionError:
-        return None
-    if len(rest) != len(code):
-        return None
-    return first + "".join(span + text for span, text in zip(code, rest, strict=True))
+        return re.sub(r"<(?=[A-Za-z/!?])", _LT, re.sub(r"&(?=#?\w+;)", _AMP, text))
 
 
 def clip(text: str, limit: int) -> str:
@@ -209,162 +157,325 @@ def clip(text: str, limit: int) -> str:
     return f"{cut}\n[truncated]" if cut else ""
 
 
+# --------------------------------------------------------------- the answer's Markdown
+
+
+@cache
+def _parser() -> Any:
+    from markdown_it import MarkdownIt  # noqa: PLC0415 - only when there is an answer
+
+    # Without link definitions: whether a line is one may depend on the next line.
+    return MarkdownIt("commonmark").enable("table").disable("reference")
+
+
+def _parse(text: str) -> list[Any]:
+    """The blocks of ``text``, nested ones too, with the lines they are on."""
+    tokens: list[Any] = []
+    parser = _parser()
+    parser.block.parse(text, parser, {}, tokens)
+    return tokens
+
+
+def _blocks(text: str) -> list[int]:
+    """Where its Markdown blocks begin. Each can be read without the others."""
+    lines = _line_starts(text)
+    starts = {lines[token.map[0]] for token in _parse(text) if token.map and not token.level}
+    return [0, *sorted(starts)[1:]]
+
+
+def _line_starts(text: str) -> list[int]:
+    return [0, *(found.end() for found in re.finditer("\n", text)), len(text)]
+
+
+def _open_fence(text: str) -> str:
+    """The fence of the code block that a line after ``text`` would be in."""
+    if "```" not in text and "~~~" not in text:
+        return ""
+    tokens = _parse(text + "x\n")
+    inside = tokens and tokens[-1].type == "fence" and tokens[-1].map[1] > text.count("\n")
+    return tokens[-1].markup if inside else ""
+
+
+def _pieces(block: str, *, apart: bool, more: bool, most: int) -> Iterator[_Piece]:
+    """One Markdown block: its code as it is, its simple HTML as Markdown.
+
+    ``apart``: after a blank line or nothing. ``more``: another block follows.
+    ``most``: how many pieces may be shown as something else.
+    """
+    lines = _line_starts(block)
+    content = len(block.rstrip())
+    at = table_end = 0
+    for token in _parse(block):
+        if not token.map or token.map[0] < table_end:
+            continue
+        first, last = token.map
+        parts = [(first, last)]
+        if token.type == "table_open":
+            parts, table_end = [(line, line + 1) for line in range(first, last)], last
+        elif token.type not in {"inline", "html_block"}:
+            continue  # code, or something with blocks of its own
+        for first, last in parts if most else ():
+            begin, end = lines[first], lines[last]
+            if not _MAYBE_MARKUP.search(block, begin, end):
+                continue
+            text = _Text(
+                block[begin:end],
+                row=last <= table_end,
+                follows=more or end < content,
+                apart=_is_blank(block[lines[first - 1] : begin]) if first else apart,
+                apart_after=last + 1 < len(lines) and _is_blank(block[end : lines[last + 1]]),
+            )
+            for start, stop, shown, key in islice(text.replacements(), most):
+                most -= 1
+                if begin + start > at:
+                    yield _Piece(block[at : begin + start])
+                at = begin + stop
+                yield _Piece(block[begin + start : at], shown, key)
+    if at < len(block):
+        yield _Piece(block[at:])
+
+
+def _is_blank(line: str) -> bool:
+    """Also in a quote."""
+    return bool(line) and not line.strip("> \t\n")
+
+
+class _Text:
+    """Lines of a block that are not a code block; finds the HTML that is not in code."""
+
+    def __init__(
+        self, text: str, *, row: bool, follows: bool, apart: bool, apart_after: bool
+    ) -> None:
+        self._text = text
+        self._row = row  # of a Markdown table
+        self._follows = follows  # something comes after these lines
+        self._apart = apart  # a blank line, or nothing, comes before them
+        self._apart_after = apart_after
+        # Something that is not closed is looked for once, not for every opening.
+        self._unclosed: set[str] = set()
+        self._held: list[tuple[int, int]] = []  # goes through a conversion as it is
+        parts, at = [], 0
+        for start, end, held in self._code():
+            parts += [text[at:start], _HELD * (end - start)]
+            at = end
+            if held:
+                self._held.append((start, end))
+        # The text with code made invisible; positions are the same.
+        self._visible = "".join([*parts, text[at:]])
+
+    def _code(self) -> Iterator[tuple[int, int, bool]]:
+        """Code, and single characters that a backslash makes plain."""
+        runs: dict[int, list[int]] = {}
+        for run in reversed([*re.finditer("`+", self._text)]):
+            runs.setdefault(len(run[0]), []).append(run.start())
+        at = 0
+        while (found := _CODE.search(self._text, at)) is not None:
+            start, at = found.span()
+            if found[0][0] == "\\":
+                yield start, at, True
+            elif found[1]:
+                close = self._closing(found[1].lower(), self._text, at)
+                if close is not None:
+                    yield start, close, False
+                    at = close
+            else:
+                size = at - start
+                closing = runs.get(size, [])
+                while closing and closing[-1] < at:
+                    closing.pop()
+                if closing:
+                    at = closing.pop() + size
+                    yield start, at, True
+
+    def _closing(self, name: str, text: str, at: int) -> int | None:
+        if name in self._unclosed:
+            return None
+        depth = 1
+        for tag in re.compile(rf"<(/?){name}(?:\s[^<>]*)?>", re.IGNORECASE).finditer(text, at):
+            depth += -1 if tag[1] else name == "table"
+            if not depth:
+                return tag.end()
+        self._unclosed.add(name)
+        return None
+
+    def replacements(self) -> Iterator[tuple[int, int, str, str]]:
+        """Start, end, what to show and ``Mark.key``."""
+        at = 0
+        while (found := _SPECIAL.search(self._visible, at)) is not None:
+            start, at = found.span()
+            if reference := found["reference"]:
+                if reference[1] == "#" or reference[1:] in html5:
+                    shown = clean(html.unescape(reference)).replace("\xa0", " ")
+                    yield start, at, shown, _REFERENCE
+                continue
+            if found["br"]:
+                yield start, at, *self._line_break(at)
+                continue
+            name = found["tag"].lower()
+            if name == "a" and "href" not in (found["attributes"] or "").lower():
+                continue
+            if name == "table" and self._row:
+                continue
+            close = self._closing(name, self._visible, at)
+            if close is None:
+                continue
+            prefix = self._prefix(start)
+            if name != "table" and ">" not in prefix:
+                prefix = ""  # a paragraph goes on without it
+            shown = self._converted(start, close, prefix)
+            if shown is None:
+                at = close
+                continue
+            if name == "table":
+                if "|" not in shown:
+                    continue
+                shown = self._paragraph(start, close, shown, prefix)
+            elif self._row:
+                shown = re.sub(r"\s*\n\s*", " ", shown)
+            at = close
+            yield start, close, shown, ""
+
+    def _line_break(self, at: int) -> tuple[str, str]:
+        if self._row:
+            return " ", _ROW_BREAK
+        while at < len(self._text) and self._text[at] in " \t":
+            at += 1
+        last = at == len(self._text) or self._text.endswith("\n") and at == len(self._text) - 1
+        if last and not self._follows:
+            return "", ""
+        return "  " if self._text[at : at + 1] == "\n" else "  \n", ""
+
+    def _converted(self, start: int, close: int, prefix: str) -> str | None:
+        """That HTML as Markdown; None if it has to stay HTML."""
+        code, parts, at = [], [], start
+        for begin, end in self._held[bisect_left(self._held, (start, 0)) :]:
+            if end > close:
+                break
+            parts += [self._text[at:begin], _HELD]
+            code.append(self._text[begin:end])
+            at = end
+        source = "".join([*parts, self._text[at:close]])
+        if source.count(_HELD) != len(code) or _LT in source or _AMP in source:
+            return None
+        if ">" in prefix:  # lines in a quote
+            source = re.sub(r"\n[ \t]*(?:>[ \t]?)+", "\n", source)
+        try:
+            converter = _AnswerConverter(escape_asterisks=False, escape_underscores=False)
+            first, *rest = clean(converter.convert(_SCRIPT.sub("", source))).split(_HELD)
+        except RecursionError:  # nested too deep
+            return None
+        if len(rest) != len(code) or len(first) + sum(map(len, rest)) > 2 * len(source) + 1_000:
+            return None  # or it has many empty columns
+        shown = first + "".join(span + text for span, text in zip(code, rest, strict=True))
+        return shown.strip("\n").replace("\n", f"\n{prefix}") if "\n" in shown else shown
+
+    def _prefix(self, at: int) -> str:
+        """What a new line needs to be in the same list and quote as the one at ``at``."""
+        found = _CONTAINERS.match(self._text, self._text.rfind("\n", 0, at) + 1, at)
+        return re.sub(r"[^>\t ]", " ", found[0]) if found else ""
+
+    def _paragraph(self, start: int, close: int, shown: str, prefix: str) -> str:
+        """A table with a blank line before and after it."""
+        line = self._text.rfind("\n", 0, start) + 1
+        blank = prefix.rstrip()
+        before = self._text[line:start]
+        if len(before) > len(prefix):  # text in the same line
+            shown = f"\n{blank}\n{prefix}{shown}"
+        elif before == prefix:  # else it is the first thing in a list item
+            above = self._text[self._text.rfind("\n", 0, max(0, line - 1)) + 1 : line]
+            if not (_is_blank(above) if line else self._apart):
+                shown = f"\n{prefix}{shown}"
+        after, newline, rest = self._text[close:].partition("\n")
+        if after.strip():
+            return f"{shown}\n{blank}\n{prefix}"
+        if rest:
+            apart = _is_blank(rest.partition("\n")[0] + "\n")
+        else:
+            apart = self._apart_after or not self._follows
+        return shown if apart else f"{shown}\n{blank}" + "\n" * (not newline)
+
+
 class HostedText:
-    """One response, fed in pieces; what comes back only ever grows."""
+    """One response, fed in pieces; what comes back only ever grows.
+
+    The answer is read in whole Markdown blocks: a paragraph, a list, a table. What a block
+    is never depends on a later one, so it makes no difference how the response was cut. Up
+    to the first tag or reference a block is shown as it is, so that much of it comes at once.
+    """
 
     def __init__(self, *, block_bytes: int = MAX_TEXT_BYTES) -> None:
         self._block_bytes = block_bytes
         self._left = {"answer": MAX_TEXT_BYTES, "blocks": MAX_TEXT_BYTES}
-        self._held = ""  # cannot be decided on yet
-        self._fence = ""  # of the code block that is open
-        self._line_begins = True
+        self._raw = ""  # may be the beginning of an escape sequence
+        self._held = ""  # from the beginning of a block that is not complete
+        self._ahead = 0  # how much of that was written
+        self._apart = True  # a blank line, or nothing, comes before it
+        self._looked = 0  # how much of it there was the last time
         self._blank = ""  # from the last line break: only written when something follows
         self._started = self._answered = self._after_block = False
-        self._in_code = False  # an indented code block
-        self._in_table = self._in_row = False  # of a Markdown table
-        self._gap = True  # a line that is indented far is code if it comes after a blank one,
-        self._in_list = False  # unless it belongs to a list
         self._converted = 0
-        self._last = ""  # character that was read
         self._text = ""
         self._marks: list[Mark] = []
 
     def feed(self, value: str, *, final: bool = False) -> tuple[str, tuple[Mark, ...]]:
         """What can be written now. With ``final``, that is all the rest."""
-        text = self._held + clean(value)
-        self._held = text[self._take(text, final) :]
+        self._raw += value
+        cut = None if final else _OPEN_ESCAPE.search(self._raw)
+        end = cut.start() if cut else len(self._raw)
+        new = clean(self._raw[:end])
+        text = self._held + new
+        self._raw = self._raw[end:]
+        # Nothing is decided in the middle of a line, or as long as there is no markup.
+        ready = "\n" in new and _MAYBE_MARKUP.search(text, self._ahead)
+        if final or (ready and not _LONG_BLOCK < len(text) < self._looked * 1.3):
+            text = text[self._take(text, final) :]
+            self._looked = len(text)
+        self._held = text
+        self._write_ahead(text)
         written, marks = self._text, tuple(self._marks)
         self._text, self._marks = "", []
         return written, marks
 
     # --------------------------------------------------------------- reading
 
-    def _take(self, text: str, final: bool) -> int:  # noqa: FBT001, PLR0915
+    def _take(self, text: str, final: bool) -> int:  # noqa: FBT001
         at = 0
-        end = 0
-        scan = _Scan(text, final)
-        found: tuple[int, _Block | None] | None = None
         while at < len(text):
-            begins = self._line_begins
-            if at >= end:
-                newline = text.find("\n", at)
-                whole = newline >= 0 or final
-                end = newline + 1 if newline >= 0 else len(text)
-                line = text[at:end].rstrip("\n")
-                found = None if self._fence else self._block(text, at, end, final, begins=begins)
-            if self._fence:
-                if begins and self._opens(text, at, final) is not None:
-                    # An example in the code, or the code was never finished: that is only
-                    # known once the code block ends.
-                    after = self._fence_end(text, at, final)
-                    if after is None and not final:
-                        return at
-                    if after is None:
-                        self._fence = ""
-                        end = at
-                        continue
-                    self._answer(text[at:after])
-                    self._fence = ""
-                    at = after
-                    continue
-                if begins and not whole and not line.strip(" \t" + self._fence[0]):
+            if found := _OPENING.match(text, at):
+                block = next(item for item in _BLOCKS if item.opening == found[0])
+                close = self._block_end(text, at, block, final)
+                if close is None:
                     return at
-                if begins and self._closes(line):
-                    self._fence = ""
-            else:
-                if begins and (found is None or found[0] > at):
-                    if not whole and (_MAYBE_FENCE.fullmatch(line) or _MAYBE_ITEM.fullmatch(line)):
-                        return at
-                    fence = _FENCE.match(line)
-                    if fence is not None:
-                        self._fence = fence[1]
-                        self._gap = True
-                        self._answer(text[at:end])
-                        self._line_begins = newline >= 0
-                        at = end
-                        continue
-                    self._in_code = self._begin_line(line)
-                if not self._in_code and self._converted < _MAX_CONVERTED:
-                    piece = scan.piece(
-                        at, end if found is None else found[0], self._last, in_row=self._in_row
-                    )
-                    if piece is not None:
-                        if piece.start > at:
-                            self._answer(text[at : piece.start])
-                            self._line_begins = False
-                        if piece.end is None:
-                            return piece.start
-                        self._write_piece(text, piece, scan)
-                        self._line_begins = False
-                        at = piece.end
-                        continue
-                if found is not None:
-                    start, block = found
-                    if start > at:
-                        self._answer(text[at:start])
-                        self._line_begins = False
-                    if block is None:
-                        return start
-                    close = self._block_end(text, start, block, final)
-                    if close is None:
-                        return start
-                    self._write_block(text[start:close], block)
-                    at = close
-                    # The line break after a block belongs to it.
-                    self._line_begins = self._gap = True
-                    self._in_list = self._in_code = False
-                    end = at
-                    continue
-                if not whole and not self._in_code and (start := scan.maybe(at)) is not None:
-                    if start > at:
-                        self._answer(text[at:start])
-                        self._line_begins = False
-                    return start
-            self._answer(text[at:end])
-            self._line_begins = newline >= 0
-            at = end
+                self._write_block(text[at:close], block)
+                at = close
+                continue
+            end, known = self._answer_end(text, at, final)
+            part = text[at:end]
+            # Whether a line begins a block is known when the line is complete.
+            starts = _blocks(part if known else part[: part.rfind("\n") + 1])
+            ends = [*starts[1:], len(part)] if known else starts[1:]
+            for start, stop in zip(starts, ends, strict=False):
+                self._write_answer(part[start:stop], more=stop < len(part))
+                at += stop - start
+            if not known:
+                return at
         return at
 
-    def _begin_line(self, line: str) -> bool:
-        """Whether this line is an indented code block."""
-        content = line.lstrip()
-        if not content:
-            self._gap = True
-            self._in_table = False
-            return False
-        self._in_table = self._in_table or _TABLE_LINE.fullmatch(line) is not None
-        self._in_row = self._in_table or content.startswith("|")
-        indent = line[: len(line) - len(content)].expandtabs(4)
-        if len(indent) >= 4 and self._gap and not self._in_list:
-            return True
-        self._gap = False
-        if _LIST_ITEM.match(line):
-            self._in_list = True
-        elif not indent:
-            self._in_list = False
-        return False
-
-    def _opens(self, text: str, at: int, final: bool) -> _Block | None:  # noqa: FBT001
-        """The block that begins here, or may when more arrives."""
-        for block in _BLOCKS:
-            if text.startswith(block.opening, at) or (
-                not final
-                and len(text) - at < len(block.opening)
-                and block.opening.startswith(text[at:])
-            ):
-                return block
-        return None
-
-    def _block(
-        self, text: str, at: int, end: int, final: bool, *, begins: bool
-    ) -> tuple[int, _Block | None] | None:
-        """Where a block begins in this line, and which; None for it may be one."""
-        for found in _MAYBE_BLOCK.finditer(text, at, end):
-            start = found.start()
-            block = self._opens(text, start, final)
-            if block is not None and (not block.begins_line or (begins and start == at)):
-                return start, block if text.startswith(block.opening, start) else None
-        return None
+    def _answer_end(self, text: str, at: int, final: bool) -> tuple[int, bool]:  # noqa: FBT001
+        """Where the service's next markup begins, and whether that is certain."""
+        begin = at
+        while found := _OPENING.search(text, at):
+            fence = _open_fence(text[begin : found.start()])
+            if not fence:
+                return found.start(), True
+            # An example in the code, or the code was never finished: that is only known
+            # once the code block ends.
+            line = rf"^ {{0,3}}{fence[0]}{{{len(fence)},}}[ \t]*{'$' if final else chr(10)}"
+            close = re.compile(line, re.MULTILINE).search(text, found.end())
+            if close is None:
+                return found.start(), final
+            begin = at = close.end()
+        return len(text), final
 
     def _block_end(self, text: str, start: int, block: _Block, final: bool) -> int | None:  # noqa: FBT001
         begin = start + len(block.opening)
@@ -392,21 +503,6 @@ class HostedText:
             return None
         return first or limit  # the text has an opening tag too many
 
-    def _closes(self, line: str) -> bool:
-        line = line.strip(" \t")
-        return len(line) >= len(self._fence) and not line.strip(self._fence[0])
-
-    def _fence_end(self, text: str, at: int, final: bool) -> int | None:  # noqa: FBT001
-        while at < len(text):
-            newline = text.find("\n", at)
-            if newline < 0 and not final:
-                return None
-            end = newline + 1 if newline >= 0 else len(text)
-            if self._closes(text[at:end].rstrip("\n")):
-                return end
-            at = end
-        return None
-
     # --------------------------------------------------------------- writing
 
     def _mark(self, text: str, title: str | None = None, key: str = "") -> None:
@@ -414,7 +510,6 @@ class HostedText:
         self._text += text
 
     def _answer(self, text: str) -> None:
-        self._last = text[-1:] or self._last
         text = self._blank + text
         end = len(text.rstrip())
         fresh = not self._started or self._after_block
@@ -438,29 +533,34 @@ class HostedText:
         self._started = self._answered = True
         self._after_block = False
 
-    def _write_piece(self, text: str, piece: _Piece, scan: _Scan) -> None:
-        """Code as it is, or HTML and its Markdown."""
-        source = text[piece.start : piece.end]
-        shown = piece.shown
-        if shown is not None and piece.key == "table" and piece.end is not None:
-            # A table is a paragraph of its own, and indented like its first line.
-            fresh = not self._started or self._after_block
-            before = 0 if fresh else 2 - min(2, self._blank.count("\n"))
-            indent = self._blank.rpartition("\n")[2]
-            shown = shown.strip("\n").replace("\n", "\n" + indent)
-            if before:
-                shown = "\n" * before + indent + shown
-            shown += "\n" * scan.breaks_after(piece.end)
-        self._answer(source)
-        if shown is None or not self._text.endswith(source):
-            return  # code, or there was no room for it
-        key = piece.key if piece.key in {_REFERENCE, _ROW_BREAK} else ""
-        end = len(self._text)
-        self._marks.append(Mark(end - len(source), end, None, key, shown))
-        self._converted += 1
+    def _write_ahead(self, text: str) -> None:
+        """What comes before any markup."""
+        markup = _MAYBE_MARKUP.search(text, self._ahead)
+        end = markup.start() if markup else len(text)
+        self._answer(text[self._ahead : end])
+        self._ahead = end
+
+    def _write_answer(self, block: str, *, more: bool) -> None:
+        """One Markdown block."""
+        if self._ahead < len(block):
+            self._write_ahead(block)
+        ahead, self._ahead = self._ahead, max(0, self._ahead - len(block))
+        apart, self._apart = self._apart, _is_blank(block[block.rfind("\n", 0, -1) + 1 :])
+        if ahead >= len(block):
+            return
+        at, room = 0, _MAX_CONVERTED - self._converted
+        for piece in _pieces(block, apart=apart, more=more, most=room):
+            begin, at = at, at + len(piece.source)
+            self._answer(piece.source[max(0, ahead - begin) :])
+            # There may have been no room for it.
+            if piece.shown is not None and self._text.endswith(piece.source):
+                end = len(self._text)
+                start = end - len(piece.source)
+                self._marks.append(Mark(start, end, None, piece.key, piece.shown))
+                self._converted += 1
 
     def _write_block(self, source: str, block: _Block) -> None:
-        self._blank = self._last = ""
+        self._blank = ""
         title = None
         body = source
         if block.title:
@@ -488,129 +588,7 @@ class HostedText:
                 self._mark(gap)
             self._text += text
             self._answered = True
-        self._started = self._after_block = True
-
-
-class _Scan:
-    """Finds the code and the simple HTML in the lines of a text."""
-
-    def __init__(self, text: str, final: bool) -> None:  # noqa: FBT001
-        self._text = text
-        self._final = final
-        self._paragraph = (0, -1)  # where the last one that was looked at begins and ends
-        # Something that is not closed is looked for once, not for every opening.
-        self._open_until: dict[str, int] = {}
-
-    def maybe(self, at: int) -> int | None:
-        """Where the last line has the beginning of something, if it does."""
-        for character in "<&":  # a link may have the other one in its address
-            start = self._text.rfind(character, at)
-            if start >= 0 and _MAYBE_SPECIAL.fullmatch(self._text, start):
-                return start
-        return None
-
-    def piece(self, at: int, end: int, last: str, *, in_row: bool) -> _Piece | None:
-        text = self._text
-        while (found := _SPECIAL.search(text, at, end)) is not None:
-            start = found.start()
-            at = found.end()
-            if (text[start - 1] if start else last) == "\\":
-                at = start + 1
-                continue
-            piece = self._one(found, in_row=in_row)
-            if piece is None:
-                continue
-            if piece.end is not None and piece.shown is None and piece.end <= end:
-                at = piece.end  # code within the line
-                continue
-            return piece
-        return None
-
-    def breaks_after(self, at: int) -> int:
-        """How many line breaks are missing to a blank line, if anything follows."""
-        rest = self._after_spaces(at)
-        return 0 if rest == len(self._text) else 2 - min(2, self._text.count("\n", at, rest))
-
-    def _after_spaces(self, at: int) -> int:
-        while at < len(self._text) and self._text[at].isspace():
-            at += 1
-        return at
-
-    def _one(self, found: re.Match[str], *, in_row: bool) -> _Piece | None:
-        start, end = found.span()
-        if reference := found["reference"]:
-            shown = clean(html.unescape(reference)).replace("\xa0", " ")
-            known = reference[1] == "#" or reference[1:] in html5
-            return _Piece(start, end, shown, _REFERENCE) if known else None
-        if found["br"]:
-            return self._line_break(start, end, in_row=in_row)
-        name = (found["ticks"] or found["tag"]).lower()
-        if name == "a" and "href" not in (found["attributes"] or "").lower():
-            return None
-        close = self._close(name, start, end)
-        if close is None or close < 0:
-            return _Piece(start, None) if close is None else None
-        source = self._text[start:close]
-        if name.startswith("`") or name in {"code", "pre"}:
-            return _Piece(start, close)
-        if name == "table":
-            if not _TABLE_CELL.search(source) or _NOT_IN_A_TABLE.search(source):
-                return None
-            if not self._final and self._after_spaces(close) == len(self._text):
-                return _Piece(start, None)  # whether a blank line follows
-        elif source.count("`") % 2:
-            return None
-        shown = _converted(source)
-        # Nested too deep, or with many empty columns.
-        if shown is None or len(shown) > 2 * len(source) + 1_000:
-            return _Piece(start, close)
-        if name == "table" and "|" not in shown:
-            return None
-        if in_row:
-            shown = re.sub(r"\s*\n\s*", " ", shown)
-        return _Piece(start, close, shown, name)
-
-    def _line_break(self, start: int, end: int, *, in_row: bool) -> _Piece:
-        if in_row:
-            return _Piece(start, end, " ", _ROW_BREAK)
-        rest = end
-        while rest < len(self._text) and self._text[rest] in " \t":
-            rest += 1
-        if rest < len(self._text):
-            return _Piece(start, end, "  " if self._text[rest] == "\n" else "  \n")
-        return _Piece(start, end, "") if self._final else _Piece(start, None)
-
-    def _close(self, name: str, start: int, end: int) -> int | None:
-        """Where it ends; -1 if nowhere, None if that is not known yet."""
-        if start < self._open_until.get(name, 0):
-            return -1
-        text = self._text
-        limit, known = len(text), self._final
-        if name not in {"table", "pre"}:
-            first, last = self._paragraph
-            if not first <= start <= last:
-                found = _PARAGRAPH_END.search(text, start)
-                last = found.start() if found else len(text)
-                self._paragraph = (start, last)
-            limit, known = last, known or last < len(text)
-        if name == "table":
-            depth = 1
-            for tag in _TABLE_TAG.finditer(text, end):
-                depth += -1 if tag[1] else 1
-                if not depth:
-                    return tag.end()
-        elif name.startswith("`"):
-            for run in _TICKS.finditer(text, end, limit):
-                if len(run[0]) == len(name):
-                    return run.end() if known or run.end() < len(text) else None
-        else:
-            closing = re.compile(rf"</{name}\s*>", re.IGNORECASE).search(text, end, limit)
-            if closing is not None:
-                return closing.end()
-        if not known:
-            return None
-        self._open_until[name] = limit
-        return -1
+        self._started = self._after_block = self._apart = True
 
 
 def render(value: str) -> tuple[str, tuple[Mark, ...]]:
@@ -708,9 +686,11 @@ def as_shown(
         elif row_breaks and mark.key == _ROW_BREAK:
             shown = text[mark.start : mark.end]
         elif plain:
-            shown = mark.shown if mark.key == _REFERENCE else _without_references(mark.shown)
+            shown = mark.shown.replace(_LT, "<").replace(_AMP, "&")
+        elif mark.key == _REFERENCE:
+            shown = text[mark.start : mark.end]
         else:
-            shown = mark.shown if mark.key != _REFERENCE else text[mark.start : mark.end]
+            shown = mark.shown.replace(_LT, "&lt;").replace(_AMP, "&amp;")
         parts.append(shown)
     return "".join([*parts, text[at:]])
 

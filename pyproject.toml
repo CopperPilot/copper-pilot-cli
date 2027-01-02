@@ -29,6 +29,7 @@ dependencies = [
   "langchain-core>=1.6,<2",
   "langgraph>=1.2,<2",
   "langgraph-checkpoint-sqlite>=3.1,<4",
+  "markdown-it-py>=3,<5",
   "markdownify>=1.2,<2",
   "mcp>=1.21,<2",
   "packaging>=25,<27",
